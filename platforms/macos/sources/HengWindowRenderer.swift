@@ -920,6 +920,7 @@ final class ScreenshotOverlay: NSObject {
       view.onCancel = { [weak self] in self?.cancel() }
       view.onConfirm = { [weak self] rect, owner in self?.confirm(rect, from: owner) }
       view.onSave = { [weak self] rect, owner in self?.saveToFolder(rect, from: owner) }
+      view.onExtractText = { [weak self] rect, owner in self?.extractText(rect, from: owner) }
       view.setBaseImage(base)
       captured.append((screen, view))
       win.contentView = view
@@ -931,6 +932,10 @@ final class ScreenshotOverlay: NSObject {
     windows.first?.makeFirstResponder(windows.first?.contentView)
     watchdog = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
       self?.cancel()
+    }
+    // 取字模型预热：错开窗口创建的 I/O 高峰，用户拖选区的时间足够加载完
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+      HengOCR.shared.prepare()
     }
     if useSCK {
       // 先把界面亮出来（此时看到的是实时画面），再异步补底图，排除自己所有窗口
@@ -1164,6 +1169,27 @@ final class ScreenshotOverlay: NSObject {
     return nil
   }
 
+  /// 取字：先把选区合成成图（所见即所得，含马赛克），关掉覆盖窗后开结果面板
+  private func extractText(_ rect: NSRect, from view: SelectionView) {
+    guard active, let screen = view.window?.screen else { cancel(); return }
+    let ann = view.annotations
+    let scale = screen.backingScaleFactor
+    let finish: (Data?) -> Void = { [weak self] data in
+      guard let self else { return }
+      defer { self.cancel() }
+      guard let data else { NSSound.beep(); return }
+      let final = self.composite(
+        data, annotations: ann, sel: rect, scale: scale, radius: view.outputCornerRadius) ?? data
+      guard let img = NSImage(data: final) else { NSSound.beep(); return }
+      TextResultController.shared.show(image: img, png: final, near: rect, screen: screen)
+    }
+    if let data = baseImage(rect, from: view, screen: screen, scale: scale) {
+      finish(data)
+    } else {
+      grab(rect, screen: screen, windowID: view.windowIDForCapture, finish)
+    }
+  }
+
   private func confirm(_ rect: NSRect, from view: SelectionView) {
     guard active, let screen = view.window?.screen else { cancel(); return }
     let ann = view.annotations
@@ -1227,6 +1253,7 @@ final class SelectionView: NSView, NSTextViewDelegate, NSTextFieldDelegate {
   var onCancel: (() -> Void)?
   var onConfirm: ((NSRect, SelectionView) -> Void)?
   var onSave: ((NSRect, SelectionView) -> Void)?
+  var onExtractText: ((NSRect, SelectionView) -> Void)?
 
   private(set) var annotations: [Annotation] = []
   /// 快照式撤销：每次修改前压一份 annotations，移动/删除/编辑都能回退
@@ -1364,7 +1391,7 @@ final class SelectionView: NSView, NSTextViewDelegate, NSTextFieldDelegate {
     let d: CGFloat = 28
     let gap: CGFloat = 6
     let inset: CGFloat = 7
-    let w = inset * 2 + d * 9 + gap * 8 + 8
+    let w = inset * 2 + d * 10 + gap * 9 + 8
     var x = sel.maxX - w
     var y = sel.minY - bh - 10
     if y < bounds.minY + 8 {
@@ -1378,7 +1405,7 @@ final class SelectionView: NSView, NSTextViewDelegate, NSTextFieldDelegate {
     for _ in 0..<5 { tools.append(NSRect(x: cx, y: bg.midY - 14, width: d, height: 28)); cx += d + gap }
     cx += 8
     var acts: [NSRect] = []
-    for _ in 0..<4 { acts.append(NSRect(x: cx, y: bg.midY - 14, width: d, height: 28)); cx += d + gap }
+    for _ in 0..<5 { acts.append(NSRect(x: cx, y: bg.midY - 14, width: d, height: 28)); cx += d + gap }
     return (bg, tools, acts)
   }
 
@@ -1726,8 +1753,9 @@ final class SelectionView: NSView, NSTextViewDelegate, NSTextFieldDelegate {
       for (i, r) in pb.actions.enumerated() where r.insetBy(dx: -3, dy: -3).contains(p) {
         switch i {
         case 0: undo()
-        case 1: onCancel?()
-        case 2: onSave?(sel, self)
+        case 1: onExtractText?(sel, self)
+        case 2: onCancel?()
+        case 3: onSave?(sel, self)
         default: onConfirm?(sel, self)
         }
         return
@@ -2603,7 +2631,7 @@ final class SelectionView: NSView, NSTextViewDelegate, NSTextFieldDelegate {
       return
     }
     for (i, r) in pb.actions.enumerated() where r.insetBy(dx: -2, dy: -2).contains(p) {
-      setTip(["撤销 ⌘Z", "取消 Esc", "保存到桌面", "完成 ⏎"][i], r)
+      setTip(["撤销 ⌘Z", "提取文字", "取消 Esc", "保存到桌面", "完成 ⏎"][i], r)
       return
     }
     if let sb = secondaryBar() {
@@ -3049,11 +3077,30 @@ final class SelectionView: NSView, NSTextViewDelegate, NSTextFieldDelegate {
     NSColor(white: 0.34, alpha: 1).setFill()
     NSRect(x: psepX, y: pb.bg.midY - 9, width: 1, height: 18).fill()
 
-    // 动作：撤销 / ✕ / ⤓ / ✓
+    // 动作：撤销 / 取字 / ✕ / ⤓ / ✓
     let acts = pb.actions
     fillGlyph(Self.undoGlyph, in: acts[0].insetBy(dx: 5.8, dy: 5.8), white)
 
-    let cx = acts[1].midX, cy = acts[1].midY
+    // 取字：放大镜 + 中间的横线（表示文字）
+    let ex = acts[1].midX, ey = acts[1].midY
+    let lens = NSBezierPath(ovalIn: NSRect(x: ex - 6.5, y: ey - 5.0, width: 10, height: 10))
+    lens.lineWidth = 1.8
+    white.setStroke()
+    lens.stroke()
+    let handle = NSBezierPath()
+    handle.move(to: NSPoint(x: ex + 2.6, y: ey - 3.4))
+    handle.line(to: NSPoint(x: ex + 7.2, y: ey - 8.0))
+    handle.lineWidth = 2.0
+    handle.lineCapStyle = .round
+    handle.stroke()
+    let bar = NSBezierPath()
+    bar.move(to: NSPoint(x: ex - 3.4, y: ey))
+    bar.line(to: NSPoint(x: ex + 0.4, y: ey))
+    bar.lineWidth = 1.4
+    bar.lineCapStyle = .round
+    bar.stroke()
+
+    let cx = acts[2].midX, cy = acts[2].midY
     let cross = NSBezierPath()
     cross.lineWidth = 2.4
     cross.lineCapStyle = .round
@@ -3064,7 +3111,7 @@ final class SelectionView: NSView, NSTextViewDelegate, NSTextFieldDelegate {
     red.setStroke()
     cross.stroke()
 
-    let sx = acts[2].midX, sy = acts[2].midY
+    let sx = acts[3].midX, sy = acts[3].midY
     let dl = NSBezierPath()
     dl.lineWidth = 2.2
     dl.lineCapStyle = .round
@@ -3079,7 +3126,7 @@ final class SelectionView: NSView, NSTextViewDelegate, NSTextFieldDelegate {
     white.setStroke()
     dl.stroke()
 
-    let gx = acts[3].midX, gy = acts[3].midY
+    let gx = acts[4].midX, gy = acts[4].midY
     let tick = NSBezierPath()
     tick.lineWidth = 2.6
     tick.lineCapStyle = .round

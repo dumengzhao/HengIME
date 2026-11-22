@@ -141,6 +141,23 @@ if [ "$CORE_TOUCHED" = "1" ]; then
   echo "  ✅ core 同步完成 —— 请重新编译 Squirrel（xcodebuild），本次只更新了 dylib/头文件"
   exit 2
 fi
+
+# 取字的推理库：ocr/ 是独立 crate，产物同步到 platforms/macos/lib/ 供打包。
+# 源码比产物新就先编译一次；编译失败只警告，不阻断截图主流程。
+OCR_LIB_SRC="$REPO_ROOT/ocr/target/release/libheng_ocr.dylib"
+OCR_LIB_DST="$SQUIRREL_DIR/lib/libheng_ocr.dylib"
+if [ ! -f "$OCR_LIB_DST" ]    || [ -n "$(/usr/bin/find "$REPO_ROOT/ocr" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "$OCR_LIB_DST" 2>/dev/null | /usr/bin/head -1)" ]; then
+  echo "  编译 heng_ocr..."
+  if ( cargo build --release --manifest-path "$REPO_ROOT/ocr/Cargo.toml" >/dev/null 2>&1 ); then
+    echo "  ✅ heng_ocr 编译完成"
+  else
+    echo "  ⚠️ heng_ocr 编译失败，本次取字功能不可用"
+  fi
+fi
+if [ -f "$OCR_LIB_SRC" ] && { [ ! -f "$OCR_LIB_DST" ] || [ "$OCR_LIB_SRC" -nt "$OCR_LIB_DST" ]; }; then
+  mkdir -p "$SQUIRREL_DIR/lib"
+  cp "$OCR_LIB_SRC" "$OCR_LIB_DST.new"     && /usr/bin/perl -e 'rename($ARGV[0],$ARGV[1]) or die "rename: $!"' "$OCR_LIB_DST.new" "$OCR_LIB_DST"     && echo "  heng_ocr 已同步"
+fi
 SRC_BIN="$APP_SRC/Contents/MacOS/Squirrel"
 NEWEST_SRC=$(/usr/bin/find "$SQUIRREL_DIR/sources" "$SQUIRREL_DIR/resources" -type f -newer "$SRC_BIN" 2>/dev/null | /usr/bin/head -3)
 if [ -n "$NEWEST_SRC" ]; then
@@ -149,6 +166,18 @@ if [ -n "$NEWEST_SRC" ]; then
   exit 1
 fi
 /usr/bin/ditto "$APP_SRC" "$STAGING"
+
+# 取字：模型（15MB）与推理库都放在 bundle 里，随包签名
+if [ -d "$REPO_ROOT/platforms/macos/data/ocr" ]; then
+  mkdir -p "$STAGING/Contents/SharedSupport/ocr"
+  /usr/bin/ditto "$REPO_ROOT/platforms/macos/data/ocr/." "$STAGING/Contents/SharedSupport/ocr/" \
+    && echo "  ocr 模型 ok"
+fi
+if [ -f "$SQUIRREL_DIR/lib/libheng_ocr.dylib" ]; then
+  mkdir -p "$STAGING/Contents/Frameworks"
+  /usr/bin/ditto "$SQUIRREL_DIR/lib/libheng_ocr.dylib" "$STAGING/Contents/Frameworks/libheng_ocr.dylib" \
+    && echo "  libheng_ocr.dylib ok"
+fi
 
 # Rime 方案补丁：仓库里的 patches/rime/rime-ice.schema.yaml 才是真相源，
 # 但 Xcode 从 platforms/macos/data/plum/ 拷（且该目录被 gitignore）。
