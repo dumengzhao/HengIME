@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Fcitx5Core REQUIRED)
 find_package(Fcitx5Utils REQUIRED)
+# 截图走 xdg-desktop-portal：用 GDBus 直接调，避免依赖 python3-gi
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 
 # heng_core cdylib：仓库根 target/ 下的构建产物（先 cargo build --release）
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
@@ -25,7 +28,7 @@ else()
 endif()
 
 add_library(${HENG_TARGET} MODULE src/hengengine.cpp)
-target_link_libraries(${HENG_TARGET} Fcitx5::Core Fcitx5::Config Fcitx5::Utils heng_core)
+target_link_libraries(${HENG_TARGET} Fcitx5::Core Fcitx5::Config Fcitx5::Utils heng_core PkgConfig::GIO)
 target_include_directories(${HENG_TARGET} PRIVATE "${REPO_ROOT}/core/include")
 set_target_properties(${HENG_TARGET} PROPERTIES PREFIX "lib" SUFFIX ".so"
     INSTALL_RPATH "${REPO_ROOT}/target/release")

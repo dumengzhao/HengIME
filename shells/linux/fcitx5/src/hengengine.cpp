@@ -7,6 +7,7 @@
 // 会话模型：每个 InputContext 一个 heng 会话。
 // 热路径：keyEvent → heng_process_key_ex 单调用取回 commit + context（v5 ABI）。
 
+#include <fcitx/action.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/event.h>
 #include <fcitx/inputcontext.h>
@@ -15,13 +16,34 @@
 #include <fcitx/inputmethodentry.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/menu.h>
+#include <fcitx/statusarea.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterfacemanager.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <gio/gio.h>
+#include <linux/uinput.h>
+#include <spawn.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <filesystem>
+#include <functional>
+#include <thread>
 #include <unordered_map>
+#include <utility>
+
+extern char **environ;
 
 extern "C" {
 #include "heng.h"
@@ -66,6 +88,545 @@ Text preeditText(const HengContext &ctx) {
     return text;
 }
 
+// ===== uinput 虚拟键盘：Linux 版的 SendInput =====
+//
+// Wayland 原生客户端（Chrome/Electron 等）收不到 IM 的 forwardKey：
+// 输入法只能提交文本/删除周边文本，不能注入按键。这里直接写 /dev/uinput，
+// 让内核把按键当成真实键盘事件投给当前焦点窗口 —— 方向键、F 区、回车
+// 都能到应用，等价于 Windows 的 SendInput。
+// 需要 /dev/uinput 可写（udev 放行一次即可），不可用时调用方回退旧路径。
+class UinputKeyboard {
+public:
+    bool ready() {
+        if (fd_ >= 0) {
+            return true;
+        }
+        if (tried_) {
+            return false;
+        }
+        tried_ = true;
+        int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+        if (fd < 0) {
+            std::fprintf(stderr, "[heng] uinput 不可用: %s\n", std::strerror(errno));
+            return false;
+        }
+        ::ioctl(fd, UI_SET_EVBIT, EV_KEY);
+        ::ioctl(fd, UI_SET_EVBIT, EV_SYN);
+        for (int k = 0; k <= KEY_MAX; ++k) {
+            ::ioctl(fd, UI_SET_KEYBIT, k);
+        }
+        struct uinput_setup setup {};
+        setup.id.bustype = BUS_USB;
+        setup.id.vendor = 0x1209;
+        setup.id.product = 0x0001;
+        setup.id.version = 1;
+        std::strncpy(setup.name, "HengIME Virtual Keyboard",
+                     UINPUT_MAX_NAME_SIZE - 1);
+        if (::ioctl(fd, UI_DEV_SETUP, &setup) < 0 ||
+            ::ioctl(fd, UI_DEV_CREATE) < 0) {
+            std::fprintf(stderr, "[heng] uinput 建设备失败: %s\n", std::strerror(errno));
+            ::close(fd);
+            return false;
+        }
+        fd_ = fd;
+        std::fprintf(stderr, "[heng] uinput 就绪\n");
+        return true;
+    }
+
+    // 返回 true = 已经以真实按键发出（调用方不要再走 IM 键路径）
+    bool send(int keysym, int mask) {
+        struct KeyOut out {};
+        if (!map(keysym, out)) {
+            return false;
+        }
+        int mods[4];
+        int n = 0;
+        if (mask & (1 << 2)) mods[n++] = KEY_LEFTCTRL;
+        if (mask & (1 << 3)) mods[n++] = KEY_LEFTALT;
+        if (mask & (1 << 6)) mods[n++] = KEY_LEFTMETA;
+        if (out.shift) mods[n++] = KEY_LEFTSHIFT;
+        for (int i = 0; i < n; ++i) emit(EV_KEY, mods[i], 1);
+        sync();
+        emit(EV_KEY, out.code, 1);
+        sync();
+        emit(EV_KEY, out.code, 0);
+        sync();
+        for (int i = n - 1; i >= 0; --i) emit(EV_KEY, mods[i], 0);
+        sync();
+        return true;
+    }
+
+private:
+    struct KeyOut {
+        int code = 0;
+        bool shift = false;
+    };
+
+    void emit(int type, int code, int value) {
+        struct input_event ev {};
+        ev.type = static_cast<uint16_t>(type);
+        ev.code = static_cast<uint16_t>(code);
+        ev.value = value;
+        if (::write(fd_, &ev, sizeof ev) != static_cast<ssize_t>(sizeof ev)) {
+            // 写失败多半是设备被移除；下次 ready() 会重新打开
+            ::close(fd_);
+            fd_ = -1;
+            tried_ = false;
+        }
+    }
+    void sync() { emit(EV_SYN, SYN_REPORT, 0); }
+
+    static int letterCode(int idx) {
+        static const int codes[26] = {
+            KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+            KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
+            KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z};
+        return codes[idx];
+    }
+
+    static bool map(int ks, KeyOut &out) {
+        // 字母键码不是按字母顺序连续的（QWERTY：KEY_A/S/D/F...），必须查表
+        if (ks >= 'a' && ks <= 'z') {
+            out = {letterCode(ks - 'a'), false};
+            return true;
+        }
+        if (ks >= 'A' && ks <= 'Z') {
+            out = {letterCode(ks - 'A'), true};
+            return true;
+        }
+        if (ks >= '0' && ks <= '9') {
+            out = {ks == '0' ? KEY_0 : KEY_1 + (ks - '1'), false};
+            return true;
+        }
+        switch (ks) {
+            case '!': out = {KEY_1, true}; return true;
+            case '@': out = {KEY_2, true}; return true;
+            case '#': out = {KEY_3, true}; return true;
+            case '$': out = {KEY_4, true}; return true;
+            case '%': out = {KEY_5, true}; return true;
+            case '^': out = {KEY_6, true}; return true;
+            case '&': out = {KEY_7, true}; return true;
+            case '*': out = {KEY_8, true}; return true;
+            case '(': out = {KEY_9, true}; return true;
+            case ')': out = {KEY_0, true}; return true;
+            case ' ': out = {KEY_SPACE, false}; return true;
+            case '\t': out = {KEY_TAB, false}; return true;
+            case '\n': out = {KEY_ENTER, false}; return true;
+            case '`': out = {KEY_GRAVE, false}; return true;
+            case '~': out = {KEY_GRAVE, true}; return true;
+            case '-': out = {KEY_MINUS, false}; return true;
+            case '_': out = {KEY_MINUS, true}; return true;
+            case '=': out = {KEY_EQUAL, false}; return true;
+            case '+': out = {KEY_EQUAL, true}; return true;
+            case '[': out = {KEY_LEFTBRACE, false}; return true;
+            case '{': out = {KEY_LEFTBRACE, true}; return true;
+            case ']': out = {KEY_RIGHTBRACE, false}; return true;
+            case '}': out = {KEY_RIGHTBRACE, true}; return true;
+            case '\\': out = {KEY_BACKSLASH, false}; return true;
+            case '|': out = {KEY_BACKSLASH, true}; return true;
+            case ';': out = {KEY_SEMICOLON, false}; return true;
+            case ':': out = {KEY_SEMICOLON, true}; return true;
+            case '\'': out = {KEY_APOSTROPHE, false}; return true;
+            case '"': out = {KEY_APOSTROPHE, true}; return true;
+            case ',': out = {KEY_COMMA, false}; return true;
+            case '<': out = {KEY_COMMA, true}; return true;
+            case '.': out = {KEY_DOT, false}; return true;
+            case '>': out = {KEY_DOT, true}; return true;
+            case '/': out = {KEY_SLASH, false}; return true;
+            case '?': out = {KEY_SLASH, true}; return true;
+            case 0xFF08: out = {KEY_BACKSPACE, false}; return true;
+            case 0xFF09: out = {KEY_TAB, false}; return true;
+            case 0xFF0D: out = {KEY_ENTER, false}; return true;
+            case 0xFF1B: out = {KEY_ESC, false}; return true;
+            case 0xFFFF: out = {KEY_DELETE, false}; return true;
+            case 0xFF63: out = {KEY_INSERT, false}; return true;
+            case 0xFF51: out = {KEY_LEFT, false}; return true;
+            case 0xFF52: out = {KEY_UP, false}; return true;
+            case 0xFF53: out = {KEY_RIGHT, false}; return true;
+            case 0xFF54: out = {KEY_DOWN, false}; return true;
+            case 0xFF50: out = {KEY_HOME, false}; return true;
+            case 0xFF57: out = {KEY_END, false}; return true;
+            case 0xFF55: out = {KEY_PAGEUP, false}; return true;
+            case 0xFF56: out = {KEY_PAGEDOWN, false}; return true;
+            case 0xFF7F: out = {KEY_NUMLOCK, false}; return true;
+            default: break;
+        }
+        if (ks >= 0xFFBE && ks <= 0xFFC9) {  // F1..F12
+            int idx = ks - 0xFFBE;           // 0..11
+            static const int fkeys[12] = {KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5,
+                                          KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10,
+                                          KEY_F11, KEY_F12};
+            out = {fkeys[idx], false};
+            return true;
+        }
+        return false;
+    }
+
+    int fd_ = -1;
+    bool tried_ = false;
+};
+
+UinputKeyboard &uinputKeyboard() {
+    static UinputKeyboard kb;
+    return kb;
+}
+
+// 外部命令拉起：posix_spawn 在 fork+exec 间不碰堆，多线程进程里最稳。
+void spawn_detached(char *const argv[]) {
+    pid_t pid = 0;
+    posix_spawnp(&pid, argv[0], nullptr, nullptr, argv, environ);
+}
+
+// 系统截图：走 xdg-desktop-portal 的交互式截图（GNOME 拉起自带截图 UI）。
+// 必须保持 D-Bus 连接直到 Response —— portal 在调用方断开时会取消请求，
+// 所以开一条常驻线程跑 GLib 主循环等结果。直接用 GDBus，不依赖 python3-gi
+// （本机 pygobject 调该方法会抛 KeyError，根本拿不到请求句柄）。
+void on_shot_response(GDBusConnection *, const gchar *, const gchar *,
+                      const gchar *, const gchar *, GVariant *params,
+                      gpointer user_data) {
+    guint32 response = 0xFFFFFFFF;
+    GVariant *results = nullptr;
+    g_variant_get(params, "(u@a{sv})", &response, &results);
+    if (results) {
+        const gchar *uri = nullptr;
+        g_variant_lookup(results, "uri", "&s", &uri);
+        std::fprintf(stderr, "[heng] 截图冻结 response=%u uri=%s\n", response,
+                     uri ? uri : "-");
+        g_variant_unref(results);
+        if (response == 0 && uri) {
+            GError *e = nullptr;
+            gchar *path = g_filename_from_uri(uri, nullptr, &e);
+            if (path) {
+                heng_shot_begin(path);
+                g_free(path);
+            } else if (e) {
+                std::fprintf(stderr, "[heng] 截图：uri 转路径失败: %s\n", e->message);
+                g_error_free(e);
+            }
+        }
+    } else {
+        std::fprintf(stderr, "[heng] 截图响应 response=%u\n", response);
+    }
+    g_main_loop_quit(static_cast<GMainLoop *>(user_data));
+}
+
+gboolean shot_timeout(gpointer user_data) {
+    g_main_loop_quit(static_cast<GMainLoop *>(user_data));
+    return G_SOURCE_REMOVE;
+}
+
+// 从 cgroup 推 portal 眼里的 app id（systemd: app-<id>-<pid>.scope）。
+// 自启动的 fcitx5 落在 app-gnome-heng\x2dfcitx5-<pid>.scope 里，
+// portal 据此把它当成独立应用（app id 非空），非交互截图会先要一次
+// 「允许截图」授权；而那次授权弹窗在没有父窗口的调用者下创建失败
+// （journal: Failed to associate portal window with parent window），
+// 结果直接 response=2 —— 表现就是「点截图没反应」。
+// 终端里手动起的 fcitx5 没有 app-*.scope，app id 为空，早就被授权过。
+static std::string portalAppIdFromCgroup() {
+    FILE *f = std::fopen("/proc/self/cgroup", "r");
+    if (!f) {
+        return {};
+    }
+    char line[1024];
+    std::string seg;
+    while (std::fgets(line, sizeof line, f)) {
+        const char *p = std::strstr(line, "app-");
+        if (!p) {
+            continue;
+        }
+        p += 4;
+        const char *end = std::strpbrk(p, "/\n");
+        seg.assign(p, end ? static_cast<size_t>(end - p) : std::strlen(p));
+        break;
+    }
+    std::fclose(f);
+    if (seg.empty()) {
+        return {};
+    }
+    // 去掉 .scope / .slice 后缀
+    for (const char *suffix : {".scope", ".slice"}) {
+        size_t n = std::strlen(suffix);
+        if (seg.size() > n && seg.compare(seg.size() - n, n, suffix) == 0) {
+            seg.erase(seg.size() - n);
+            break;
+        }
+    }
+    // 去掉末尾 -<random>（portal 正则里的最后一段）
+    size_t dash = seg.rfind('-');
+    if (dash != std::string::npos && dash + 1 < seg.size()) {
+        bool alnum = true;
+        for (size_t k = dash + 1; k < seg.size(); ++k) {
+            if (!std::isalnum(static_cast<unsigned char>(seg[k]))) {
+                alnum = false;
+            }
+        }
+        if (alnum) {
+            seg.erase(dash);
+        }
+    }
+    // 可选 launcher 前缀：GNOME 自启动的单元是 app-gnome-...
+    size_t first = seg.find('-');
+    if (first != std::string::npos && first > 0) {
+        bool alnum = true;
+        for (size_t k = 0; k < first; ++k) {
+            if (!std::isalnum(static_cast<unsigned char>(seg[k]))) {
+                alnum = false;
+            }
+        }
+        if (alnum) {
+            seg.erase(0, first + 1);
+        }
+    }
+    // systemd 单元名把 '-' 转义成反斜杠 x2d，反转义回 app id
+    std::string out;
+    for (size_t k = 0; k < seg.size(); ++k) {
+        if (seg[k] == '\\' && k + 3 < seg.size() && seg[k + 1] == 'x') {
+            char hex[3] = {seg[k + 2], seg[k + 3], 0};
+            out.push_back(static_cast<char>(std::strtol(hex, nullptr, 16)));
+            k += 3;
+        } else {
+            out.push_back(seg[k]);
+        }
+    }
+    return out;
+}
+
+// 把「允许截图」登记到 portal 权限库（等价于用户点过一次「允许」）。
+// 用户此前已在同一权限表里授权过「应用截屏」，这里只是把自动启动后
+// 被 portal 新分配的那个 app id 补上，避免走必然失败的授权弹窗。
+static void ensure_shot_permission(GDBusConnection *conn) {
+    std::string app_id = portalAppIdFromCgroup();
+    if (app_id.empty()) {
+        return;  // 空 app id 早已是 yes
+    }
+    const gchar *perms[] = {"yes", nullptr};
+    GVariant *res = g_dbus_connection_call_sync(
+        conn, "org.freedesktop.impl.portal.PermissionStore",
+        "/org/freedesktop/impl/portal/PermissionStore",
+        "org.freedesktop.impl.portal.PermissionStore", "SetPermission",
+        g_variant_new("(sbss^as)", "screenshot", TRUE, "screenshot",
+                      app_id.c_str(), perms),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr);
+    if (res) {
+        g_variant_unref(res);
+        std::fprintf(stderr, "[heng] 截图：已登记 portal 权限 app_id=%s\n",
+                     app_id.c_str());
+    } else {
+        std::fprintf(stderr, "[heng] 截图：登记 portal 权限失败 app_id=%s\n",
+                     app_id.c_str());
+    }
+}
+
+void open_system_screenshot() {
+    std::thread([] {
+        GMainContext *ctx = g_main_context_new();
+        g_main_context_push_thread_default(ctx);
+        GError *err = nullptr;
+        GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+        if (!conn) {
+            std::fprintf(stderr, "[heng] 截图：会话总线不可用: %s\n",
+                         err ? err->message : "-");
+            if (err) {
+                g_error_free(err);
+            }
+            g_main_context_pop_thread_default(ctx);
+            g_main_context_unref(ctx);
+            return;
+        }
+        // 自启动实例的 portal app id 没有截图授权：补登记，别走必失败的弹窗
+        ensure_shot_permission(conn);
+        gchar token[64];
+        g_snprintf(token, sizeof token, "heng_shot_%lld",
+                   (long long)g_get_monotonic_time());
+        GVariantBuilder opts;
+        g_variant_builder_init(&opts, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add(&opts, "{sv}", "handle_token",
+                              g_variant_new_string(token));
+        g_variant_builder_add(&opts, "{sv}", "interactive",
+                              g_variant_new_boolean(FALSE));
+        GVariant *res = g_dbus_connection_call_sync(
+            conn, "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Screenshot",
+            "Screenshot", g_variant_new("(sa{sv})", "", &opts),
+            G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, -1, nullptr, &err);
+        if (!res) {
+            std::fprintf(stderr, "[heng] 截图请求失败: %s\n", err ? err->message : "-");
+            if (err) {
+                g_error_free(err);
+            }
+            g_object_unref(conn);
+            g_main_context_pop_thread_default(ctx);
+            g_main_context_unref(ctx);
+            return;
+        }
+        gchar *path = nullptr;
+        g_variant_get(res, "(o)", &path);
+        g_variant_unref(res);
+        if (!path) {
+            g_object_unref(conn);
+            g_main_context_pop_thread_default(ctx);
+            g_main_context_unref(ctx);
+            return;
+        }
+        std::fprintf(stderr, "[heng] 截图请求已发出 %s\n", path);
+        GMainLoop *loop = g_main_loop_new(ctx, FALSE);
+        guint sub = g_dbus_connection_signal_subscribe(
+            conn, "org.freedesktop.portal.Desktop",
+            "org.freedesktop.portal.Request", "Response", path, nullptr,
+            G_DBUS_SIGNAL_FLAGS_NONE, on_shot_response, loop, nullptr);
+        GSource *timer = g_timeout_source_new_seconds(300);
+        g_source_set_callback(timer, shot_timeout, loop, nullptr);
+        guint timer_id = g_source_attach(timer, ctx);
+        g_main_loop_run(loop);
+        g_source_remove(timer_id);
+        g_dbus_connection_signal_unsubscribe(conn, sub);
+        g_main_loop_unref(loop);
+        g_free(path);
+        g_object_unref(conn);
+        g_main_context_pop_thread_default(ctx);
+        g_main_context_unref(ctx);
+    }).detach();
+}
+
+// 截图完成：临时 PNG → 桌面/衡截图-时间.png，同时放剪贴板并通知。
+// 剪贴板在 Linux 上需要一个常驻进程持有选择区（没有 wl-copy/xclip 时用
+// python3-gi + Gtk 剪贴板，持有 120 秒）。
+void shot_copy_to_clipboard(const std::string &path) {
+    // 必须用 X11 后端：GTK3 在 Wayland 下 set_image 之后别的进程读不到
+    // （实测 wayland set → wayland read 也是 None），X11 选择区由 mutter
+    // 桥接给 Wayland 应用。
+    static const char *kClipScript =
+        "import os;os.environ['GDK_BACKEND']='x11';"
+        "import sys,gi;"
+        "gi.require_version('Gtk','3.0');"
+        "from gi.repository import Gtk,Gdk,GdkPixbuf,GLib;"
+        "Gtk.init([]);"
+        "p=GdkPixbuf.Pixbuf.new_from_file(sys.argv[1]);"
+        "c=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD);"
+        "c.set_image(p);c.store();"
+        "os.unlink(sys.argv[1]);"
+        "l=GLib.MainLoop();GLib.timeout_add_seconds(120,l.quit);l.run()";
+    // 优先 wl-copy（Wayland 原生选择区，GNOME/Chrome 都能粘贴；
+    // X11 选择区虽然浏览器能用，但 GTK Wayland 应用读不到图片）。
+    // 没装 wl-clipboard 时退回 Gtk(X11) 常驻助手。
+    // 自启动实例的 PATH 不含 ~/.local/bin（wl-copy 装在那里），先补上
+    std::string cmd =
+        "PATH=\"$HOME/.local/bin:$PATH\"; "
+        "if command -v wl-copy >/dev/null 2>&1; then "
+        "wl-copy --type image/png < '" + path + "'; "
+        "else python3 -c \"" + std::string(kClipScript) + "\" '" + path + "'; fi";
+    char *const argv[] = {const_cast<char *>("sh"), const_cast<char *>("-c"),
+                          const_cast<char *>(cmd.c_str()), nullptr};
+    spawn_detached(argv);
+}
+
+void on_shot_done(void *, const char *png_path, int action) {
+    std::string src = png_path;
+    // action 1 = 保存到文件夹：弹目录选择（zenity），取消则丢弃
+    if (action == 1) {
+        std::string cmd =
+            "d=$(zenity --file-selection --directory 2>/dev/null) || { rm -f '" +
+            src +
+            "'; exit 0; }; "
+            "n=\"衡截图-$(date +%Y%m%d-%H%M%S).png\"; "
+            "cp '" +
+            src + "' \"$d/$n\" && notify-send -a 衡 截图已保存 \"$d/$n\"; "
+            "rm -f '" +
+            src + "'";
+        char *const argv[] = {const_cast<char *>("sh"), const_cast<char *>("-c"),
+                              const_cast<char *>(cmd.c_str()), nullptr};
+        spawn_detached(argv);
+        return;
+    }
+    const char *home = std::getenv("HOME");
+    if (!home) {
+        return;
+    }
+    std::string dir = std::string(home) + "/桌面";
+    if (::access(dir.c_str(), F_OK) != 0) {
+        dir = std::string(home) + "/Desktop";
+    }
+    std::time_t now = std::time(nullptr);
+    struct tm tmv {};
+    localtime_r(&now, &tmv);
+    char name[96];
+    std::strftime(name, sizeof name, "衡截图-%Y%m%d-%H%M%S.png", &tmv);
+    std::string dst = dir + "/" + name;
+    std::error_code ec;
+    std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        std::fprintf(stderr, "[heng] 截图保存失败: %s\n", ec.message().c_str());
+    } else {
+        std::fprintf(stderr, "[heng] 截图已保存 %s\n", dst.c_str());
+    }
+    // 临时文件交给剪贴板 helper，它读完会自己删掉
+    shot_copy_to_clipboard(src);
+    char *const notify[] = {const_cast<char *>("notify-send"),
+                            const_cast<char *>("-a"), const_cast<char *>("衡"),
+                            const_cast<char *>("截图已保存"),
+                            const_cast<char *>(dst.c_str()), nullptr};
+    spawn_detached(notify);
+}
+
+void open_url(const char *url);
+
+// 设置页「服务」的三类动作（值见 heng.h：2 重启 / 3 退出 / 4 打开程序目录）。
+// 重启另起进程延迟执行，不能在当前进程里等自己被杀。
+void open_install_dir() {
+    Dl_info info {};
+    if (::dladdr(reinterpret_cast<void *>(&open_install_dir), &info) &&
+        info.dli_fname) {
+        std::filesystem::path p(info.dli_fname);
+        open_url(p.parent_path().c_str());
+    }
+}
+
+void on_service(void *, int action) {
+    std::fprintf(stderr, "[heng] service action=%d\n", action);
+    switch (action) {
+        case 2: {  // SERVICE_RESTART
+            // 必须先 pkill 再起：只发 fcitx5 -d -r 时实测会留下旧实例，
+            // 两个实例的软键盘/覆盖窗叠在同一位置，关掉一个还有一个，
+            // 表现为「关不掉」。
+            char *const argv[] = {const_cast<char *>("sh"), const_cast<char *>("-c"),
+                                  const_cast<char *>(
+                                      "sleep 0.3; pkill -x fcitx5; sleep 0.8; fcitx5 -d -r"),
+                                  nullptr};
+            spawn_detached(argv);
+            break;
+        }
+        case 3: {  // SERVICE_QUIT
+            char *const argv[] = {const_cast<char *>("sh"), const_cast<char *>("-c"),
+                                  const_cast<char *>("sleep 0.3; pkill -x fcitx5"),
+                                  nullptr};
+            spawn_detached(argv);
+            break;
+        }
+        case 4:  // SERVICE_OPEN_INSTALL
+            open_install_dir();
+            break;
+        default:
+            break;
+    }
+}
+
+void open_url(const char *url) {
+    char *const argv[] = {const_cast<char *>("xdg-open"),
+                          const_cast<char *>(url), nullptr};
+    spawn_detached(argv);
+}
+
+// 状态栏菜单项：点击即执行回调。SimpleAction 的 activate 是虚函数，
+// 直接重写即可，不需要信号连接。
+class MenuItemAction : public fcitx::SimpleAction {
+public:
+    explicit MenuItemAction(std::function<void()> fn) : fn_(std::move(fn)) {}
+    void activate(fcitx::InputContext *) override { fn_(); }
+
+private:
+    std::function<void()> fn_;
+};
+
 } // namespace
 
 class HengEngine : public InputMethodEngineV2 {
@@ -85,6 +646,8 @@ private:
     void drainUiCommit(InputContext *ic, heng_session_t session);
     // 更新组合串（内联）+ 同步自绘候选窗到光标位置
     void updateUI(InputContext *ic, heng_session_t session);
+    // 软键盘按键回调：core 收到软键盘点击后转到这里，走与物理按键同一条链路
+    void handleSoftKey(heng_session_t session, int keysym, int mask);
 
     Instance *instance_;
     // UI 点击/键盘选词的提交靠这个周期 timer 从 core 取出——必须持有引用，
@@ -97,14 +660,82 @@ private:
     int last_x_ = 200;
     int last_y_ = 500;      // 光标底边 y（屏幕坐标）
     int last_caret_top_ = 460; // 光标行顶边 y
+
+    // 状态栏（托盘图标）菜单：Linux 上唯一稳定的功能入口。候选条 ☰ 依赖
+    // 自绘窗口可见，XWayland 下可能完全点不到；这里把入口挂到 fcitx5 的
+    // 状态区，托盘菜单始终可用。
+    Menu statusMenu_;
+    SimpleAction statusAction_;   // 菜单根（短文本「衡」，点开是子菜单）
+    MenuItemAction settingsAction_;
+    MenuItemAction vkbdAction_;
+    MenuItemAction emojiAction_;
+    MenuItemAction symbolsAction_;
+    MenuItemAction screenshotAction_;
+    MenuItemAction aboutAction_;
+    MenuItemAction updateAction_;
 };
 
-HengEngine::HengEngine(Instance *instance) : instance_(instance) {
+HengEngine::HengEngine(Instance *instance)
+    : instance_(instance),
+      settingsAction_([] { heng_settings_show(0); }),
+      vkbdAction_([] { heng_vkbd_toggle(); }),
+      emojiAction_([] { heng_emoji_show(); }),
+      symbolsAction_([] { heng_symbols_show(); }),
+      screenshotAction_([] { open_system_screenshot(); }),
+      aboutAction_([] { heng_settings_show(7); }),
+      updateAction_([] {
+          open_url("https://github.com/dumengzhao/HengIME/releases");
+      }) {
+    // 状态栏菜单：设置 / 软键盘 / 表情 / 符号 / 关于
+    settingsAction_.setShortText("设置");
+    settingsAction_.setIcon("preferences-system");
+    vkbdAction_.setShortText("软键盘");
+    vkbdAction_.setIcon("input-keyboard");
+    emojiAction_.setShortText("表情");
+    emojiAction_.setIcon("face-smile");
+    symbolsAction_.setShortText("符号");
+    symbolsAction_.setIcon("accessories-character-map");
+    screenshotAction_.setShortText("截图");
+    screenshotAction_.setIcon("applets-screenshooter");
+    aboutAction_.setShortText("关于");
+    aboutAction_.setIcon("help-about");
+    updateAction_.setShortText("检查更新");
+    updateAction_.setIcon("system-software-update");
+    // 顺序与 macOS 菜单一致：设置 / 表情 / 符号 / 软键盘 / 截图 / 关于 / 检查更新
+    statusMenu_.addAction(&settingsAction_);
+    statusMenu_.addAction(&emojiAction_);
+    statusMenu_.addAction(&symbolsAction_);
+    statusMenu_.addAction(&vkbdAction_);
+    statusMenu_.addAction(&screenshotAction_);
+    statusMenu_.addAction(&aboutAction_);
+    statusMenu_.addAction(&updateAction_);
+    statusAction_.setShortText("衡");
+    statusAction_.setIcon("fcitx");
+    statusAction_.setMenu(&statusMenu_);
+    auto &uiManager = instance_->userInterfaceManager();
+    uiManager.registerAction("heng-status", &statusAction_);
+    uiManager.registerAction("heng-settings", &settingsAction_);
+    uiManager.registerAction("heng-vkbd", &vkbdAction_);
+    uiManager.registerAction("heng-emoji", &emojiAction_);
+    uiManager.registerAction("heng-symbols", &symbolsAction_);
+    uiManager.registerAction("heng-screenshot", &screenshotAction_);
+    uiManager.registerAction("heng-about", &aboutAction_);
+    uiManager.registerAction("heng-update", &updateAction_);
+
     // 引擎初始化失败不致命：打字时 keyEvent 会给出提示路径（试用版直接在日志可见）
     if (heng_create(HENG_SHARED_DIR, HENG_USER_DIR) != 0) {
         const char *err = heng_last_error();
         std::fprintf(stderr, "[heng] heng_create 失败: %s\n", err ? err : "(null)");
     }
+    // 软键盘按键回传：core 只负责画键盘，真正的按键处理必须回到外壳的
+    // processKey + updateUI 链路，否则内联预编辑与候选窗定位会失联。
+    heng_set_shot_handler(on_shot_done, nullptr);
+    heng_set_service_handler(on_service, nullptr);
+    heng_set_key_handler(
+        [](void *ctx, heng_session_t session, int keysym, int mask) {
+            static_cast<HengEngine *>(ctx)->handleSoftKey(session, keysym, mask);
+        },
+        this);
     instance_->watchEvent(
         EventType::InputContextDestroyed, EventWatcherPhase::PreInputMethod,
         [this](Event &event) {
@@ -113,7 +744,10 @@ HengEngine::HengEngine(Instance *instance) : instance_(instance) {
     // 焦点离开任何输入上下文时隐藏自绘候选窗
     instance_->watchEvent(
         EventType::InputContextFocusOut, EventWatcherPhase::PreInputMethod,
-        [](Event &) { heng_ui_hide(); });
+        [](Event &) {
+            heng_ui_set_active_session(0);
+            heng_ui_hide();
+        });
     // 周期取走 UI 点击产生的提交（点击发生在引擎内部，无按键事件伴随）
     // fcitx5 的 TimeEvent 构造即 one-shot（libuv 后端触发后 setEnabled(false)）：
     // 回调须重新启用 + setNextInterval 排下一次，否则周期 drain 只跑一次
@@ -163,8 +797,13 @@ void HengEngine::endSession(InputContext *ic) {
 }
 
 void HengEngine::activate(const InputMethodEntry &, InputContextEvent &event) {
+    // 状态栏菜单项挂到当前输入上下文（托盘菜单据此渲染）
+    event.inputContext()->statusArea().addAction(StatusGroup::InputMethod,
+                                                 &statusAction_);
     // 拿焦点时提前建会话，首个按键零开销
-    sessionFor(event.inputContext());
+    heng_session_t session = sessionFor(event.inputContext());
+    // 工具窗（表情/符号/软键盘）上屏投给焦点会话，否则会落到上一个应用
+    heng_ui_set_active_session(session);
 }
 
 void HengEngine::deactivate(const InputMethodEntry &, InputContextEvent &event) {
@@ -193,6 +832,40 @@ void HengEngine::keyEvent(const InputMethodEntry &, KeyEvent &keyEvent) {
     auto *ic = keyEvent.inputContext();
     auto key = keyEvent.key();
     auto ickey = icKey(ic->uuid());
+
+    // 截图尺寸输入条：覆盖窗是 XWayland 的 override-redirect 窗口，合成器
+    // 不给它键盘焦点（X 侧 grab 也收不到物理按键），而输入法本来就能拿到
+    // 焦点应用的按键 —— 所以由这里把按键转给 core，不再上屏给应用。
+    if (heng_shot_editor_active()) {
+        if (key.isModifier()) {
+            return;
+        }
+        if (keyEvent.isRelease()) {
+            keyEvent.filterAndAccept();
+            return;
+        }
+        const int sym = static_cast<int>(key.sym());
+        int code = -9;
+        if (sym >= 0x30 && sym <= 0x39) {           // 0..9
+            code = sym;
+        } else if (sym >= 0xFFB0 && sym <= 0xFFB9) { // 小键盘 0..9
+            code = '0' + (sym - 0xFFB0);
+        } else if (sym == 0xFF08) {                  // BackSpace
+            code = -1;
+        } else if (sym == 0xFF0D || sym == 0xFF8D) { // Return / KP_Enter
+            code = -2;
+        } else if (sym == 0xFF1B) {                  // Escape
+            code = -3;
+        } else if (sym == 0xFF09) {                  // Tab
+            code = -4;
+        }
+        if (code != -9) {
+            std::fprintf(stderr, "[heng] shot 编辑器按键 code=%d\n", code);
+            heng_shot_editor_key(code);
+        }
+        keyEvent.filterAndAccept();
+        return;
+    }
 
     // 大写锁定开启：中英切换整体禁用（Caps 期间不切模式、不弹切换提示）。
     // caps 状态只能从 rawKey 取——归一化后的 key().states() 里没有这一位。
@@ -291,6 +964,79 @@ void HengEngine::drainUiCommit(InputContext *ic, heng_session_t session) {
         heng_free_string(text);
         ic->updateUserInterface(UserInterfaceComponent::InputPanel);
     }
+}
+
+void HengEngine::handleSoftKey(heng_session_t session, int keysym, int mask) {
+    // core 的软键盘把 ↓/→ 定义成 0xFF53/0xFF54（与 X11 标准的
+    // XK_Right=0xFF53、XK_Down=0xFF54 相反，macOS/Windows 外壳也按这个
+    // 约定映射）。这里统一换算成标准 keysym，后续 uinput 与 forwardKey
+    // 两条路径都按标准处理，避免「右键变下键」。
+    if (keysym == 0xFF53) {
+        keysym = 0xFF54;  // vkbd 的 ↓
+    } else if (keysym == 0xFF54) {
+        keysym = 0xFF53;  // vkbd 的 →
+    }
+    // 键盘自带功能键：截屏（-6）由外壳实现（core 在非 Windows 转给这里）
+    if (keysym == -6) {
+        open_system_screenshot();
+        return;
+    }
+    // uinput 可用时注入真实按键：应用（含 Wayland 原生 Chrome/Electron）按
+    // 普通键盘处理，方向键/F 区/回车不再依赖 forwardKey。注入的事件会再
+    // 次进入本插件的 keyEvent，所以这里直接返回，避免重复上屏。
+    if (uinputKeyboard().ready() && uinputKeyboard().send(keysym, mask)) {
+        return;
+    }
+    auto it = ics_.find(session);
+    if (it == ics_.end() || !it->second) {
+        std::fprintf(stderr, "[heng] soft ks=0x%x 会话 %llu 无对应输入上下文\n",
+                     keysym, static_cast<unsigned long long>(session));
+        return;
+    }
+    InputContext *ic = it->second;
+    if (keysym == -8) {
+        int cur = heng_get_option(session, "ascii_mode");
+        heng_set_option(session, "ascii_mode",
+                        cur == HENG_TRUE ? HENG_FALSE : HENG_TRUE);
+        updateUI(ic, session);
+        return;
+    }
+    // 与 fcitx5 自带虚拟键盘（virtualkeyboard.cpp）同一条路径：
+    // 构造 KeyEvent 交给 InputContext 走完整输入法链（含本插件的 keyEvent），
+    // 未被消费再用 forwardKey 交回宿主。不能只自己喂 librime —— 那样宿主收不到
+    // 退格/方向/回车这类「按键语义」，表现为只有字母能上屏。
+    KeyStates states;
+    if (mask & (1 << 0)) states |= KeyState::Shift;
+    if (mask & (1 << 1)) states |= KeyState::CapsLock;
+    if (mask & (1 << 2)) states |= KeyState::Ctrl;
+    if (mask & (1 << 3)) states |= KeyState::Alt;
+    if (mask & (1 << 6)) states |= KeyState::Super;
+    Key key(static_cast<KeySym>(keysym), states);
+    KeyEvent event(ic, key, false, 0);
+    bool consumed = ic->keyEvent(event);
+    if (!consumed) {
+        // forwardKey 在部分前端（Chromium/Electron、Wayland 会话）不生效，
+        // 表现就是「只有字母能上屏」。这里按文本语义兜底：
+        // 可打印字符直接 commit，退格/删除走周边文本，其余才交回宿主。
+        if (keysym == 0xFF08) {  // Backspace
+            ic->deleteSurroundingText(-1, 1);
+        } else if (keysym == 0xFFFF) {  // Delete
+            ic->deleteSurroundingText(0, 1);
+        } else if (keysym == 0xFF0D) {  // Return
+            ic->commitString("\n");
+        } else if (keysym == 0xFF09) {  // Tab
+            ic->commitString("\t");
+        } else if (keysym >= 0x20 && keysym <= 0x7E) {
+            ic->commitString(std::string(1, static_cast<char>(keysym)));
+        } else {
+            ic->forwardKey(key, false);
+            ic->forwardKey(key, true);
+        }
+    }
+    std::fprintf(stderr, "[heng] soft ks=0x%x mask=0x%x sess=%llu consumed=%d\n",
+                 keysym, mask, static_cast<unsigned long long>(session),
+                 consumed ? 1 : 0);
+    updateUI(ic, session);
 }
 
 void HengEngine::updateUI(InputContext *ic, heng_session_t session) {

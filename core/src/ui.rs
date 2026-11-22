@@ -146,6 +146,22 @@ enum UiCmd {
     VkbdKey(i32, i32),
     /// 软键盘背景按下：请求外壳开始拖动
     VkbdDrag,
+    /// 截图选区：用冻结的全屏 PNG 打开覆盖窗
+    ShotBegin(String),
+    /// 截图选区：确认（剪贴板+桌面）
+    ShotConfirm,
+    /// 截图选区：保存到文件夹（弹目录选择）
+    ShotSaveFolder,
+    /// 截图选区：取消
+    ShotCancel,
+    /// 文字工具：在 (x,y) 弹输入框
+    ShotText(f32, f32),
+    /// 文字工具：输入框返回
+    ShotTextDone(f32, f32, String),
+    /// 尺寸输入条：外壳转来的按键（-1 退格 / -2 回车 / -3 Esc / -4 Tab / 其它=字符）
+    ShotEditKey(i32),
+    /// 尺寸输入条：开/关键盘捕获窗
+    ShotKeyboard(bool),
 }
 
 static UI_CMD_TX: LazyLock<Mutex<Option<Sender<UiCmd>>>> = LazyLock::new(|| Mutex::new(None));
@@ -403,6 +419,30 @@ pub fn ui_tools_hide() {
 }
 
 /// 打开 / 关闭软键盘（PC 端自绘）。
+/// 打开截图选区覆盖窗（冻结图由外壳经 portal 抓取后传入路径）。
+pub fn ui_shot_begin(path: String) {
+    if !ensure_started() {
+        return;
+    }
+    send_cmd(UiCmd::ShotBegin(path));
+}
+
+/// 尺寸输入条是否在等键盘输入（外壳据此把按键转给 core）。
+///
+/// 为什么走外壳：覆盖窗是 XWayland 的 override-redirect 窗口，合成器不给它
+/// Wayland 键盘焦点，X 侧的 grab 也收不到物理按键（XTest 能过是因为绕过了
+/// 合成器）。而 fcitx5 引擎本来就能拿到焦点应用的按键 —— 用这条路最可靠。
+static SHOT_EDIT_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn ui_shot_editor_active() -> bool {
+    SHOT_EDIT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn ui_shot_editor_key(code: i32) {
+    send_cmd(UiCmd::ShotEditKey(code));
+}
+
 pub fn ui_vkbd_show() {
     let ok = ensure_started();
     VKBD_OPEN_AT.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
@@ -1592,6 +1632,658 @@ slint::slint! {
 // 工具面板：长驻独立窗口。表情窗与符号窗共用同一组件，差异全部走属性：
 // 列数 / 行数 / 网格位置与尺寸 / 是否显示分类栏 / 是否显示「常用」行。
 // 两个窗口都没有一级 tab：每个窗口只放一种内容，顶部固定一行常用（不随滚动）。
+// ===== 截图选区覆盖窗（Linux 自绘，对齐 macOS ScreenshotOverlay）=====
+// 全屏展示冻结的屏幕截图；拖拽选区后点「完成」保存。窗口 override-redirect、
+// 置顶、不参与焦点管理。
+export component ShotOverlay inherits Window {
+    in property <image> shot;
+    in property <bool> has-sel;
+    in property <length> sel-x;
+    in property <length> sel-y;
+    in property <length> sel-w;
+    in property <length> sel-h;
+    in property <string> size-text;
+    // ---- 左上信息条：宽 × 高 + 圆角（对齐 macOS infoBar）----
+    in property <bool> info-on;
+    in property <length> ib-x;
+    in property <length> ib-y;
+    in property <int> corner;
+    in property <string> corner-text;
+    callback size_click();
+    callback radius_click(float);
+    // ---- 尺寸编辑浮条（macOS sizeEditorRect：信息条上方再弹一条）----
+    in property <bool> size-edit-on;
+    in property <length> se-x;
+    in property <length> se-y;
+    in property <string> se-w-text;
+    in property <string> se-h-text;
+    in property <int> se-field;
+    in property <bool> se-caret-on;
+    in property <length> se-caret-x;
+    callback se_pick_field(int);
+    callback se_confirm();
+    callback ptr-down(length, length, int);
+    callback ptr-move(length, length);
+    callback ptr-up(length, length);
+    callback confirm();
+    callback cancel();
+    callback save_folder();
+    callback tool_clicked(int);
+    in property <int> tool;
+    // ---- 二级工具条 ----
+    in property <length> sb-x;
+    in property <length> sb-y;
+    in property <length> sb-w;
+    in property <float> lw-ratio;
+    in property <float> block-ratio;
+    in property <float> font-ratio;
+    in property <string> lw-text;
+    in property <string> block-text;
+    in property <string> font-text;
+    in property <int> shape-kind;
+    in property <bool> shape-filled;
+    in property <bool> mosaic-blur;
+    in property <bool> mosaic-brush;
+    in property <color> pen-color;
+    in property <color> text-color;
+    in property <bool> text-fill-on;
+    in property <color> text-fill-color;
+    // ---- 三级：颜色板 ----
+    // ---- 文字工具 ----
+    in property <bool> edit-on;
+    in property <length> edit-x;
+    in property <length> edit-y;
+    in property <length> edit-size;
+    in property <color> edit-color;
+    in property <string> edit-text;
+    in property <bool> palette-open;
+    in property <length> pal-x;
+    in property <length> pal-y;
+    in property <[color]> pal-colors;
+    in property <int> pal-count;
+    in property <int> pal-sel;
+    in property <bool> pal-first-none;
+    in property <image> img-rainbow;
+    in property <image> img-white;
+    in property <image> img-black;
+    // ---- 自定义取色 ----
+    in property <bool> custom-open;
+    in property <length> custom-x;
+    in property <length> custom-y;
+    in property <color> hue-color;
+    in property <color> chip-color;
+    in property <string> hex-text;
+    in property <float> sv-sat;
+    in property <float> sv-bright;
+    in property <float> hue-ratio;
+    callback custom_sv(float, float);
+    callback custom_hue(float);
+    callback sb_click(int);
+    callback sb_slider(int, float);
+    callback palette_pick(int);
+    // 工具条图标（core/src/icons/*.png，2x 预渲染）
+    in property <image> ic-shape;
+    in property <image> ic-arrow;
+    in property <image> ic-pen;
+    in property <image> ic-text;
+    in property <image> ic-mosaic;
+    in property <image> ic-undo;
+    in property <image> ic-cancel;
+    in property <image> ic-save;
+    in property <image> ic-done;
+    in property <length> screen-w;
+    in property <length> screen-h;
+
+    width: root.screen-w;
+    height: root.screen-h;
+    background: transparent;
+
+    Image {
+        source: root.shot;
+        x: 0; y: 0;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    // 全屏指针层：必须早于按钮声明（Slint 后声明的元素在上层），
+    // 否则会把「完成 / 取消」的点击吞掉。
+    ta := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.ptr-down(ta.mouse-x, ta.mouse-y, 0);
+            } else if (event.kind == PointerEventKind.move) {
+                root.ptr-move(ta.mouse-x, ta.mouse-y);
+            } else if (event.kind == PointerEventKind.up) {
+                root.ptr-up(ta.mouse-x, ta.mouse-y);
+            }
+        }
+    }
+
+    // 文字工具：输入中的文字预览（落笔点在 edit-x/edit-y）
+    if root.edit-on: Text {
+        x: root.edit-x;
+        y: root.edit-y - root.edit-size;
+        text: root.edit-text + "|";
+        font-size: root.edit-size;
+        color: root.edit-color;
+    }
+
+    // 选区外压暗（四块，避免整层覆盖把图也压暗）
+    Rectangle {
+        x: 0; y: 0;
+        width: parent.width;
+        height: root.has-sel ? root.sel-y : parent.height;
+        background: #00000073;
+    }
+    Rectangle {
+        x: 0; y: root.has-sel ? root.sel-y : 0;
+        width: root.has-sel ? root.sel-x : 0;
+        height: root.has-sel ? root.sel-h : 0;
+        background: #00000073;
+    }
+    Rectangle {
+        x: root.has-sel ? root.sel-x + root.sel-w : parent.width;
+        y: root.has-sel ? root.sel-y : 0;
+        width: root.has-sel ? parent.width - (root.sel-x + root.sel-w) : 0;
+        height: root.has-sel ? root.sel-h : 0;
+        background: #00000073;
+    }
+    Rectangle {
+        x: 0; y: root.has-sel ? root.sel-y + root.sel-h : 0;
+        width: parent.width;
+        height: root.has-sel ? parent.height - (root.sel-y + root.sel-h) : 0;
+        background: #00000073;
+    }
+
+    if root.has-sel: Rectangle {
+        x: root.sel-x; y: root.sel-y;
+        width: root.sel-w; height: root.sel-h;
+        border-width: 1px;
+        border-color: #ffffff;
+        border-radius: root.corner * 1px;
+        background: transparent;
+    }
+    // 8 个白色缩放把手（四角 + 四边中点），对齐 macOS
+    if root.has-sel: Rectangle { x: root.sel-x - 4px; y: root.sel-y - 4px; width: 8px; height: 8px; background: #ffffff; }
+    if root.has-sel: Rectangle { x: root.sel-x + root.sel-w * 0.5 - 4px; y: root.sel-y - 4px; width: 8px; height: 8px; background: #ffffff; }
+    if root.has-sel: Rectangle { x: root.sel-x + root.sel-w - 4px; y: root.sel-y - 4px; width: 8px; height: 8px; background: #ffffff; }
+    if root.has-sel: Rectangle { x: root.sel-x - 4px; y: root.sel-y + root.sel-h * 0.5 - 4px; width: 8px; height: 8px; background: #ffffff; }
+    if root.has-sel: Rectangle { x: root.sel-x + root.sel-w - 4px; y: root.sel-y + root.sel-h * 0.5 - 4px; width: 8px; height: 8px; background: #ffffff; }
+    if root.has-sel: Rectangle { x: root.sel-x - 4px; y: root.sel-y + root.sel-h - 4px; width: 8px; height: 8px; background: #ffffff; }
+    if root.has-sel: Rectangle { x: root.sel-x + root.sel-w * 0.5 - 4px; y: root.sel-y + root.sel-h - 4px; width: 8px; height: 8px; background: #ffffff; }
+    if root.has-sel: Rectangle { x: root.sel-x + root.sel-w - 4px; y: root.sel-y + root.sel-h - 4px; width: 8px; height: 8px; background: #ffffff; }
+
+    // 左上信息条（对齐 macOS infoBar）：宽 × 高（可点开编辑）+ 圆角滑杆
+    if root.info-on: Rectangle {
+        x: root.ib-x; y: root.ib-y;
+        width: 228px; height: 30px; border-radius: 8px;
+        background: #1f1f1ff0;
+
+        Text {
+            x: 10px; y: 0px; width: 98px; height: 30px;
+            text: root.size-text;
+            color: #f2f2f2; font-size: 12px;
+            horizontal-alignment: left; vertical-alignment: center;
+        }
+        // 圆角滑杆：macOS 里 76 宽、2px 轨道、10px 圆点
+        Rectangle {
+            x: 112px; y: 14px; width: 76px; height: 2px;
+            border-radius: 1px; background: #737373;
+        }
+        Rectangle {
+            x: 112px + root.corner * 0.76px - 5px;
+            y: 10px; width: 10px; height: 10px;
+            border-radius: 5px; background: #f2f2f2;
+        }
+        Text {
+            x: 194px; y: 0px; width: 26px; height: 30px;
+            text: root.corner-text;
+            color: #f2f2f2; font-size: 12px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        // 点「宽 × 高」：弹尺寸编辑（zenity 表单，走系统输入法）
+        TouchArea {
+            x: 0px; y: 0px; width: 108px; height: 30px;
+            clicked => { root.size_click(); }
+        }
+        // 拖圆角滑杆
+        TouchArea {
+            x: 112px; y: 4px; width: 76px; height: 22px;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down || e.kind == PointerEventKind.move) {
+                    root.radius_click(self.mouse-x / 76px);
+                }
+            }
+        }
+    }
+
+    // 尺寸编辑浮条（对齐 macOS sizeEditorRect）：信息条上方再弹一条，
+    // 宽 / 高两个输入格 + 确认；键盘输入由覆盖窗自己抓，不再开独立窗口。
+    if root.size-edit-on: Rectangle {
+        x: root.se-x; y: root.se-y;
+        width: 246px; height: 34px; border-radius: 8px;
+        background: #212121fa;
+
+        Text {
+            x: 10px; y: 0px; width: 18px; height: 34px;
+            text: "宽"; color: #e6e6e6; font-size: 11px;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            x: 30px; y: 6px; width: 50px; height: 22px;
+            border-radius: 4px; background: #383838;
+            border-width: root.se-field == 0 ? 1px : 0px;
+            border-color: #4d9cff;
+        }
+        Text {
+            x: 30px; y: 6px; width: 50px; height: 22px;
+            text: root.se-w-text; color: #f5f5f5; font-size: 12px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        TouchArea {
+            x: 30px; y: 6px; width: 50px; height: 22px;
+            clicked => { root.se_pick_field(0); }
+        }
+
+        Text {
+            x: 92px; y: 0px; width: 18px; height: 34px;
+            text: "高"; color: #e6e6e6; font-size: 11px;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            x: 110px; y: 6px; width: 50px; height: 22px;
+            border-radius: 4px; background: #383838;
+            border-width: root.se-field == 1 ? 1px : 0px;
+            border-color: #4d9cff;
+        }
+        Text {
+            x: 110px; y: 6px; width: 50px; height: 22px;
+            text: root.se-h-text; color: #f5f5f5; font-size: 12px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        TouchArea {
+            x: 110px; y: 6px; width: 50px; height: 22px;
+            clicked => { root.se_pick_field(1); }
+        }
+
+        Rectangle {
+            x: 194px; y: 6px; width: 44px; height: 22px;
+            border-radius: 5px; background: #4d4d4d;
+        }
+        Text {
+            x: 194px; y: 6px; width: 44px; height: 22px;
+            text: "确认"; color: #f0f0f0; font-size: 11px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        TouchArea {
+            x: 194px; y: 6px; width: 44px; height: 22px;
+            clicked => { root.se_confirm(); }
+        }
+
+        // 光标（macOS 输入框里的插入符）：按当前格文字长度算位置
+        if root.se-caret-on: Rectangle {
+            x: root.se-caret-x; y: 10px; width: 1px; height: 14px;
+            background: #f5f5f5;
+        }
+    }
+
+    // 顶部提示条（macOS 同款）
+    // 注意：Slint 里 length 不支持除以整数（编译能过，运行时算不出正确位置，
+    // 之前提示条就被算到屏幕外，看起来「没有工具条」）。改成乘 0.5。
+    Rectangle {
+        x: root.screen-w * 0.5 - 160px; y: 16px;
+        width: 320px; height: 34px; border-radius: 17px;
+        background: #0000008c;
+        Text {
+            text: "拖动选区 · 回车确认 · Esc / 右键取消";
+            color: #ffffff; font-size: 13px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+
+    // 一级工具条（对齐 macOS primaryBar）：5 工具 ｜ 撤销 / 取消 / 保存到文件夹 / 剪贴板+桌面
+    if root.has-sel: Rectangle {
+        x: root.sel-x + root.sel-w - 322px;
+        y: root.sel-y + root.sel-h + 46px > root.screen-h - 8px
+            ? root.sel-y + root.sel-h - 44px
+            : root.sel-y + root.sel-h + 10px;
+        width: 322px; height: 36px; border-radius: 8px;
+        background: #1f1f1fef;
+
+        for i in 5: Rectangle {
+            x: 7px + i * 34px; y: 4px; width: 28px; height: 28px;
+            background: transparent;
+            TouchArea { clicked => { root.tool_clicked(i); } }
+        }
+        if root.tool >= 0 && root.tool < 5: Rectangle {
+            x: 8px + root.tool * 34px; y: 9px; width: 26px; height: 18px;
+            border-radius: 5px; background: #4d4d4d;
+        }
+
+        // 图标：PNG（2x 抗锯齿，形状取自 macOS 同一套矢量）
+        Image { x: 7px;  y: 4px; width: 28px; height: 28px; source: root.ic-shape; }
+        Image { x: 41px; y: 4px; width: 28px; height: 28px; source: root.ic-arrow; }
+        Image { x: 75px; y: 4px; width: 28px; height: 28px; source: root.ic-pen; }
+        Image { x: 109px; y: 4px; width: 28px; height: 28px; source: root.ic-text; }
+        Image { x: 143px; y: 4px; width: 28px; height: 28px; source: root.ic-mosaic; }
+
+        Rectangle { x: 180px; y: 9px; width: 1px; height: 18px; background: #575757; }
+
+        Image { x: 189px; y: 4px; width: 28px; height: 28px; source: root.ic-undo; }
+        Image { x: 223px; y: 4px; width: 28px; height: 28px; source: root.ic-cancel; }
+        Image { x: 257px; y: 4px; width: 28px; height: 28px; source: root.ic-save; }
+        Image { x: 291px; y: 4px; width: 28px; height: 28px; source: root.ic-done; }
+
+        // 动作热区：撤销 / 取消 / 保存到文件夹 / 剪贴板+桌面
+        for i in 4: Rectangle {
+            x: 189px + i * 34px; y: 4px; width: 28px; height: 28px;
+            background: transparent;
+            TouchArea { clicked => { root.tool_clicked(5 + i); } }
+        }
+    }
+
+
+    // ===== 二级工具条（按工具切换）=====
+    if root.tool >= 0 && root.sb-w > 0px: Rectangle {
+        x: root.sb-x; y: root.sb-y; width: root.sb-w; height: 34px;
+        border-radius: 8px;
+        background: #292929f2;
+
+        // ---- 形状：矩形 / 圆 / 线 ｜ 外框 / 粗细 / 填充 ----
+        if root.tool == 0: Rectangle {
+            for i in 3: Rectangle {
+                x: 7px + i * 32px; y: 4px; width: 26px; height: 26px; border-radius: 5px;
+                background: root.shape-kind == i ? #525252 : transparent;
+                TouchArea { clicked => { root.sb_click(i); } }
+            }
+            Rectangle { x: 13px; y: 11px; width: 13px; height: 13px; border-radius: 2.5px; border-width: 1.6px; border-color: #f2f2f2; background: transparent; }
+            Rectangle { x: 45px; y: 11px; width: 13px; height: 13px; border-radius: 6.5px; border-width: 1.6px; border-color: #f2f2f2; background: transparent; }
+            Path {
+                viewbox-x: 0; viewbox-y: 0; viewbox-width: 26; viewbox-height: 26;
+                x: 77px; y: 4px; width: 26px; height: 26px;
+                commands: "M 7 19 L 19 7"; stroke: #f2f2f2; stroke-width: 1.6px;
+            }
+            Rectangle { x: 103px; y: 8px; width: 1px; height: 18px; background: #575757; }
+
+            // 外框
+            Rectangle {
+                x: 110px; y: 4px; width: 28px; height: 26px; border-radius: 5px;
+                background: !root.shape-filled ? #525252 : transparent;
+                TouchArea { clicked => { root.sb_click(3); } }
+            }
+            Rectangle { x: 117px; y: 11px; width: 14px; height: 12px; border-radius: 2px; border-width: 1.8px; border-color: #f2f2f2; background: transparent; }
+
+            // 粗细
+            Rectangle {
+                x: 144px; y: 7px; width: 76px; height: 20px;
+                background: transparent;
+                Rectangle { x: 5px; y: 9px; width: 66px; height: 2px; border-radius: 1px; background: root.shape-filled ? #424242 : #737373; }
+                Rectangle { x: root.lw-ratio * 66px; y: 5px; width: 10px; height: 10px; border-radius: 5px; background: root.shape-filled ? #616161 : #f2f2f2; }
+                TouchArea {
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down { root.sb_slider(0, (self.mouse-x - 5px) / 66px); }
+                    }
+                    moved => { root.sb_slider(0, (self.mouse-x - 5px) / 66px); }
+                }
+            }
+            Text {
+                x: 226px; y: 7px; width: 26px; height: 20px;
+                text: root.lw-text;
+                color: root.shape-filled ? #8a8a8a : #f2f2f2; font-size: 11px;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+
+            // 填充
+            Rectangle {
+                x: 258px; y: 4px; width: 28px; height: 26px; border-radius: 5px;
+                background: root.shape-filled ? #525252 : transparent;
+                TouchArea { clicked => { root.sb_click(4); } }
+            }
+            Rectangle { x: 265px; y: 11px; width: 14px; height: 12px; border-radius: 2px; background: #f2f2f2; }
+        }
+
+        // ---- 箭头 / 画笔：粗细 + 颜色 ----
+        if root.tool == 1 || root.tool == 2: Rectangle {
+            Rectangle {
+                x: 7px; y: 7px; width: 76px; height: 20px;
+                background: transparent;
+                Rectangle { x: 5px; y: 9px; width: 66px; height: 2px; border-radius: 1px; background: #737373; }
+                Rectangle { x: root.lw-ratio * 66px; y: 5px; width: 10px; height: 10px; border-radius: 5px; background: #f2f2f2; }
+                TouchArea {
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down { root.sb_slider(0, (self.mouse-x - 5px) / 66px); }
+                    }
+                    moved => { root.sb_slider(0, (self.mouse-x - 5px) / 66px); }
+                }
+            }
+            Text {
+                x: 89px; y: 7px; width: 26px; height: 20px;
+                text: root.lw-text;
+                color: #f2f2f2; font-size: 11px;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+
+        // ---- 文字：字色 / 填充 / 字号 ----
+        if root.tool == 3: Rectangle {
+            Rectangle {
+                x: 7px; y: 3px; width: 28px; height: 28px; border-radius: 5px;
+                background: transparent;
+                Text {
+                    text: "A"; color: root.text-color; font-size: 17px; font-weight: 600;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+                TouchArea { clicked => { root.sb_click(20); } }
+            }
+            Rectangle {
+                x: 41px; y: 3px; width: 28px; height: 28px; border-radius: 5px;
+                background: transparent;
+                Rectangle {
+                    x: 7px; y: 8px; width: 14px; height: 12px; border-radius: 2px;
+                    background: root.text-fill-on ? root.text-fill-color : transparent;
+                    border-width: 1px; border-color: #a0a0a0;
+                }
+                if !root.text-fill-on: Path {
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 28; viewbox-height: 28;
+                    x: 41px; y: 3px; width: 28px; height: 28px;
+                    commands: "M 21 8 L 7 20"; stroke: #ff5247; stroke-width: 1.8px;
+                }
+                TouchArea { clicked => { root.sb_click(21); } }
+            }
+            Rectangle {
+                x: 75px; y: 7px; width: 76px; height: 20px;
+                background: transparent;
+                Rectangle { x: 5px; y: 9px; width: 66px; height: 2px; border-radius: 1px; background: #737373; }
+                Rectangle { x: root.font-ratio * 66px; y: 5px; width: 10px; height: 10px; border-radius: 5px; background: #f2f2f2; }
+                TouchArea {
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down { root.sb_slider(2, (self.mouse-x - 5px) / 66px); }
+                    }
+                    moved => { root.sb_slider(2, (self.mouse-x - 5px) / 66px); }
+                }
+            }
+            Text {
+                x: 157px; y: 7px; width: 26px; height: 20px;
+                text: root.font-text;
+                color: #f2f2f2; font-size: 11px;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+
+        // ---- 马赛克：马赛克 / 模糊 ｜ 涂抹 / 框选 ｜ 像素大小 ----
+        if root.tool == 4: Rectangle {
+            for i in 4: Rectangle {
+                x: (i < 2 ? 7px + i * 50px : 112px + (i - 2) * 50px);
+                y: 5px; width: 48px; height: 24px; border-radius: 5px;
+                background: (i == 0 && !root.mosaic-blur) || (i == 1 && root.mosaic-blur)
+                    || (i == 2 && root.mosaic-brush) || (i == 3 && !root.mosaic-brush)
+                    ? #525252 : transparent;
+                TouchArea { clicked => { root.sb_click(10 + i); } }
+            }
+            Text { x: 7px; y: 5px; width: 48px; height: 24px; text: "马赛克"; font-size: 11px; color: !root.mosaic-blur ? #fafafa : #9a9a9a; horizontal-alignment: center; vertical-alignment: center; }
+            Text { x: 57px; y: 5px; width: 48px; height: 24px; text: "模糊"; font-size: 11px; color: root.mosaic-blur ? #fafafa : #9a9a9a; horizontal-alignment: center; vertical-alignment: center; }
+            Text { x: 112px; y: 5px; width: 48px; height: 24px; text: "涂抹"; font-size: 11px; color: root.mosaic-brush ? #fafafa : #9a9a9a; horizontal-alignment: center; vertical-alignment: center; }
+            Text { x: 162px; y: 5px; width: 48px; height: 24px; text: "框选"; font-size: 11px; color: !root.mosaic-brush ? #fafafa : #9a9a9a; horizontal-alignment: center; vertical-alignment: center; }
+            Rectangle { x: 107px; y: 8px; width: 1px; height: 18px; background: #575757; }
+
+            Rectangle {
+                x: 218px; y: 7px; width: 76px; height: 20px;
+                background: transparent;
+                Rectangle { x: 5px; y: 9px; width: 66px; height: 2px; border-radius: 1px; background: #737373; }
+                Rectangle { x: root.block-ratio * 66px; y: 5px; width: 10px; height: 10px; border-radius: 5px; background: #f2f2f2; }
+                TouchArea {
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down { root.sb_slider(1, (self.mouse-x - 5px) / 66px); }
+                    }
+                    moved => { root.sb_slider(1, (self.mouse-x - 5px) / 66px); }
+                }
+            }
+            Text {
+                x: 300px; y: 7px; width: 26px; height: 20px;
+                text: root.block-text;
+                color: #f2f2f2; font-size: 11px;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+
+        // ---- 颜色块 + ▾（马赛克 / 文字不需要）----
+        if root.tool != 4 && root.tool != 3: Rectangle {
+            x: root.sb-w - 51px; y: 0; width: 51px; height: 34px;
+            background: transparent;
+            Rectangle {
+                x: 0; y: 5px; width: 24px; height: 24px; border-radius: 4px;
+                background: root.pen-color;
+                border-width: 1px; border-color: #e6e6e6d9;
+                TouchArea { clicked => { root.sb_click(30); } }
+            }
+            Path {
+                viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 24;
+                x: 28px; y: 5px; width: 16px; height: 24px;
+                commands: "M 4 10 L 8 14 L 12 10"; stroke: #e6e6e6; stroke-width: 1.8px;
+            }
+            Rectangle {
+                x: 26px; y: 3px; width: 21px; height: 28px; background: transparent;
+                TouchArea { clicked => { root.sb_click(31); } }
+            }
+        }
+    }
+
+
+    // ===== 三级：颜色板 =====
+    if root.palette-open: Rectangle {
+        x: root.pal-x; y: root.pal-y; width: 190px;
+        height: root.pal-count > 12 ? 100px : 70px;
+        border-radius: 8px;
+        background: #1a1a1af7;
+        for i in 13: Rectangle {
+            x: 8px + Math.mod(i, 6) * 30px; y: 8px + Math.floor(i / 6) * 30px;
+            width: 24px; height: 24px; background: transparent;
+            if i < root.pal-count - 1: Rectangle {
+                x: 0; y: 0; width: 24px; height: 24px; border-radius: 4px;
+                background: root.pal-colors[i];
+                border-width: root.pal-sel == i ? 2px : 1px;
+                border-color: root.pal-sel == i ? #ffffff : #4a4a4a;
+                TouchArea { clicked => { root.palette_pick(i); } }
+            }
+        }
+        if root.pal-first-none: Path {
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+            x: 8px; y: 8px; width: 24px; height: 24px;
+            commands: "M 20 4 L 4 20"; stroke: #ff5247; stroke-width: 1.8px;
+        }
+        // 最后一格：彩虹 → 自定义取色
+        Rectangle {
+            x: 8px + Math.mod(root.pal-count - 1, 6) * 30px;
+            y: 8px + Math.floor((root.pal-count - 1) / 6) * 30px;
+            width: 24px; height: 24px; border-radius: 4px;
+            background: transparent;
+            border-width: root.custom-open ? 2px : 1px;
+            border-color: root.custom-open ? #ffffff : #77777799;
+            clip: true;
+            Image { x: 0; y: 0; width: parent.width; height: parent.height; source: root.img-rainbow; image-fit: fill; }
+            TouchArea { clicked => { root.palette_pick(root.pal-count - 1); } }
+        }
+    }
+
+    // ===== 自定义取色（SV + 色相）=====
+    if root.custom-open: Rectangle {
+        x: root.custom-x; y: root.custom-y; width: 216px; height: 192px;
+        border-radius: 8px;
+        background: #1f1f1ff7;
+
+        // 饱和度 / 明度
+        Rectangle {
+            x: 10px; y: 10px; width: 196px; height: 118px; border-radius: 4px;
+            background: root.hue-color;
+            clip: true;
+            Image { x: 0; y: 0; width: parent.width; height: parent.height; source: root.img-white; image-fit: fill; }
+            Image { x: 0; y: 0; width: parent.width; height: parent.height; source: root.img-black; image-fit: fill; }
+            Rectangle {
+                x: root.sv-sat * 196px - 6px; y: (1 - root.sv-bright) * 118px - 6px;
+                width: 12px; height: 12px; border-radius: 6px;
+                background: transparent;
+                border-width: 2px; border-color: #ffffff;
+            }
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        root.custom_sv(Math.max(0, Math.min(1, self.mouse-x / 196px)), Math.max(0, Math.min(1, 1 - self.mouse-y / 118px)));
+                    }
+                }
+                moved => {
+                    root.custom_sv(Math.max(0, Math.min(1, self.mouse-x / 196px)), Math.max(0, Math.min(1, 1 - self.mouse-y / 118px)));
+                }
+            }
+        }
+
+        // 色相条
+        Rectangle {
+            x: 10px; y: 136px; width: 196px; height: 14px; border-radius: 4px;
+            background: transparent;
+            clip: true;
+            Image { x: 0; y: 0; width: parent.width; height: parent.height; source: root.img-rainbow; image-fit: fill; }
+            Rectangle {
+                x: root.hue-ratio * 196px - 2px; y: -2px;
+                width: 5px; height: 18px; border-radius: 2.5px;
+                background: transparent; border-width: 2px; border-color: #ffffff;
+            }
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        root.custom_hue(Math.max(0, Math.min(1, self.mouse-x / 196px)));
+                    }
+                }
+                moved => {
+                    root.custom_hue(Math.max(0, Math.min(1, self.mouse-x / 196px)));
+                }
+            }
+        }
+
+        // 预览 + 色值
+        Rectangle {
+            x: 10px; y: 160px; width: 22px; height: 22px; border-radius: 4px;
+            background: root.chip-color;
+            border-width: 1px; border-color: #ffffffb3;
+        }
+        Text {
+            x: 40px; y: 160px; width: 120px; height: 22px;
+            text: root.hex-text; color: #d9d9d9; font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+    // 右上角 ✕（点击取消）
+    Rectangle {
+        x: parent.width - 56px; y: 16px; width: 40px; height: 40px;
+        border-radius: 20px; background: #0000008c;
+        Text {
+            text: "×"; color: #ffffff; font-size: 20px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        TouchArea { clicked => { root.cancel(); } }
+    }
+
+}
+
 // ===== 软键盘（PC 端自绘）=====
 // 绝对定位布局：x/w 以 1/4 u 为单位（1u = 44px），y/h 以行为单位（行距 47px）。
 // 这样才能做出真实键盘里「+ / 回车」跨行的键。
@@ -1902,7 +2594,8 @@ impl Platform for XPlatform {
             1 => Ok(MSW2.with(|w| w.clone())),
             2 => Ok(MSW3.with(|w| w.clone())),
             3 => Ok(MSW4.with(|w| w.clone())),
-            _ => Ok(MSW5.with(|w| w.clone())),
+            4 => Ok(MSW5.with(|w| w.clone())),
+            _ => Ok(MSW6.with(|w| w.clone())),
         }
     }
     fn run_event_loop(&self) -> Result<(), slint::PlatformError> {
@@ -1928,6 +2621,9 @@ thread_local! {
     /// 软键盘（第 5 个组件实例）
     static MSW5: Rc<MinimalSoftwareWindow> =
         MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    /// 截图覆盖窗（第 6 个组件实例）
+    static MSW6: Rc<MinimalSoftwareWindow> =
+        MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
 }
 
 /// 平台窗口后端：把预乘 ARGB 帧呈现到屏幕并回传指针事件。
@@ -1944,6 +2640,23 @@ trait UiBackend {
     fn begin_drag(&mut self, _win: u8) {}
     /// 非阻塞泵平台事件，逐个交给 sink（tag=窗口，PointerMoved/Pressed/Released/Exited/Closed）
     fn poll_events(&mut self, sink: &mut dyn FnMut(u8, WindowEvent));
+
+    /// 截图覆盖窗的键盘：回车确认 / Esc 取消（由后端抓键盘后记录）
+    fn take_shot_key(&mut self) -> Option<(u8, bool)> {
+        None
+    }
+    /// 截图文具工具：抓/放键盘（默认不实现）
+    fn grab_kbd(&mut self, _on: bool) {}
+    /// X keycode → 字符（默认不实现）
+    fn key_char(&mut self, _code: u8, _shift: bool) -> Option<char> {
+        None
+    }
+    /// 截图尺寸输入：开/关 1×1 键盘捕获窗（它才能拿到合成器的物理按键）
+    fn shot_key_window(&mut self, _on: bool) {}
+    /// 按窗口标题找窗口并把输入焦点给它（截图文字输入框用）
+    fn focus_window_by_name(&mut self, _name: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2511,6 +3224,12 @@ pub mod mac_backend {
 
 #[cfg(target_os = "linux")]
 mod x11_backend {
+    /// 真实屏幕尺寸（设备像素），由 XWindow::new 从 root 几何写入
+    pub(super) static SCREEN_PX: std::sync::Mutex<Option<(i32, i32)>> =
+        std::sync::Mutex::new(None);
+    pub(super) fn screen_px() -> Option<(i32, i32)> {
+        *SCREEN_PX.lock().unwrap()
+    }
     use super::{Argb, UiBackend, BAR_HEIGHT, X_CONN};
     use slint::platform::WindowEvent;
     use slint::LogicalPosition;
@@ -2518,6 +3237,7 @@ mod x11_backend {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::*;
     use x11rb::protocol::Event;
+    use x11rb::wrapper::ConnectionExt as _;
 
     pub struct XWindow {
         conn: Rc<x11rb::rust_connection::RustConnection>,
@@ -2548,6 +3268,31 @@ mod x11_backend {
         mapped5: bool,
         drag5: Option<(i32, i32, i32, i32)>,
         win5_w: u32,
+        /// 软键盘窗口（第 5 个窗口，独立于工具窗）
+        win6: Option<u32>,
+        gc6: Option<u32>,
+        mapped6: bool,
+        drag6: Option<(i32, i32, i32, i32)>,
+        win6_w: u32,
+        /// 截图覆盖窗（第 6 个窗口，全屏、置顶）
+        win7: Option<u32>,
+        /// 键盘捕获窗（1×1 普通窗口，只有它能让合成器把物理按键投过来）
+        win8: Option<u32>,
+        mapped8: bool,
+        gc7: Option<u32>,
+        mapped7: bool,
+        /// 截图覆盖窗抓到的按键（X keycode，36=回车 9=Esc）+ Shift 是否按下
+        shot_key: Option<(u8, bool)>,
+        /// 是否已对 Return/Esc 做了被动抓取
+        shot_keys: bool,
+        /// 抓焦点前 X 的焦点窗口（关闭文字输入时还回去）
+        prev_focus: u32,
+        /// _NET_WM_NAME 原子（按标题找窗口用，0 = 未取到）
+        net_wm_name: u32,
+        /// X 键盘映射（keycode → keysyms），文字工具用
+        keymap: Vec<u32>,
+        keymap_min: usize,
+        keymap_per: usize,
     }
 
     // void 请求统一校验：失败打印并返回 None（XWindow::new 用 ? 传导）
@@ -2570,9 +3315,23 @@ mod x11_backend {
     }
 
     impl XWindow {
+        /// 截图覆盖窗要被动抓取的键位：回车/Esc/方向键 + 尺寸输入用的
+        /// 数字、退格、Tab（X 固定 keycode）。
+        const SHOT_KEYS: [u8; 28] = [
+            36, 9, 111, 113, 114, 116, // Return / Esc / ↑ ← → ↓
+            22, 23, // Backspace / Tab
+            10, 11, 12, 13, 14, 15, 16, 17, 18, 19, // 主键盘数字 1..0
+            79, 80, 81, 82, 83, 84, 85, 86, 87, 90, // 小键盘 1..9 / 0
+        ];
         pub fn new() -> Option<Self> {
             let (conn, screen_num) = x11rb::connect(None).ok()?;
             let conn = Rc::new(conn);
+            // 记录真实屏幕尺寸：core 的 screen_size() 在 Linux 上原先写死 1920x1080，
+            // 16:10 屏（1920x1200）会让截图覆盖窗/软键盘少覆盖一截。
+            if let Some(root) = conn.setup().roots.get(screen_num) {
+                *SCREEN_PX.lock().unwrap() =
+                    Some((root.width_in_pixels as i32, root.height_in_pixels as i32));
+            }
             // 登记给 work_area_at（屏幕工作区查询）
             X_CONN.with(|c| *c.borrow_mut() = Some(conn.clone()));
             let screen = conn.setup().roots[screen_num].clone();
@@ -2638,7 +3397,7 @@ mod x11_backend {
             )?;
             check_void!(conn.create_gc(gc, win, &CreateGCAux::new()), "create_gc")?;
             conn.flush().ok()?;
-            Some(Self { conn, win, gc, mapped: false, win2: None, gc2: None, mapped2: false, win3: None, gc3: None, mapped3: false, drag2: None, win2_w: 0, win4: None, gc4: None, mapped4: false, drag4: None, win4_w: 0, win5: None, gc5: None, mapped5: false, drag5: None, win5_w: 0 })
+            Some(Self { conn, win, gc, mapped: false, win2: None, gc2: None, mapped2: false, win3: None, gc3: None, mapped3: false, drag2: None, win2_w: 0, win4: None, gc4: None, mapped4: false, drag4: None, win4_w: 0, win5: None, gc5: None, mapped5: false, drag5: None, win5_w: 0, win6: None, gc6: None, mapped6: false, drag6: None, win6_w: 0, win7: None, gc7: None, mapped7: false, win8: None, mapped8: false, shot_key: None, shot_keys: false, prev_focus: 0, net_wm_name: 0, keymap: Vec::new(), keymap_min: 8, keymap_per: 2 })
         }
 
         /// 惰性创建顶部字母区窗口（override-redirect、不接收输入，纯展示）
@@ -2896,6 +3655,286 @@ mod x11_backend {
             win_id
         }
 
+        /// 惰性创建软键盘窗口（1028×344 逻辑px；override-redirect、不夺焦点）。
+        /// 与工具窗一样是 32 位 ARGB + 独立 GC；事件走 win6 → tag 5。
+        fn ensure_vkbd(&mut self) -> Option<u32> {
+            if let Some(w) = self.win6 {
+                return Some(w);
+            }
+            let conn = &self.conn;
+            let screen = self.conn.setup().roots.first().unwrap().clone();
+            let mut visual = None;
+            for d in &screen.allowed_depths {
+                if d.depth == 32 {
+                    for v in &d.visuals {
+                        if v.class == VisualClass::TRUE_COLOR {
+                            visual = Some(*v);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(visual) = visual else {
+                eprintln!("heng-ui: 软键盘窗口未找到 32 位视觉");
+                return None;
+            };
+            let (Ok(win_id), Ok(gc), Ok(cmap)) =
+                (conn.generate_id(), conn.generate_id(), conn.generate_id())
+            else {
+                return None;
+            };
+            if check_void!(
+                conn.create_colormap(ColormapAlloc::NONE, cmap, screen.root, visual.visual_id),
+                "create_colormap6"
+            )
+            .is_none()
+            {
+                return None;
+            }
+            let aux = CreateWindowAux::new()
+                .colormap(cmap)
+                .border_pixel(0)
+                .override_redirect(1)
+                .event_mask(
+                    EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
+                );
+            let scale = super::ui_scale();
+            let cw = (super::VKBD_WIN_W * scale).round() as u16;
+            let ch = (super::VKBD_WIN_H * scale).round() as u16;
+            if check_void!(
+                conn.create_window(
+                    32,
+                    win_id,
+                    screen.root,
+                    420,
+                    640,
+                    cw,
+                    ch,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual.visual_id,
+                    &aux,
+                ),
+                "create_window6"
+            )
+            .is_none()
+            {
+                return None;
+            }
+            if check_void!(conn.create_gc(gc, win_id, &CreateGCAux::new()), "create_gc6").is_none() {
+                return None;
+            }
+            conn.flush().ok();
+            self.win6 = Some(win_id);
+            self.gc6 = Some(gc);
+            Some(win_id)
+        }
+
+        /// 惰性创建截图覆盖窗：全屏、32 位 ARGB、override-redirect、置顶。
+        fn ensure_shot(&mut self) -> Option<u32> {
+            if let Some(w) = self.win7 {
+                return Some(w);
+            }
+            let conn = &self.conn;
+            let screen = self.conn.setup().roots.first().unwrap().clone();
+            let mut visual = None;
+            for d in &screen.allowed_depths {
+                if d.depth == 32 {
+                    for v in &d.visuals {
+                        if v.class == VisualClass::TRUE_COLOR {
+                            visual = Some(*v);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(visual) = visual else {
+                eprintln!("heng-ui: 截图窗口未找到 32 位视觉");
+                return None;
+            };
+            let (Ok(win_id), Ok(gc), Ok(cmap)) =
+                (conn.generate_id(), conn.generate_id(), conn.generate_id())
+            else {
+                return None;
+            };
+            if check_void!(
+                conn.create_colormap(ColormapAlloc::NONE, cmap, screen.root, visual.visual_id),
+                "create_colormap7"
+            )
+            .is_none()
+            {
+                return None;
+            }
+            let aux = CreateWindowAux::new()
+                .colormap(cmap)
+                .border_pixel(0)
+                .override_redirect(1)
+                .event_mask(
+                    EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
+                );
+            if check_void!(
+                conn.create_window(
+                    32,
+                    win_id,
+                    screen.root,
+                    0,
+                    0,
+                    screen.width_in_pixels,
+                    screen.height_in_pixels,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual.visual_id,
+                    &aux,
+                ),
+                "create_window7"
+            )
+            .is_none()
+            {
+                return None;
+            }
+            if check_void!(conn.create_gc(gc, win_id, &CreateGCAux::new()), "create_gc7").is_none() {
+                return None;
+            }
+            conn.flush().ok();
+            self.win7 = Some(win_id);
+            self.gc7 = Some(gc);
+            Some(win_id)
+        }
+
+        /// 键盘捕获窗：1×1 的**普通（非 override-redirect）**窗口。
+        ///
+        /// 为什么需要它：Wayland 会话里合成器只把物理按键投给「活动窗口」，
+        /// 而截图覆盖窗是 override-redirect，合成器不给焦点、X 侧 grab 也
+        /// 收不到按键（XTest 能过是因为绕过了合成器）。把 1×1 普通窗口激活，
+        /// 合成器就会把 XWayland 当活动客户端，按键经 X 焦点送到这里。
+        fn ensure_keywin(&mut self) -> Option<u32> {
+            if let Some(w) = self.win8 {
+                return Some(w);
+            }
+            let screen = self.conn.setup().roots.first()?.clone();
+            let mut visual = None;
+            for d in &screen.allowed_depths {
+                if d.depth == 32 {
+                    for v in &d.visuals {
+                        if v.class == VisualClass::TRUE_COLOR {
+                            visual = Some(*v);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(visual) = visual else {
+                return None;
+            };
+            let (Ok(win_id), Ok(cmap)) = (self.conn.generate_id(), self.conn.generate_id()) else {
+                return None;
+            };
+            if check_void!(
+                self.conn
+                    .create_colormap(ColormapAlloc::NONE, cmap, screen.root, visual.visual_id),
+                "create_colormap8"
+            )
+            .is_none()
+            {
+                return None;
+            }
+            let aux = CreateWindowAux::new()
+                .colormap(cmap)
+                .background_pixel(0) // 全透明，1×1 不挡画面
+                .border_pixel(0)
+                .event_mask(
+                    EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::FOCUS_CHANGE,
+                );
+            if check_void!(
+                self.conn.create_window(
+                    32,
+                    win_id,
+                    screen.root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual.visual_id,
+                    &aux,
+                ),
+                "create_window8"
+            )
+            .is_none()
+            {
+                return None;
+            }
+            let _ = self.conn.change_property8(
+                PropMode::REPLACE,
+                win_id,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"heng-shot-key",
+            );
+            self.conn.flush().ok();
+            self.win8 = Some(win_id);
+            Some(win_id)
+        }
+
+        /// 开关键盘捕获窗：mapped 时激活它（拿按键），关闭时收回焦点。
+        fn shot_key_window(&mut self, on: bool) {
+            if on {
+                let Some(w) = self.ensure_keywin() else {
+                    return;
+                };
+                if self.mapped8 {
+                    return;
+                }
+                let _ = self.conn.map_window(w);
+                self.conn.flush().ok();
+                let root = self
+                    .conn
+                    .setup()
+                    .roots
+                    .first()
+                    .map(|s| s.root)
+                    .unwrap_or(0);
+                let atom = self
+                    .conn
+                    .intern_atom(true, b"_NET_ACTIVE_WINDOW")
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| r.atom)
+                    .unwrap_or(0);
+                if atom != 0 {
+                    let ev = ClientMessageEvent::new(32, w, atom, [1u32, 0, 0, 0, 0]);
+                    let _ = self.conn.send_event(
+                        false,
+                        root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        ev,
+                    );
+                }
+                let _ = self
+                    .conn
+                    .set_input_focus(InputFocus::PARENT, w, x11rb::CURRENT_TIME);
+                self.conn.flush().ok();
+                self.mapped8 = true;
+                super::ui_log("shot: 键盘捕获窗已激活");
+            } else if self.mapped8 {
+                if let Some(w) = self.win8 {
+                    let _ = self.conn.unmap_window(w);
+                }
+                self.conn.flush().ok();
+                self.mapped8 = false;
+                super::ui_log("shot: 键盘捕获窗已收回");
+            }
+        }
+
         fn configure(&mut self, win: u32, x: i32, y: i32, w: u32, h: u32) {
             if Some(win) == self.win2 {
                 self.win2_w = w;
@@ -2905,6 +3944,9 @@ mod x11_backend {
             }
             if Some(win) == self.win5 {
                 self.win5_w = w;
+            }
+            if Some(win) == self.win6 {
+                self.win6_w = w;
             }
             let aux = ConfigureWindowAux::new().x(x).y(y).width(w as u32).height(h as u32);
             let _ = match self.conn.configure_window(win, &aux) {
@@ -2921,6 +3963,11 @@ mod x11_backend {
             let is_letters = self.win3 == Some(win);
             let is_tools = self.win4 == Some(win);
             let is_emoji = self.win5 == Some(win);
+            // 软键盘 / 截图覆盖窗必须各自记映射状态：以前没有这两个分支，
+            // 它们的状态会落到候选窗的 self.mapped 上 —— 候选窗不可见时
+            // 关软键盘会命中 cur == mapped 提前返回，窗口永远留在屏幕上。
+            let is_vkbd = self.win6 == Some(win);
+            let is_shot = self.win7 == Some(win);
             let cur = if is_set_win {
                 self.mapped2
             } else if is_letters {
@@ -2929,6 +3976,10 @@ mod x11_backend {
                 self.mapped4
             } else if is_emoji {
                 self.mapped5
+            } else if is_vkbd {
+                self.mapped6
+            } else if is_shot {
+                self.mapped7
             } else {
                 self.mapped
             };
@@ -2949,6 +4000,10 @@ mod x11_backend {
                     self.mapped4 = mapped;
                 } else if is_emoji {
                     self.mapped5 = mapped;
+                } else if is_vkbd {
+                    self.mapped6 = mapped;
+                } else if is_shot {
+                    self.mapped7 = mapped;
                 } else {
                     self.mapped = mapped;
                 }
@@ -2965,6 +4020,10 @@ mod x11_backend {
                 self.gc4.unwrap_or(self.gc)
             } else if self.win5 == Some(win) {
                 self.gc5.unwrap_or(self.gc)
+            } else if self.win6 == Some(win) {
+                self.gc6.unwrap_or(self.gc)
+            } else if self.win7 == Some(win) {
+                self.gc7.unwrap_or(self.gc)
             } else {
                 self.gc
             };
@@ -2994,27 +4053,6 @@ mod x11_backend {
             if let Err(e) = &result {
                 eprintln!("heng-ui: put_image 失败: {e:?}");
             }
-            // 调试：回读服务器端窗口首行像素，验证 put_image 是否生效（仅候选窗）
-            if Some(win) == Some(self.win) {
-                match self.conn.get_image(
-                    ImageFormat::Z_PIXMAP,
-                    win,
-                    0,
-                    0,
-                    w as u16,
-                    1,
-                    0x00ffffff,
-                ) {
-                    Ok(cookie) => match cookie.reply() {
-                        Ok(img) => {
-                            let p0 = u32::from_le_bytes([img.data[0], img.data[1], img.data[2], 0]);
-                            eprintln!("heng-ui: 回读首像素={p0:#08x} data长度={}", img.data.len());
-                        }
-                        Err(e) => eprintln!("heng-ui: get_image reply 失败: {e}"),
-                    },
-                    Err(e) => eprintln!("heng-ui: get_image 请求失败: {e}"),
-                }
-            }
             self.conn.flush().ok();
         }
 
@@ -3026,8 +4064,23 @@ mod x11_backend {
                     Event::ButtonPress(b) => b.event,
                     Event::ButtonRelease(b) => b.event,
                     Event::LeaveNotify(l) => l.event,
+                    Event::KeyPress(k) => k.event,
                     _ => 0,
                 };
+                if let Event::KeyPress(k) = &event {
+                    let root = self
+                        .conn
+                        .setup()
+                        .roots
+                        .first()
+                        .map(|s| s.root)
+                        .unwrap_or(0);
+                    if self.shot_keys && k.event == root {
+                        self.shot_key =
+                            Some((k.detail, k.state.contains(KeyButMask::SHIFT)));
+                        continue;
+                    }
+                }
                 let tag = if Some(ev_win) == self.win2 {
                     1
                 } else if ev_win == self.win {
@@ -3036,14 +4089,22 @@ mod x11_backend {
                     3
                 } else if Some(ev_win) == self.win5 {
                     4
+                } else if Some(ev_win) == self.win6 {
+                    5
+                } else if Some(ev_win) == self.win7 {
+                    6
+                } else if Some(ev_win) == self.win8 {
+                    6
                 } else {
                     continue;
                 };
                 match event {
                     Event::MotionNotify(m) => {
                         // 拖拽中：指针事件只用于移动窗口，不透传给 UI
-                        if tag == 3 || tag == 4 {
-                            let (drag, win) = if tag == 4 {
+                        if tag == 3 || tag == 4 || tag == 5 {
+                            let (drag, win) = if tag == 5 {
+                                (self.drag6, self.win6)
+                            } else if tag == 4 {
                                 (self.drag5, self.win5)
                             } else {
                                 (self.drag4, self.win4)
@@ -3072,7 +4133,19 @@ mod x11_backend {
                             position: LogicalPosition::new(m.event_x as f32, m.event_y as f32),
                         });
                     }
+                    Event::KeyPress(k) => {
+                        if tag == 6 {
+                            // 36 = Return，9 = Esc；文字编辑时还要转字符
+                            self.shot_key =
+                                Some((k.detail, k.state.contains(KeyButMask::SHIFT)));
+                        }
+                    }
                     Event::ButtonPress(b) => {
+                        if tag == 6 && b.detail == 3 {
+                            // 右键取消（对齐 macOS 右键取消）
+                            self.shot_key = Some((9, false));
+                            continue;
+                        }
                         // 滚轮：4/5 垂直（上/下），6/7 水平（左/右），每 notch 50 逻辑px
                         if (4..=7).contains(&b.detail) {
                             let (dx, dy) = match b.detail {
@@ -3183,10 +4256,15 @@ mod x11_backend {
                         }
                     }
                     Event::ButtonRelease(b) if b.detail == 1 => {
-                        if self.drag2.is_some() || self.drag4.is_some() || self.drag5.is_some() {
+                        if self.drag2.is_some()
+                            || self.drag4.is_some()
+                            || self.drag5.is_some()
+                            || self.drag6.is_some()
+                        {
                             self.drag2 = None;
                             self.drag4 = None;
                             self.drag5 = None;
+                            self.drag6 = None;
                             let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
                             self.conn.flush().ok();
                             continue;
@@ -3223,6 +4301,18 @@ mod x11_backend {
                 let h = (ch * super::ui_scale()).round() as u32;
                 return XWindow::configure(self, win_id, x, y, w, h);
             }
+            if win == 5 {
+                if let Some(win_id) = self.ensure_vkbd() {
+                    XWindow::configure(self, win_id, x, y, w, h);
+                }
+                return;
+            }
+            if win == 6 {
+                if let Some(win_id) = self.ensure_shot() {
+                    XWindow::configure(self, win_id, x, y, w, h);
+                }
+                return;
+            }
             let w = if win == 1 {
                 self.ensure_set();
                 (640.0 * super::ui_scale()).round() as u32
@@ -3242,6 +4332,65 @@ mod x11_backend {
             XWindow::configure(self, win_id, x, y, w, h)
         }
         fn set_mapped(&mut self, win: u8, mapped: bool) {
+            if win == 6 {
+                if let Some(win_id) = self.ensure_shot() {
+                    // 注意：这里**不能**用 .check()/.reply() 做同步等待。之前用
+                    // XGrabKeyboard + reply() 抓整个键盘，一旦别的客户端正持有
+                    // 键盘 grab，请求会被挂住，UI 线程直接卡死 → 全屏覆盖窗
+                    // 关不掉（真实事故）。改成只对 Return/Esc 做被动抓取，
+                    // 且全程 fire-and-forget。
+                    if mapped {
+                        let _ = self.conn.map_window(win_id);
+                        let aux = ConfigureWindowAux::new()
+                            .stack_mode(x11rb::protocol::xproto::StackMode::ABOVE);
+                        let _ = self.conn.configure_window(win_id, &aux);
+                        let root = self
+                            .conn
+                            .setup()
+                            .roots
+                            .first()
+                            .map(|s| s.root)
+                            .unwrap_or(0);
+                        // 逐个键位被动抓取（不能用 AnyKey：fcitx5 自己
+                        // 占着全局热键，整把抓会 BadAccess 失败，连 Esc 都收
+                        // 不到）。回车/Esc/方向键 + 尺寸输入的数码键/退格/Tab
+                        // 都走 poll_events 统一收口，不需要真实键盘焦点。
+                        for key in Self::SHOT_KEYS {
+                            let _ = self.conn.grab_key(
+                                false,
+                                root,
+                                ModMask::ANY,
+                                key,
+                                GrabMode::ASYNC,
+                                GrabMode::ASYNC,
+                            );
+                        }
+                        self.shot_keys = true;
+                    } else {
+                        let _ = self.conn.unmap_window(win_id);
+                        let root = self
+                            .conn
+                            .setup()
+                            .roots
+                            .first()
+                            .map(|s| s.root)
+                            .unwrap_or(0);
+                        for key in Self::SHOT_KEYS {
+                            let _ = self.conn.ungrab_key(key, root, ModMask::ANY);
+                        }
+                        self.shot_keys = false;
+                    }
+                    self.mapped7 = mapped;
+                    self.conn.flush().ok();
+                }
+                return;
+            }
+            if win == 5 {
+                if let Some(win_id) = self.ensure_vkbd() {
+                    XWindow::set_mapped(self, win_id, mapped);
+                }
+                return;
+            }
             let win_id = match win {
                 1 => self.ensure_set(),
                 2 => self.ensure_letters(),
@@ -3252,6 +4401,18 @@ mod x11_backend {
             XWindow::set_mapped(self, win_id, mapped)
         }
         fn blit(&mut self, win: u8, buf: &[Argb], w: u32, h: u32) {
+            if win == 6 {
+                if let Some(win_id) = self.ensure_shot() {
+                    XWindow::blit(self, win_id, buf, w, h);
+                }
+                return;
+            }
+            if win == 5 {
+                if let Some(win_id) = self.ensure_vkbd() {
+                    XWindow::blit(self, win_id, buf, w, h);
+                }
+                return;
+            }
             let win_id = match win {
                 1 => self.ensure_set(),
                 2 => self.ensure_letters(),
@@ -3261,8 +4422,248 @@ mod x11_backend {
             };
             XWindow::blit(self, win_id, buf, w, h)
         }
+        /// 软键盘拖动：Slint 背景层（键以外区域）按下时发 VkbdDrag。
+        /// 与工具窗不同，这里没有固定标题带 —— 键区以外的任何位置都能拖。
+        fn begin_drag(&mut self, win: u8) {
+            if win != 5 {
+                return;
+            }
+            let Some(w) = self.win6 else { return };
+            let root = self
+                .conn
+                .setup()
+                .roots
+                .first()
+                .map(|s| s.root)
+                .unwrap_or(0);
+            let (mut wx, mut wy) = (0i32, 0i32);
+            if let Ok(cookie) = self.conn.translate_coordinates(w, root, 0, 0) {
+                if let Ok(reply) = cookie.reply() {
+                    wx = reply.dst_x as i32;
+                    wy = reply.dst_y as i32;
+                }
+            }
+            if let Ok(cookie) = self.conn.query_pointer(w) {
+                if let Ok(reply) = cookie.reply() {
+                    self.drag6 = Some((
+                        reply.root_x as i32,
+                        reply.root_y as i32,
+                        wx,
+                        wy,
+                    ));
+                }
+            }
+            let _ = self
+                .conn
+                .grab_pointer(
+                    true,
+                    w,
+                    EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )
+                .map(|c| c.reply());
+            self.conn.flush().ok();
+        }
         fn poll_events(&mut self, sink: &mut dyn FnMut(u8, WindowEvent)) {
             XWindow::poll_events(self, sink)
+        }
+        fn take_shot_key(&mut self) -> Option<(u8, bool)> {
+            self.shot_key.take()
+        }
+        fn grab_kbd(&mut self, on: bool) {
+            let Some(w) = self.ensure_shot() else { return };
+            let root = self
+                .conn
+                .setup()
+                .roots
+                .first()
+                .map(|s| s.root)
+                .unwrap_or(0);
+            if on {
+                // Wayland 会话下 XWayland 的键盘抓取常常不生效，必须先把
+                // X 输入焦点抢到覆盖窗，合成器才会把按键投过来。
+                // 先记下原来的焦点窗口，结束时还回去。
+                if let Ok(c) = self.conn.get_input_focus() {
+                    if let Ok(r) = c.reply() {
+                        if r.focus != 0 && r.focus != 1 {
+                            self.prev_focus = r.focus;
+                        }
+                    }
+                }
+                let _ = self
+                    .conn
+                    .set_input_focus(InputFocus::PARENT, w, x11rb::CURRENT_TIME);
+                // 只发请求不等回复：同步等 grab 回复曾在别的客户端持有键盘时把 UI 线程挂死
+                let _ = self.conn.grab_keyboard(
+                    false,
+                    w,
+                    x11rb::CURRENT_TIME,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                );
+            } else {
+                let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+                // 焦点还给原来的窗口（PointerRoot 在 XWayland 下不可靠，
+                // 会导致关掉截图后应用收不到键盘）
+                // 原来的焦点窗口可能已经销毁：确认还映射着再还回去
+                let mut back = self.prev_focus;
+                if back != 0 {
+                    if let Ok(c) = self.conn.get_window_attributes(back) {
+                        match c.reply() {
+                            Ok(a) if a.map_state == MapState::VIEWABLE => {}
+                            _ => back = 0,
+                        }
+                    } else {
+                        back = 0;
+                    }
+                }
+                if back != 0 {
+                    let _ = self.conn.set_input_focus(
+                        InputFocus::PARENT,
+                        back,
+                        x11rb::CURRENT_TIME,
+                    );
+                } else {
+                    let _ = self.conn.set_input_focus(
+                        InputFocus::POINTER_ROOT,
+                        root,
+                        x11rb::CURRENT_TIME,
+                    );
+                }
+            }
+            self.conn.flush().ok();
+        }
+        fn focus_window_by_name(&mut self, name: &str) -> bool {
+            use x11rb::protocol::xproto::AtomEnum;
+            if self.net_wm_name == 0 {
+                self.net_wm_name = self
+                    .conn
+                    .intern_atom(true, b"_NET_WM_NAME")
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| r.atom)
+                    .unwrap_or(0);
+            }
+            let root = match self.conn.setup().roots.first() {
+                Some(s) => s.root,
+                None => return false,
+            };
+            let mut queue = vec![root];
+            for _ in 0..400 {
+                let Some(w) = queue.pop() else { break };
+                // 名称：优先 _NET_WM_NAME(UTF8)，退回 WM_NAME
+                let mut title: Option<String> = None;
+                if self.net_wm_name != 0 {
+                    let utf8 = self.conn.intern_atom(false, b"UTF8_STRING").ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| r.atom)
+                        .unwrap_or(0);
+                    if let Ok(c) =
+                        self.conn.get_property(false, w, self.net_wm_name, utf8, 0, 256)
+                    {
+                        if let Ok(r) = c.reply() {
+                            if !r.value.is_empty() {
+                                title = Some(String::from_utf8_lossy(&r.value).to_string());
+                            }
+                        }
+                    }
+                }
+                if title.is_none() {
+                    if let Ok(c) = self.conn.get_property(
+                        false,
+                        w,
+                        AtomEnum::WM_NAME,
+                        AtomEnum::STRING,
+                        0,
+                        256,
+                    ) {
+                        if let Ok(r) = c.reply() {
+                            if !r.value.is_empty() {
+                                title = Some(String::from_utf8_lossy(&r.value).to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = title {
+                    if t.contains(name) {
+                        // Wayland 会话下 set_input_focus 往往被合成器忽略，
+                        // 必须走 EWMH 的 _NET_ACTIVE_WINDOW 请求让 mutter 激活它
+                        let atom = |n: &[u8]| -> u32 {
+                            self.conn
+                                .intern_atom(true, n)
+                                .ok()
+                                .and_then(|c| c.reply().ok())
+                                .map(|r| r.atom)
+                                .unwrap_or(0)
+                        };
+                        let active = atom(b"_NET_ACTIVE_WINDOW");
+                        if active != 0 {
+                            let data = [2u32, x11rb::CURRENT_TIME, 0, 0, 0];
+                            let ev = x11rb::protocol::xproto::ClientMessageEvent::new(
+                                32, w, active, data,
+                            );
+                            let _ = self.conn.send_event(
+                                false,
+                                root,
+                                x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                                    | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                                ev,
+                            );
+                        }
+                        let _ = self.conn
+                            .set_input_focus(InputFocus::PARENT, w, x11rb::CURRENT_TIME);
+                        self.conn.flush().ok();
+                        return true;
+                    }
+                }
+                if let Ok(c) = self.conn.query_tree(w) {
+                    if let Ok(r) = c.reply() {
+                        queue.extend(r.children);
+                    }
+                }
+            }
+            false
+        }
+        fn shot_key_window(&mut self, on: bool) {
+            XWindow::shot_key_window(self, on);
+        }
+        fn key_char(&mut self, code: u8, shift: bool) -> Option<char> {
+            if self.keymap.is_empty() {
+                let setup = self.conn.setup();
+                let min = setup.min_keycode;
+                let max = setup.max_keycode;
+                let n = max.saturating_sub(min) as usize + 1;
+                if let Ok(cookie) = self.conn.get_keyboard_mapping(min, n as u8) {
+                    if let Ok(reply) = cookie.reply() {
+                        if n > 0 && !reply.keysyms.is_empty() {
+                            self.keymap = reply.keysyms;
+                            self.keymap_min = min as usize;
+                            self.keymap_per = (self.keymap.len() / n).max(1);
+                        }
+                    }
+                }
+            }
+            if self.keymap.is_empty() {
+                return None;
+            }
+            let idx = (code as usize).checked_sub(self.keymap_min)? * self.keymap_per
+                + usize::from(shift);
+            let ks = *self.keymap.get(idx)?;
+            if (0x20..=0x7e).contains(&ks) {
+                return Some(ks as u8 as char);
+            }
+            // 小键盘数字（NumLock 开）：XK_KP_0=0xFFB0 .. XK_KP_9=0xFFB9
+            if (0xFFB0..=0xFFB9).contains(&ks) {
+                return char::from_u32('0' as u32 + (ks - 0xFFB0));
+            }
+            if ks >= 0x0100_0000 {
+                return char::from_u32(ks - 0x0100_0000);
+            }
+            None
         }
     }
 }
@@ -6090,6 +7491,1766 @@ impl VkbdState {
     }
 }
 
+// ===== 截图选区状态（Linux 自绘覆盖窗）=====
+//
+// macOS 的 ScreenshotOverlay 在系统层直接抓屏并画选区；Linux/Wayland 下
+// 第三方进程不能读屏，只能先用 xdg-desktop-portal 抓一张全屏 PNG 冻结画面，
+// 再由这里显示覆盖窗做选区，确认后裁剪、编码、交给外壳保存到桌面/剪贴板。
+struct ShotState {
+    comp: Rc<ShotOverlay>,
+    msw: Rc<MinimalSoftwareWindow>,
+    visible: Cell<bool>,
+    buf: RefCell<Vec<Argb>>,
+    rgba: RefCell<Vec<u8>>,
+    iw: Cell<u32>,
+    ih: Cell<u32>,
+    drag_start: Cell<Option<(f32, f32)>>,
+    sel: Cell<Option<(f32, f32, f32, f32)>>, // x, y, w, h（逻辑 px）
+    mode: Cell<u8>,      // 0 新建选区 / 1 移动 / 2..=9 缩放（把手 0..7）
+    press: Cell<(f32, f32)>,
+    origin: Cell<(f32, f32, f32, f32)>,
+    /// 最后一次交互时间：防呆用 —— 覆盖窗全屏置顶，万一 Esc/✕ 都没反应
+    /// （焦点/抓取异常），超时自动关闭，绝不能把用户屏幕「锁死」。
+    last: Cell<std::time::Instant>,
+    /// 覆盖窗显示时刻：硬上限用（即使一直在动，也不能无限期占屏）
+    shown_at: Cell<std::time::Instant>,
+    dbg_last: Cell<std::time::Instant>,
+    /// 注释工具：-1 未选，0 形状 / 1 箭头 / 2 画笔 / 3 文字 / 4 马赛克
+    tool: Cell<i32>,
+    anns: RefCell<Vec<ShotAnn>>,
+    draft: RefCell<Option<ShotAnn>>,
+    /// 带注释的合成结果（确认时从这里裁剪）
+    work: RefCell<Vec<u8>>,
+    // ---- 二级工具条参数 ----
+    shape_kind: Cell<i32>,
+    shape_filled: Cell<bool>,
+    line_w: Cell<f32>,
+    block: Cell<i32>,
+    mosaic_blur: Cell<bool>,
+    mosaic_brush: Cell<bool>,
+    font_size: Cell<i32>,
+    text_fill: Cell<Option<[u8; 4]>>,
+    color: Cell<[u8; 4]>,
+    text_color: Cell<[u8; 4]>,
+    // ---- 三级：颜色板 ----
+    pal_open: Cell<bool>,
+    pal_target: Cell<i32>,   // 0 画笔/形状色 1 文字色 2 文字填充
+    custom_open: Cell<bool>,
+    /// 需要贴帧（图像内容变过）
+    needs_paint: Cell<bool>,
+    /// 上次草稿重绘时刻（拖动时节流到 ~30fps）
+    draft_t: Cell<std::time::Instant>,
+    /// 上次贴帧时刻（贴帧 ~10-30ms，全屏 1920×1200，节流到 ~30fps）
+    blit_t: Cell<std::time::Instant>,
+    /// 圆角（0..100，逻辑 px；macOS cornerRadius 同款）
+    corner: Cell<i32>,
+    /// 正在拖圆角滑杆
+    radius_drag: Cell<bool>,
+    // ---- 尺寸编辑浮条（对齐 macOS sizeEditorRect）----
+    size_edit: Cell<bool>,
+    /// 当前输入框：0 宽 / 1 高
+    size_field: Cell<i32>,
+    size_w: RefCell<String>,
+    size_h: RefCell<String>,
+    /// 输入光标（每 500ms 闪一次）
+    caret_on: Cell<bool>,
+    caret_t: Cell<std::time::Instant>,
+    /// 点选区外时记住原选区，松手没拖动就还原（macOS 同款）
+    sel_before: Cell<Option<(f32, f32, f32, f32)>>,
+    /// 本次按下是否是「准备新选区」（还没动）
+    new_drag: Cell<bool>,
+    // ---- 文字工具 ----
+    text_editing: Cell<bool>,
+    text_pos: Cell<(f32, f32)>,
+    text_buf: RefCell<String>,
+    /// 已提交的文字注释：(x, y, 字号, 颜色, 文本)，逻辑 px
+    text_anns: RefCell<Vec<(f32, f32, f32, [u8; 4], String)>>,
+    /// 1 = 请求抓键盘 / -1 = 放 / 0 = 无
+    grab_req: Cell<i8>,
+    /// 文字输入框弹出后，一直尝试把焦点给它，直到这个时刻
+    focus_until: Cell<Option<std::time::Instant>>,
+    hue: Cell<f32>,
+    sat: Cell<f32>,
+    bright: Cell<f32>,
+}
+
+/// 圆角裁切：把圆角外的像素 alpha 归零（边缘 1px 渐变，近似 CoreGraphics 抗锯齿）
+fn apply_round_alpha(buf: &mut [u8], w: u32, h: u32, r: f32) {
+    if r <= 0.5 || w == 0 || h == 0 {
+        return;
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let r = r.min(wf * 0.5).min(hf * 0.5);
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            // 角外区域：到最近圆角圆心的距离超半径 → 透明
+            if px >= r && px <= wf - r || py >= r && py <= hf - r {
+                continue;
+            }
+            let cx = if px < r { r } else { wf - r };
+            let cy = if py < r { r } else { hf - r };
+            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            let cov = (r - d + 0.5).clamp(0.0, 1.0);
+            if cov < 1.0 {
+                let o = ((y * w + x) * 4) as usize;
+                buf[o + 3] = (buf[o + 3] as f32 * cov) as u8;
+            }
+        }
+    }
+}
+
+fn load_png_rgba(path: &str) -> Option<(Vec<u8>, u32, u32)> {
+    let file = std::fs::File::open(path).ok()?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width, info.height);
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for px in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((rgba, w, h))
+}
+
+#[derive(Clone)]
+struct ShotAnn {
+    tool: i32,                 // 0 形状 1 箭头 2 画笔 3 文字 4 马赛克
+    pts: Vec<(f32, f32)>,      // 设备像素
+    color: [u8; 4],
+    width: f32,
+    shape: i32,                // 形状工具：0 矩形 / 1 圆 / 2 线
+    filled: bool,              // 形状工具：填充
+    block: i32,                // 马赛克：块大小
+    brush_mode: bool,          // 马赛克：涂抹（true）/ 框选（false）
+    blur: bool,                // 马赛克：模糊（true）/ 打码（false）
+}
+
+fn ann_blend(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, c: [u8; 4], alpha: f32) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return;
+    }
+    let o = ((y as u32 * w + x as u32) * 4) as usize;
+    let a = (c[3] as f32 / 255.0) * alpha;
+    for i in 0..3 {
+        buf[o + i] = (buf[o + i] as f32 * (1.0 - a) + c[i] as f32 * a) as u8;
+    }
+}
+
+fn ann_disc(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, r: f32, c: [u8; 4]) {
+    let r = r.max(0.5);
+    let (x0, x1) = ((cx - r).floor() as i32, (cx + r).ceil() as i32);
+    let (y0, y1) = ((cy - r).floor() as i32, (cy + r).ceil() as i32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            if dx * dx + dy * dy <= r * r {
+                ann_blend(buf, w, h, x, y, c, 1.0);
+            }
+        }
+    }
+}
+
+fn ann_line(buf: &mut [u8], w: u32, h: u32, x0: f32, y0: f32, x1: f32, y1: f32, lw: f32, c: [u8; 4]) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let steps = len.ceil() as i32;
+    let r = (lw * 0.5).max(0.6);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        ann_disc(buf, w, h, x0 + dx * t, y0 + dy * t, r, c);
+    }
+}
+
+fn ann_mosaic(base: &[u8], buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, brush: f32, block: i32) {
+    let b = block.max(2);
+    let bx = (cx as i32 / b) * b;
+    let by = (cy as i32 / b) * b;
+    let mut sum = [0u32; 3];
+    let mut n = 0u32;
+    for y in by..(by + b).min(h as i32) {
+        for x in bx..(bx + b).min(w as i32) {
+            let o = ((y as u32 * w + x as u32) * 4) as usize;
+            for i in 0..3 {
+                sum[i] += base[o + i] as u32;
+            }
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    let col = [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, 255];
+    let r = brush * 0.5;
+    for y in (cy - r) as i32..=(cy + r) as i32 {
+        for x in (cx - r) as i32..=(cx + r) as i32 {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            if dx * dx + dy * dy <= r * r {
+                ann_blend(buf, w, h, x, y, col, 1.0);
+            }
+        }
+    }
+}
+
+/// 模糊：把点附近 block×block 的均值色铺成一小块（近似毛玻璃）
+fn ann_blur(base: &[u8], buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, brush: f32, block: i32) {
+    let b = (block * 2).max(2);
+    let bx = (cx as i32 / b) * b;
+    let by = (cy as i32 / b) * b;
+    let mut sum = [0u32; 3];
+    let mut n = 0u32;
+    for y in by..(by + b).min(h as i32) {
+        for x in bx..(bx + b).min(w as i32) {
+            let o = ((y as u32 * w + x as u32) * 4) as usize;
+            for i in 0..3 {
+                sum[i] += base[o + i] as u32;
+            }
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    let col = [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, 255];
+    let r = brush * 0.5;
+    for y in (cy - r) as i32..=(cy + r) as i32 {
+        for x in (cx - r) as i32..=(cx + r) as i32 {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            if dx * dx + dy * dy <= r * r {
+                ann_blend(buf, w, h, x, y, col, 1.0);
+            }
+        }
+    }
+}
+
+fn draw_ann(buf: &mut [u8], base: &[u8], w: u32, h: u32, a: &ShotAnn) {
+    if a.pts.is_empty() {
+        return;
+    }
+    match a.tool {
+        0 => {
+            if a.pts.len() >= 2 {
+                let (x0, y0) = a.pts[0];
+                let (x1, y1) = *a.pts.last().unwrap();
+                let (l, r) = (x0.min(x1), x0.max(x1));
+                let (t, b) = (y0.min(y1), y0.max(y1));
+                match a.shape {
+                    1 => {
+                        // 圆 / 椭圆
+                        let (cx, cy) = ((l + r) * 0.5, (t + b) * 0.5);
+                        let (rx, ry) = ((r - l) * 0.5, (b - t) * 0.5);
+                        if a.filled {
+                            for y in t as i32..=b as i32 {
+                                for x in l as i32..=r as i32 {
+                                    let dx = (x as f32 + 0.5 - cx) / rx.max(0.5);
+                                    let dy = (y as f32 + 0.5 - cy) / ry.max(0.5);
+                                    if dx * dx + dy * dy <= 1.0 {
+                                        ann_blend(buf, w, h, x, y, a.color, 1.0);
+                                    }
+                                }
+                            }
+                        } else {
+                            let steps = ((rx + ry) * 4.0) as i32;
+                            for i in 0..=steps {
+                                let ang = i as f32 / steps as f32 * std::f32::consts::TAU;
+                                ann_disc(buf, w, h, cx + ang.cos() * rx, cy + ang.sin() * ry,
+                                         (a.width * 0.5).max(0.6), a.color);
+                            }
+                        }
+                    }
+                    2 => {
+                        // 直线
+                        ann_line(buf, w, h, x0, y0, x1, y1, a.width, a.color);
+                    }
+                    _ => {
+                        if a.filled {
+                            for y in t as i32..=b as i32 {
+                                for x in l as i32..=r as i32 {
+                                    ann_blend(buf, w, h, x, y, a.color, 1.0);
+                                }
+                            }
+                        } else {
+                            ann_line(buf, w, h, l, t, r, t, a.width, a.color);
+                            ann_line(buf, w, h, r, t, r, b, a.width, a.color);
+                            ann_line(buf, w, h, r, b, l, b, a.width, a.color);
+                            ann_line(buf, w, h, l, b, l, t, a.width, a.color);
+                        }
+                    }
+                }
+            }
+        }
+        1 => {
+            // 箭头：主杆 + 两条箭头边
+            if a.pts.len() >= 2 {
+                let (x0, y0) = a.pts[0];
+                let (x1, y1) = *a.pts.last().unwrap();
+                ann_line(buf, w, h, x0, y0, x1, y1, a.width, a.color);
+                let ang = (y1 - y0).atan2(x1 - x0);
+                let len = (a.width * 3.0).max(10.0);
+                for s in [-0.5f32, 0.5] {
+                    let aa = ang + std::f32::consts::PI + s;
+                    ann_line(buf, w, h, x1, y1, x1 + aa.cos() * len, y1 + aa.sin() * len, a.width, a.color);
+                }
+            }
+        }
+        2 => {
+            for i in 1..a.pts.len() {
+                ann_line(buf, w, h, a.pts[i - 1].0, a.pts[i - 1].1, a.pts[i].0, a.pts[i].1, a.width, a.color);
+            }
+        }
+        4 => {
+            let block = a.block.max(2);
+            if a.brush_mode {
+                for &(x, y) in &a.pts {
+                    if a.blur {
+                        ann_blur(base, buf, w, h, x, y, a.width, block);
+                    } else {
+                        ann_mosaic(base, buf, w, h, x, y, a.width, block);
+                    }
+                }
+            } else if a.pts.len() >= 2 {
+                let (x0, y0) = a.pts[0];
+                let (x1, y1) = *a.pts.last().unwrap();
+                let (l, t) = (x0.min(x1) as i32, y0.min(y1) as i32);
+                let (r, b) = (x0.max(x1) as i32, y0.max(y1) as i32);
+                for by in (t..b).step_by(block as usize) {
+                    for bx in (l..r).step_by(block as usize) {
+                        let cx = bx as f32 + block as f32 * 0.5;
+                        let cy = by as f32 + block as f32 * 0.5;
+                        if a.blur {
+                            ann_blur(base, buf, w, h, cx, cy, block as f32, block);
+                        } else {
+                            ann_mosaic(base, buf, w, h, cx, cy, block as f32, block);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 截图文字用的字体（系统里挑一个能显示中文的），返回 (数据, 集合索引)
+fn text_font() -> Option<&'static (Vec<u8>, u32)> {
+    static F: std::sync::OnceLock<Option<(Vec<u8>, u32)>> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        let mut cands: Vec<String> = vec![
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".into(),
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc".into(),
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".into(),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf".into(),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            for name in ["NotoSansCJK-Regular.ttc", "wqy-microhei.ttc"] {
+                cands.push(format!("{home}/.local/share/fonts/{name}"));
+            }
+        }
+        for path in cands {
+            if let Ok(data) = std::fs::read(&path) {
+                return Some((data, 0));
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+/// 把一行文字烘焙到 RGBA 缓冲（设备像素）。返回文本宽度。
+fn bake_text(
+    dst: &mut [u8],
+    w: u32,
+    h: u32,
+    x: f32,
+    y_top: f32,
+    size: f32,
+    color: [u8; 4],
+    text: &str,
+) -> f32 {
+    use swash::scale::{Render, ScaleContext, Source};
+    let Some((data, index)) = text_font() else {
+        return 0.0;
+    };
+    let Some(font) = swash::FontRef::from_index(data.as_slice(), *index as usize) else {
+        return 0.0;
+    };
+    let charmap = font.charmap();
+    let mut ctx = ScaleContext::new();
+    let mut scaler = ctx.builder(font).size(size).hint(true).build();
+    let mut render = Render::new(&[Source::Outline]);
+    render.format(swash::zeno::Format::Alpha);
+    let metrics = font.metrics(&[]).scale(size);
+    let ascent = metrics.ascent;
+    let baseline = y_top + ascent;
+    let gmetrics = font.glyph_metrics(&[]).scale(size);
+    let mut pen = x;
+    for ch in text.chars() {
+        let gid = charmap.map(ch);
+        if let Some(img) = render.render(&mut scaler, gid) {
+            let px = pen + img.placement.left as f32;
+            let py = baseline - img.placement.top as f32;
+            let iw = img.placement.width as i32;
+            let ih = img.placement.height as i32;
+            for row in 0..ih {
+                for col in 0..iw {
+                    let a = img.data[(row * iw + col) as usize];
+                    if a == 0 {
+                        continue;
+                    }
+                    ann_blend(
+                        dst,
+                        w,
+                        h,
+                        px as i32 + col,
+                        py as i32 + row,
+                        color,
+                        a as f32 / 255.0,
+                    );
+                }
+            }
+        }
+        pen += gmetrics.advance_width(gid);
+    }
+    pen - x
+}
+
+/// 截图注释的预设颜色（对齐 macOS presets，11 色）
+const SHOT_PRESETS: [[u8; 4]; 11] = [
+    [255, 69, 59, 255],
+    [255, 148, 51, 255],
+    [255, 214, 51, 255],
+    [77, 217, 115, 255],
+    [51, 184, 242, 255],
+    [74, 115, 255, 255],
+    [166, 102, 242, 255],
+    [255, 102, 179, 255],
+    [255, 255, 255, 255],
+    [140, 140, 140, 255],
+    [26, 26, 26, 255],
+];
+
+/// HSV → RGB（h 0..360，s/v 0..1）
+fn shot_hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 4] {
+    let h = h.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        255,
+    ]
+}
+
+/// RGB → HSV
+fn shot_rgb_to_hsv(c: [u8; 4]) -> (f32, f32, f32) {
+    let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let h = if d == 0.0 {
+        0.0
+    } else if mx == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if mx == 0.0 { 0.0 } else { d / mx };
+    (h.rem_euclid(360.0), s, mx)
+}
+
+/// 加载内置 PNG 图标（core/src/icons）。Straight alpha，Slint 会自行预乘。
+fn load_icon(bytes: &[u8]) -> slint::Image {
+    let mut reader = match png::Decoder::new(std::io::Cursor::new(bytes)).read_info() {
+        Ok(r) => r,
+        Err(_) => return slint::Image::default(),
+    };
+    let size = match reader.output_buffer_size() {
+        Some(s) => s,
+        None => return slint::Image::default(),
+    };
+    let mut buf = vec![0u8; size];
+    let Ok(info) = reader.next_frame(&mut buf) else {
+        return slint::Image::default();
+    };
+    let (w, h) = (info.width, info.height);
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        _ => return slint::Image::default(),
+    };
+    let mut pb = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+    pb.make_mut_bytes().copy_from_slice(&rgba);
+    slint::Image::from_rgba8(pb)
+}
+
+impl ShotState {
+    const WIN: u8 = 6;
+
+    fn new(comp: Rc<ShotOverlay>, msw: Rc<MinimalSoftwareWindow>) -> Self {
+        // 工具条图标：一次解码，之后复用
+        comp.set_ic_shape(load_icon(include_bytes!("icons/shape.png")));
+        comp.set_ic_arrow(load_icon(include_bytes!("icons/arrow.png")));
+        comp.set_ic_pen(load_icon(include_bytes!("icons/pen.png")));
+        comp.set_ic_text(load_icon(include_bytes!("icons/text.png")));
+        comp.set_ic_mosaic(load_icon(include_bytes!("icons/mosaic.png")));
+        comp.set_ic_undo(load_icon(include_bytes!("icons/undo.png")));
+        comp.set_ic_cancel(load_icon(include_bytes!("icons/cancel.png")));
+        comp.set_ic_save(load_icon(include_bytes!("icons/save.png")));
+        comp.set_ic_done(load_icon(include_bytes!("icons/done.png")));
+        comp.set_img_rainbow(load_icon(include_bytes!("icons/grad-rainbow.png")));
+        comp.set_img_white(load_icon(include_bytes!("icons/grad-white.png")));
+        comp.set_img_black(load_icon(include_bytes!("icons/grad-black.png")));
+        Self {
+            comp,
+            msw,
+            visible: Cell::new(false),
+            buf: RefCell::new(Vec::new()),
+            rgba: RefCell::new(Vec::new()),
+            iw: Cell::new(0),
+            ih: Cell::new(0),
+            drag_start: Cell::new(None),
+            sel: Cell::new(None),
+            mode: Cell::new(0),
+            press: Cell::new((0.0, 0.0)),
+            origin: Cell::new((0.0, 0.0, 0.0, 0.0)),
+            last: Cell::new(std::time::Instant::now()),
+            shown_at: Cell::new(std::time::Instant::now()),
+            dbg_last: Cell::new(std::time::Instant::now()),
+            tool: Cell::new(-1),
+            anns: RefCell::new(Vec::new()),
+            draft: RefCell::new(None),
+            work: RefCell::new(Vec::new()),
+            shape_kind: Cell::new(0),
+            shape_filled: Cell::new(false),
+            line_w: Cell::new(4.0),
+            block: Cell::new(6),
+            mosaic_blur: Cell::new(false),
+            mosaic_brush: Cell::new(false),
+            font_size: Cell::new(28),
+            text_fill: Cell::new(None),
+            color: Cell::new([255, 69, 58, 255]),
+            text_color: Cell::new([255, 69, 58, 255]),
+            pal_open: Cell::new(false),
+            pal_target: Cell::new(0),
+            custom_open: Cell::new(false),
+            needs_paint: Cell::new(true),
+            draft_t: Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            blit_t: Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            corner: Cell::new(0),
+            radius_drag: Cell::new(false),
+            size_edit: Cell::new(false),
+            size_field: Cell::new(0),
+            size_w: RefCell::new(String::new()),
+            size_h: RefCell::new(String::new()),
+            caret_on: Cell::new(true),
+            caret_t: Cell::new(std::time::Instant::now()),
+            sel_before: Cell::new(None),
+            new_drag: Cell::new(false),
+            text_editing: Cell::new(false),
+            text_pos: Cell::new((0.0, 0.0)),
+            text_buf: RefCell::new(String::new()),
+            text_anns: RefCell::new(Vec::new()),
+            grab_req: Cell::new(0),
+            focus_until: Cell::new(None),
+            hue: Cell::new(0.0),
+            sat: Cell::new(1.0),
+            bright: Cell::new(1.0),
+        }
+    }
+
+    fn show(&self, backend: &mut Box<dyn UiBackend>, path: &str) -> bool {
+        let Some((rgba, w, h)) = load_png_rgba(path) else {
+            ui_log(&format!("shot: 读图失败 {path}"));
+            return false;
+        };
+        let scale = ui_scale();
+        let (sw_pt, sh_pt) = screen_size();
+        self.comp.set_screen_w(sw_pt as f32);
+        self.comp.set_screen_h(sh_pt as f32);
+        // MinimalSoftwareWindow 的尺寸不会跟着组件属性走，必须显式设置，
+        // 否则命中测试仍按默认 800x600 算，按钮点不到。
+        self.msw
+            .window()
+            .set_size(slint::LogicalSize::new(sw_pt as f32, sh_pt as f32));
+        let mut pb = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+        pb.make_mut_bytes().copy_from_slice(&rgba);
+        self.comp.set_shot(slint::Image::from_rgba8(pb));
+        *self.rgba.borrow_mut() = rgba;
+        *self.work.borrow_mut() = self.rgba.borrow().clone();
+        self.iw.set(w);
+        self.ih.set(h);
+        self.anns.borrow_mut().clear();
+        *self.draft.borrow_mut() = None;
+        self.tool.set(-1);
+        self.comp.set_tool(-1);
+        self.pal_open.set(false);
+        self.custom_open.set(false);
+        self.text_anns.borrow_mut().clear();
+        self.text_editing.set(false);
+        self.text_buf.borrow_mut().clear();
+        self.comp.set_edit_on(false);
+        self.comp.set_edit_text("".into());
+        self.sync_sb();
+        ui_log(&format!("shot: 冻结图 {w}x{h}，屏幕 {:?}", screen_size()));
+        self.drag_start.set(None);
+        self.sel.set(None);
+        self.corner.set(0);
+        self.radius_drag.set(false);
+        self.size_edit.set(false);
+        SHOT_EDIT_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.comp.set_size_edit_on(false);
+        self.last.set(std::time::Instant::now());
+        self.shown_at.set(std::time::Instant::now());
+        self.comp.set_has_sel(false);
+        self.comp.set_info_on(false);
+        // 冻结图已读进内存，源文件（portal 落在图片目录里的临时图）删掉
+        let _ = std::fs::remove_file(path);
+        backend.configure(
+            Self::WIN,
+            0,
+            0,
+            (sw_pt as f32 * scale).round() as u32,
+            (sh_pt as f32 * scale).round() as u32,
+        );
+        if !self.visible.get() {
+            backend.set_mapped(Self::WIN, true);
+            // 覆盖窗是 override-redirect，拿不到键盘：整个截图会话都由
+            // 1×1 键盘捕获窗接管，回车确认 / Esc 取消 / 方向键微调才可用。
+            backend.shot_key_window(true);
+            let _ = self.comp.show();
+        }
+        self.msw.window().request_redraw();
+        self.visible.set(true);
+        true
+    }
+
+    fn hide(&self, backend: &mut Box<dyn UiBackend>) {
+        backend.set_mapped(Self::WIN, false);
+        let _ = self.comp.hide();
+        self.visible.set(false);
+        self.sel.set(None);
+        self.drag_start.set(None);
+        // 弹层状态不跨会话残留：否则下次打开截图会直接弹出颜色选择器
+        self.pal_open.set(false);
+        self.custom_open.set(false);
+        if self.text_editing.get() {
+            self.text_finish(false);
+        }
+        self.grab_req.set(-1);
+        self.comp.set_palette_open(false);
+        self.comp.set_custom_open(false);
+        self.comp.set_has_sel(false);
+        self.comp.set_info_on(false);
+        self.radius_drag.set(false);
+        self.size_edit.set(false);
+        SHOT_EDIT_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        backend.shot_key_window(false);
+        self.comp.set_size_edit_on(false);
+        self.buf.borrow_mut().clear();
+        self.rgba.borrow_mut().clear();
+    }
+
+    fn draw(&self, backend: &mut Box<dyn UiBackend>) {
+        if !self.visible.get() {
+            return;
+        }
+        let scale = ui_scale();
+        let (sw_pt, sh_pt) = screen_size();
+        let (w, h) = (
+            (sw_pt as f32 * scale).round() as u32,
+            (sh_pt as f32 * scale).round() as u32,
+        );
+        if self.buf.borrow().len() != (w * h) as usize {
+            *self.buf.borrow_mut() = vec![Argb::default(); (w * h) as usize];
+        }
+        let mut tb = self.buf.borrow_mut();
+        let drew = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.msw.draw_if_needed(|r: &SoftwareRenderer| {
+                let _ = r.render(&mut tb, w as usize);
+            })
+        }))
+        .unwrap_or(false);
+        // 只有内容真的变了才贴帧：全屏 1920×1200 每 tick 贴一次会把
+        // X 连接彻底堵死，表现为拖框/画箭头要等两三秒才一次性出现。
+        if drew || self.needs_paint.replace(false) {
+            // 贴一次全屏 ≈10–30ms，再快也没意义：限到 ~30fps，超出的留到下一 tick。
+            if self.blit_t.get().elapsed() < std::time::Duration::from_millis(30) {
+                self.needs_paint.set(true);
+            } else {
+                backend.blit(Self::WIN, &tb, w, h);
+                self.blit_t.set(std::time::Instant::now());
+            }
+        }
+    }
+
+    fn apply_sel(&self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let (sw_pt, sh_pt) = screen_size();
+        let x0 = x0.clamp(0.0, sw_pt as f32);
+        let y0 = y0.clamp(0.0, sh_pt as f32);
+        let x1 = x1.clamp(0.0, sw_pt as f32);
+        let y1 = y1.clamp(0.0, sh_pt as f32);
+        let (lx, ly) = (x0.min(x1), y0.min(y1));
+        let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs());
+        self.comp.set_sel_x(lx);
+        self.comp.set_sel_y(ly);
+        self.comp.set_sel_w(w);
+        self.comp.set_sel_h(h);
+        self.comp.set_has_sel(true);
+        let scale = ui_scale();
+        self.comp.set_size_text(
+            format!(
+                "{} × {}",
+                (w * scale).round() as i32,
+                (h * scale).round() as i32
+            )
+            .into(),
+        );
+        self.sel.set(Some((lx, ly, w, h)));
+        // 选区变了，工具条（一/二/三级）与左上信息条位置要跟着走
+        self.sync_sb();
+        self.sync_info();
+    }
+
+    fn idle(&self) -> std::time::Duration {
+        self.last.get().elapsed()
+    }
+
+    fn uptime(&self) -> std::time::Duration {
+        self.shown_at.get().elapsed()
+    }
+
+    fn dbg_due(&self) -> bool {
+        if self.dbg_last.get().elapsed() < std::time::Duration::from_secs(2) {
+            return false;
+        }
+        self.dbg_last.set(std::time::Instant::now());
+        true
+    }
+
+    /// 方向键微调选区（macOS 覆盖窗也支持）
+    fn nudge(&self, dx: f32, dy: f32) {
+        if let Some((x, y, w, h)) = self.sel.get() {
+            let (sw, sh) = screen_size();
+            let nx = (x + dx).clamp(0.0, (sw as f32 - w).max(0.0));
+            let ny = (y + dy).clamp(0.0, (sh as f32 - h).max(0.0));
+            self.apply_sel(nx, ny, nx + w, ny + h);
+            self.last.set(std::time::Instant::now());
+        }
+    }
+
+    fn text_add(&self, x: f32, y: f32, s: String) {
+        self.text_anns.borrow_mut().push((
+            x,
+            y,
+            self.font_size.get() as f32,
+            self.text_color.get(),
+            s,
+        ));
+        self.repaint();
+    }
+
+    fn text_begin(&self, x: f32, y: f32) {
+        self.text_editing.set(true);
+        self.text_pos.set((x, y));
+        self.text_buf.borrow_mut().clear();
+        self.comp.set_edit_on(true);
+        self.comp.set_edit_x(x);
+        self.comp.set_edit_y(y);
+        let size = self.font_size.get() as f32;
+        self.comp.set_edit_size(size);
+        let c = self.text_color.get();
+        self.comp
+            .set_edit_color(slint::Color::from_argb_u8(c[3], c[0], c[1], c[2]));
+        self.comp.set_edit_text("".into());
+        self.grab_req.set(1);
+    }
+
+    fn text_push(&self, ch: char) {
+        self.text_buf.borrow_mut().push(ch);
+        let s = self.text_buf.borrow().clone();
+        self.comp.set_edit_text(s.into());
+    }
+
+    fn text_backspace(&self) {
+        self.text_buf.borrow_mut().pop();
+        let s = self.text_buf.borrow().clone();
+        self.comp.set_edit_text(s.into());
+    }
+
+    fn text_finish(&self, commit: bool) {
+        self.text_editing.set(false);
+        self.comp.set_edit_on(false);
+        self.comp.set_edit_text("".into());
+        self.grab_req.set(-1);
+        if commit {
+            let s = self.text_buf.borrow().clone();
+            if !s.is_empty() {
+                let (x, y) = self.text_pos.get();
+                self.text_anns.borrow_mut().push((
+                    x,
+                    y,
+                    self.font_size.get() as f32,
+                    self.text_color.get(),
+                    s,
+                ));
+                self.repaint();
+            }
+        }
+        self.text_buf.borrow_mut().clear();
+    }
+
+    fn set_tool(&self, t: i32) {
+        self.tool.set(t);
+        self.comp.set_tool(t);
+        self.pal_open.set(false);
+        self.custom_open.set(false);
+        self.sync_sb();
+    }
+
+    /// 二级工具条矩形（逻辑 px；宽度按工具取 macOS 的三种布局）
+    fn sb_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let tool = self.tool.get();
+        if tool < 0 {
+            return None;
+        }
+        let (bx, by, bw, _) = self.bar_rect()?;
+        let w = match tool {
+            0 | 4 => 340.0f32,
+            3 => 190.0,
+            _ => 176.0,
+        };
+        let (_, sh_pt) = screen_size();
+        let bh = 34.0f32;
+        // 默认往下弹（一级条下方 6px）；下方放不下才翻到上面
+        let mut y = by + 36.0 + 6.0;
+        if y + bh > sh_pt as f32 - 8.0 {
+            y = by - bh - 6.0;
+        }
+        y = y.max(8.0).min(sh_pt as f32 - bh - 8.0);
+        Some((bx + bw - w, y, w, bh))
+    }
+
+    /// 三级颜色板位置（宽度固定 190）
+    fn palette_pos(&self) -> (f32, f32) {
+        let (sx, sy, sw, _) = match self.sb_rect() {
+            Some(v) => v,
+            None => return (8.0, 8.0),
+        };
+        let w = 190.0f32;
+        let h = self.palette_h();
+        let mut x = sx + sw - 51.0 + 24.0 - w;
+        // 默认从二级条下方弹出；下方放不下才往上
+        let mut y = sy + 34.0 + 6.0;
+        if y + h > screen_size().1 as f32 - 8.0 {
+            y = sy - h - 6.0;
+        }
+        y = y.max(8.0);
+        x = x.max(8.0);
+        (x, y)
+    }
+
+    /// 颜色板行数：非填充 12 格（11 预设 + 彩虹）/ 填充 13 格（无 + 11 + 彩虹）
+    fn palette_h(&self) -> f32 {
+        let count = if self.pal_target.get() == 2 { 13 } else { 12 };
+        let rows = ((count + 5) / 6) as f32;
+        rows * 30.0 + 10.0
+    }
+
+    /// 自定义取色面板位置：贴颜色板（或二级条）右缘
+    fn custom_pos(&self) -> (f32, f32) {
+        let (w, h) = (216.0f32, 192.0f32);
+        let (bx, by, bw, bh) = if self.pal_open.get() {
+            let (px, py) = self.palette_pos();
+            (px, py, 190.0f32, self.palette_h())
+        } else {
+            match self.sb_rect() {
+                Some(v) => v,
+                None => return (8.0, 8.0),
+            }
+        };
+        let x = (bx + bw - w).max(8.0);
+        let mut y = by + bh + 6.0;
+        if y + h > screen_size().1 as f32 - 8.0 {
+            y = by - h - 6.0;
+        }
+        (x, y.max(8.0))
+    }
+
+    /// 把二级/三级参数同步到 Slint
+    fn sync_sb(&self) {
+        if self.sb_rect().is_none() {
+            self.comp.set_sb_w(0.0);
+            self.comp.set_palette_open(false);
+            // 没有工具时必须把自定义取色也收掉，否则下次打开截图会直接弹出来
+            self.comp.set_custom_open(false);
+            return;
+        }
+        let (x, y, w, _) = self.sb_rect().unwrap();
+        self.comp.set_sb_x(x);
+        self.comp.set_sb_y(y);
+        self.comp.set_sb_w(w);
+        self.comp
+            .set_lw_ratio(((self.line_w.get() - 1.0) / 11.0).clamp(0.0, 1.0));
+        self.comp
+            .set_lw_text(format!("{}", self.line_w.get().round() as i32).into());
+        self.comp
+            .set_block_ratio(((self.block.get() - 1) as f32 / 9.0).clamp(0.0, 1.0));
+        self.comp.set_block_text(format!("{}", self.block.get()).into());
+        self.comp
+            .set_font_ratio(((self.font_size.get() - 12) as f32 / 108.0).clamp(0.0, 1.0));
+        self.comp
+            .set_font_text(format!("{}", self.font_size.get()).into());
+        self.comp.set_shape_kind(self.shape_kind.get());
+        self.comp.set_shape_filled(self.shape_filled.get());
+        self.comp.set_mosaic_blur(self.mosaic_blur.get());
+        self.comp.set_mosaic_brush(self.mosaic_brush.get());
+        let c = self.color.get();
+        self.comp
+            .set_pen_color(slint::Color::from_argb_u8(c[3], c[0], c[1], c[2]));
+        let tc = self.text_color.get();
+        self.comp
+            .set_text_color(slint::Color::from_argb_u8(tc[3], tc[0], tc[1], tc[2]));
+        let tf = self.text_fill.get();
+        self.comp.set_text_fill_on(tf.is_some());
+        if let Some(f) = tf {
+            self.comp
+                .set_text_fill_color(slint::Color::from_argb_u8(f[3], f[0], f[1], f[2]));
+        }
+        let open = self.pal_open.get();
+        self.comp.set_palette_open(open);
+        if open {
+            let (px, py) = self.palette_pos();
+            self.comp.set_pal_x(px);
+            self.comp.set_pal_y(py);
+            let target = self.pal_target.get();
+            let mut colors: Vec<slint::Color> = Vec::new();
+            if target == 2 {
+                colors.push(slint::Color::from_argb_u8(0, 0, 0, 0));
+            }
+            for p in SHOT_PRESETS.iter() {
+                colors.push(slint::Color::from_argb_u8(p[3], p[0], p[1], p[2]));
+            }
+            // 末位留给「彩虹」格（自定义取色）
+            while colors.len() < 12 {
+                colors.push(slint::Color::from_argb_u8(255, 255, 255, 255));
+            }
+            // 13 = 无 + 11 预设 + 彩虹
+            let count = if target == 2 { 13 } else { 12 };
+            self.comp.set_pal_count(count);
+            self.comp
+                .set_pal_colors(slint::ModelRc::new(slint::VecModel::from(colors)));
+            self.comp.set_pal_first_none(target == 2);
+            let cur = match target {
+                0 => self.color.get(),
+                1 => self.text_color.get(),
+                _ => self.text_fill.get().unwrap_or([0, 0, 0, 0]),
+            };
+            let start = if target == 2 { 1usize } else { 0 };
+            let mut sel = -1i32;
+            for (i, p) in SHOT_PRESETS.iter().enumerate() {
+                if p[0] == cur[0] && p[1] == cur[1] && p[2] == cur[2] {
+                    sel = (i + start) as i32;
+                }
+            }
+            if target == 2 && self.text_fill.get().is_none() {
+                sel = 0;
+            }
+            self.comp.set_pal_sel(sel);
+        }
+        // 自定义取色面板
+        let co = self.custom_open.get();
+        self.comp.set_custom_open(co);
+        if co {
+            let (cx, cy) = self.custom_pos();
+            self.comp.set_custom_x(cx);
+            self.comp.set_custom_y(cy);
+            let (h, s, v) = (self.hue.get(), self.sat.get(), self.bright.get());
+            let (r, g, b) = (shot_hsv_to_rgb(h, 1.0, 1.0)[0], shot_hsv_to_rgb(h, 1.0, 1.0)[1], shot_hsv_to_rgb(h, 1.0, 1.0)[2]);
+            self.comp
+                .set_hue_color(slint::Color::from_argb_u8(255, r, g, b));
+            self.comp.set_sv_sat(s);
+            self.comp.set_sv_bright(v);
+            self.comp.set_hue_ratio(h / 360.0);
+            let cur = self.active_color();
+            self.comp
+                .set_chip_color(slint::Color::from_argb_u8(255, cur[0], cur[1], cur[2]));
+            self.comp
+                .set_hex_text(format!("#{:02X}{:02X}{:02X}", cur[0], cur[1], cur[2]).into());
+        }
+    }
+
+    /// 当前正在编辑的颜色（按色板目标）
+    fn active_color(&self) -> [u8; 4] {
+        match self.pal_target.get() {
+            0 => self.color.get(),
+            1 => self.text_color.get(),
+            _ => self.text_fill.get().unwrap_or(self.color.get()),
+        }
+    }
+
+    fn set_active_color(&self, c: [u8; 4]) {
+        match self.pal_target.get() {
+            0 => self.color.set(c),
+            1 => self.text_color.set(c),
+            _ => self.text_fill.set(Some(c)),
+        }
+    }
+
+    fn sb_click(&self, i: i32) {
+        match i {
+            0..=2 => self.shape_kind.set(i),
+            3 => self.shape_filled.set(false),
+            4 => self.shape_filled.set(true),
+            10 => self.mosaic_blur.set(false),
+            11 => self.mosaic_blur.set(true),
+            12 => self.mosaic_brush.set(true),
+            13 => self.mosaic_brush.set(false),
+            20 => {
+                self.pal_target.set(1);
+                self.pal_open.set(true);
+            }
+            21 => {
+                self.pal_target.set(2);
+                self.pal_open.set(true);
+            }
+            30 | 31 => {
+                self.pal_target.set(0);
+                self.pal_open.set(true);
+            }
+            _ => {}
+        }
+        self.sync_sb();
+    }
+
+    fn sb_slider(&self, which: i32, ratio: f32) {
+        let t = ratio.clamp(0.0, 1.0);
+        match which {
+            0 => self.line_w.set(1.0 + t * 11.0),
+            1 => self.block.set(1 + (t * 9.0).round() as i32),
+            _ => self.font_size.set(12 + (t * 108.0).round() as i32),
+        }
+        self.sync_sb();
+    }
+
+    fn custom_sv(&self, sat: f32, bright: f32) {
+        self.sat.set(sat.clamp(0.0, 1.0));
+        self.bright.set(bright.clamp(0.0, 1.0));
+        let c = shot_hsv_to_rgb(self.hue.get(), self.sat.get(), self.bright.get());
+        self.set_active_color(c);
+        self.sync_sb();
+    }
+
+    fn custom_hue(&self, ratio: f32) {
+        self.hue.set((ratio.clamp(0.0, 1.0) * 360.0).min(359.9));
+        let c = shot_hsv_to_rgb(self.hue.get(), self.sat.get(), self.bright.get());
+        self.set_active_color(c);
+        self.sync_sb();
+    }
+
+    fn palette_pick(&self, i: i32) {
+        let target = self.pal_target.get();
+        let count = if target == 2 { 13 } else { 12 };
+        if i == count - 1 {
+            // 彩虹格：打开自定义取色，并从当前色同步 HSV
+            let (h, s, v) = shot_rgb_to_hsv(self.active_color());
+            self.hue.set(h);
+            self.sat.set(s);
+            self.bright.set(v);
+            self.custom_open.set(true);
+            self.sync_sb();
+            return;
+        }
+        if target == 2 && i == 0 {
+            self.text_fill.set(None);
+        } else {
+            let idx = if target == 2 { i - 1 } else { i };
+            if idx >= 0 && (idx as usize) < SHOT_PRESETS.len() {
+                let c = SHOT_PRESETS[idx as usize];
+                match target {
+                    0 => self.color.set(c),
+                    1 => self.text_color.set(c),
+                    _ => self.text_fill.set(Some(c)),
+                }
+            }
+        }
+        self.pal_open.set(false);
+        self.custom_open.set(false);
+        self.sync_sb();
+    }
+
+    fn undo(&self) {
+        if self.anns.borrow_mut().pop().is_some() {
+            self.repaint();
+        }
+    }
+
+    /// 重画：底图 + 已提交注释 + 草稿 → 覆盖窗显示（确认时也从这里裁剪）
+    fn repaint(&self) {
+        let w = self.iw.get();
+        let h = self.ih.get();
+        if w == 0 || h == 0 {
+            return;
+        }
+        let base = self.rgba.borrow();
+        let mut work = base.clone();
+        for a in self.anns.borrow().iter() {
+            draw_ann(&mut work, &base, w, h, a);
+        }
+        if let Some(a) = self.draft.borrow().as_ref() {
+            draw_ann(&mut work, &base, w, h, a);
+        }
+        // 文字注释（已提交）：按逻辑 px 存的，这里换到设备像素再烘焙
+        let scale = ui_scale();
+        let texts: Vec<(f32, f32, f32, [u8; 4], String)> =
+            self.text_anns.borrow().iter().cloned().collect();
+        for (tx, ty, size, color, s) in texts {
+            bake_text(&mut work, w, h, tx * scale, ty * scale, size * scale, color, &s);
+        }
+        *self.work.borrow_mut() = work.clone();
+        let mut pb = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+        pb.make_mut_bytes().copy_from_slice(&work);
+        self.comp.set_shot(slint::Image::from_rgba8(pb));
+        self.needs_paint.set(true);
+        self.draft_t.set(std::time::Instant::now());
+        self.last.set(std::time::Instant::now());
+    }
+
+    /// 一级工具条的矩形（逻辑 px，与 Slint 里的布局一致）
+    fn bar_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let (sx, sy, sw, sh) = self.sel.get()?;
+        let (_, sh_pt) = screen_size();
+        let (w, h) = (322.0f32, 36.0f32);
+        let y = if sy + sh + 46.0 > sh_pt as f32 - 8.0 {
+            sy + sh - 44.0
+        } else {
+            sy + sh + 10.0
+        };
+        Some((sx + sw - w, y, w, h))
+    }
+
+    /// 左上信息条的矩形（逻辑 px，与 Slint 里的布局一致）
+    fn info_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let (sx, sy, sw, sh) = self.sel.get()?;
+        // macOS 只有选区够大才显示信息条
+        if sw <= 4.0 || sh <= 4.0 {
+            return None;
+        }
+        let (sw_pt, _) = screen_size();
+        let (w, h) = (228.0f32, 30.0f32);
+        let x = sx.max(8.0).min((sw_pt as f32 - w - 8.0).max(8.0));
+        // 默认在选区上方（框外），上面放不下才落回选区内部顶端
+        let y = if sy - h - 8.0 >= 8.0 {
+            sy - h - 8.0
+        } else {
+            sy + 8.0
+        };
+        Some((x, y, w, h))
+    }
+
+    /// 信息条里的圆角滑杆（macOS infoSliderRect：76 宽、20 高，右缘留 26 给数值）
+    fn info_slider_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let (bx, by, bw, _) = self.info_rect()?;
+        Some((bx + bw - 8.0 - 26.0 - 76.0 - 6.0, by + 5.0, 76.0, 20.0))
+    }
+
+    fn sync_info(&self) {
+        match self.info_rect() {
+            Some((x, y, _, _)) => {
+                self.comp.set_info_on(true);
+                self.comp.set_ib_x(x);
+                self.comp.set_ib_y(y);
+            }
+            None => self.comp.set_info_on(false),
+        }
+        self.comp.set_corner(self.corner.get());
+        self.comp
+            .set_corner_text(format!("{}", self.corner.get()).into());
+    }
+
+    fn apply_radius(&self, x: f32) {
+        let Some((sx, _, sw, _)) = self.info_slider_rect() else {
+            return;
+        };
+        let t = ((x - sx) / sw).clamp(0.0, 1.0);
+        self.apply_radius_ratio(t);
+    }
+
+    fn apply_radius_ratio(&self, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        self.corner.set((t * 100.0).round() as i32);
+        self.sync_info();
+        self.msw.window().request_redraw();
+    }
+
+    /// 尺寸编辑浮条的矩形（macOS sizeEditorRect：默认在信息条上方，放不下落到下方）
+    fn se_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let (ix, iy, _, _) = self.info_rect()?;
+        let (sw_pt, _) = screen_size();
+        let (w, h) = (246.0f32, 34.0f32);
+        let x = ix.max(8.0).min((sw_pt as f32 - w - 8.0).max(8.0));
+        let y = if iy - h - 6.0 >= 8.0 {
+            iy - h - 6.0
+        } else {
+            iy + 30.0 + 6.0
+        };
+        Some((x, y, w, h))
+    }
+
+    fn sync_size_edit(&self) {
+        let on = self.size_edit.get() && self.se_rect().is_some();
+        self.comp.set_size_edit_on(on);
+        if let Some((x, y, _, _)) = self.se_rect() {
+            self.comp.set_se_x(x);
+            self.comp.set_se_y(y);
+        }
+        self.comp
+            .set_se_w_text(self.size_w.borrow().clone().into());
+        self.comp
+            .set_se_h_text(self.size_h.borrow().clone().into());
+        self.comp.set_se_field(self.size_field.get());
+        // 光标位置：当前格中心 + 半段文字宽（12px 数字约 6.8px 宽）
+        let field_x = if self.size_field.get() == 0 { 30.0 } else { 110.0 };
+        let text = if self.size_field.get() == 0 {
+            self.size_w.borrow().clone()
+        } else {
+            self.size_h.borrow().clone()
+        };
+        let cx = (field_x + 25.0 + text.chars().count() as f32 * 6.8 * 0.5)
+            .clamp(field_x + 4.0, field_x + 46.0);
+        self.comp.set_se_caret_x(cx);
+        self.comp.set_se_caret_on(self.caret_on.get());
+    }
+
+    /// 光标闪烁：UI 循环里每 500ms 翻一次
+    fn caret_tick(&self) {
+        if !self.size_edit.get() {
+            return;
+        }
+        if self.caret_t.get().elapsed() < std::time::Duration::from_millis(500) {
+            return;
+        }
+        self.caret_t.set(std::time::Instant::now());
+        self.caret_on.set(!self.caret_on.get());
+        self.comp.set_se_caret_on(self.caret_on.get());
+        self.msw.window().request_redraw();
+    }
+
+    /// 点左上信息条的「宽 × 高」：在信息条上方弹出输入条（macOS 同款），
+    /// 键盘由覆盖窗自己抓，不弹独立窗口、不会打断截取状态。
+    fn size_edit_begin(&self) {
+        let Some((_, _, w, h)) = self.sel.get() else {
+            return;
+        };
+        let scale = ui_scale();
+        *self.size_w.borrow_mut() = format!("{}", (w * scale).round() as i32);
+        *self.size_h.borrow_mut() = format!("{}", (h * scale).round() as i32);
+        self.size_field.set(0);
+        self.caret_on.set(true);
+        self.caret_t.set(std::time::Instant::now());
+        self.size_edit.set(true);
+        SHOT_EDIT_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        ui_log("shot: 尺寸输入条打开");
+        // 覆盖窗拿不到物理按键：临时开一个 1×1 普通窗口接管键盘
+        send_cmd(UiCmd::ShotKeyboard(true));
+        self.sync_size_edit();
+        self.last.set(std::time::Instant::now());
+        self.msw.window().request_redraw();
+    }
+
+    fn size_edit_close(&self) {
+        if !self.size_edit.replace(false) {
+            return;
+        }
+        SHOT_EDIT_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.comp.set_size_edit_on(false);
+        self.msw.window().request_redraw();
+    }
+
+    fn size_edit_apply(&self) {
+        let w: f32 = self.size_w.borrow().trim().parse().unwrap_or(0.0);
+        let h: f32 = self.size_h.borrow().trim().parse().unwrap_or(0.0);
+        if w <= 0.0 || h <= 0.0 {
+            return; // 非法值：确认时什么都不做（macOS 同款）
+        }
+        self.apply_size(w, h);
+        self.size_edit_close();
+    }
+
+    /// 输入条的按键：只吃数字 / 退格 / Tab / 回车 / Esc，其它忽略。
+    /// 数字按 X 固定 keycode 换算（主键盘 10..=19 → 1..9,0；小键盘 79..=87/90），
+    /// 不依赖 GetKeyboardMapping —— 覆盖窗拿不到焦点，查表路径实测不可靠。
+    fn size_edit_key(&self, key: u8, ch: Option<char>) {
+        // 数字一律按实际 keysym 换算（key_char 已处理主键盘/小键盘，
+        // 小键盘的 keycode 是按网格排的，硬编码会错位）
+        // 小键盘 keycode 是按网格排的（79=KP7 … 87=KP1），
+        // keysym 又会随 NumLock 变成 KP_End 之类，所以这里按 keycode 直取。
+        let kp = match key {
+            79 => Some('7'),
+            80 => Some('8'),
+            81 => Some('9'),
+            83 => Some('4'),
+            84 => Some('5'),
+            85 => Some('6'),
+            87 => Some('1'),
+            88 => Some('2'),
+            89 => Some('3'),
+            90 => Some('0'),
+            _ => None,
+        };
+        let code = match key {
+            22 => -1,
+            36 | 76 | 104 => -2,
+            9 => -3,
+            23 => -4,
+            _ => kp
+                .or(ch.filter(|c| c.is_ascii_digit()))
+                .map(|c| c as i32)
+                .unwrap_or(-9),
+        };
+        ui_log(&format!("shot: 键 key={key} ch={ch:?} code={code}"));
+        self.size_edit_feed(code);
+    }
+
+    /// 统一的输入处理：外壳转来的按键与 X 抓到的按键都走这里
+    /// （-1 退格 / -2 回车 / -3 Esc / -4 Tab / 其它 = 字符）
+    fn size_edit_feed(&self, code: i32) {
+        if !self.size_edit.get() {
+            return;
+        }
+        ui_log(&format!("shot: 尺寸输入 code={code}"));
+        self.caret_on.set(true);
+        self.caret_t.set(std::time::Instant::now());
+        match code {
+            -1 => {
+                let mut b = if self.size_field.get() == 0 {
+                    self.size_w.borrow_mut()
+                } else {
+                    self.size_h.borrow_mut()
+                };
+                b.pop();
+            }
+            -2 => {
+                self.size_edit_apply();
+                return;
+            }
+            -3 => {
+                self.size_edit_close();
+                return;
+            }
+            -4 => self.size_field.set(1 - self.size_field.get()),
+            _ => {
+                if let Some(c) = char::from_u32(code as u32) {
+                    if c.is_ascii_digit() {
+                        let mut b = if self.size_field.get() == 0 {
+                            self.size_w.borrow_mut()
+                        } else {
+                            self.size_h.borrow_mut()
+                        };
+                        if b.len() < 5 {
+                            b.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        self.last.set(std::time::Instant::now());
+        self.sync_size_edit();
+        self.msw.window().request_redraw();
+    }
+
+    /// 按左上角为锚点改选区尺寸（macOS applySizeEditor 同款），参数是设备像素
+    fn apply_size(&self, dw: f32, dh: f32) {
+        let Some((sx, sy, _, _)) = self.sel.get() else {
+            return;
+        };
+        if dw <= 0.0 || dh <= 0.0 {
+            return;
+        }
+        let scale = ui_scale();
+        let (sw_pt, sh_pt) = screen_size();
+        let w = (dw / scale)
+            .round()
+            .min(sw_pt as f32 - sx)
+            .max(8.0);
+        let h = (dh / scale)
+            .round()
+            .min(sh_pt as f32 - sy)
+            .max(8.0);
+        self.apply_sel(sx, sy, sx + w, sy + h);
+        self.last.set(std::time::Instant::now());
+    }
+
+    /// 点击落在工具条 / 颜色板上：交给 Slint 的按钮处理，绝不能当成「新建/拖动选区」
+    fn in_bar(&self, x: f32, y: f32) -> bool {
+        let inside = |r: (f32, f32, f32, f32)| {
+            x >= r.0 - 2.0 && x <= r.0 + r.2 + 2.0 && y >= r.1 - 2.0 && y <= r.1 + r.3 + 2.0
+        };
+        if self.info_rect().map(inside).unwrap_or(false) {
+            return true;
+        }
+        if self.size_edit.get() && self.se_rect().map(inside).unwrap_or(false) {
+            return true;
+        }
+        if self.bar_rect().map(inside).unwrap_or(false) {
+            return true;
+        }
+        if self.sb_rect().map(inside).unwrap_or(false) {
+            return true;
+        }
+        if self.pal_open.get() {
+            let (px, py) = self.palette_pos();
+            if inside((px, py, 190.0, self.palette_h())) {
+                return true;
+            }
+        }
+        if self.custom_open.get() {
+            let (cx, cy) = self.custom_pos();
+            if inside((cx, cy, 216.0, 192.0)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pointer_down(&self, x: f32, y: f32) {
+        self.last.set(std::time::Instant::now());
+        // 尺寸编辑浮条优先：点外面只收起输入条（macOS 同款，不落笔）
+        if self.size_edit.get() {
+            if let Some((ex, ey, ew, eh)) = self.se_rect() {
+                if x >= ex && x <= ex + ew && y >= ey && y <= ey + eh {
+                    if x >= ex + 194.0 && x <= ex + 238.0 && y >= ey + 6.0 && y <= ey + 28.0 {
+                        self.size_edit_apply();
+                    } else if x >= ex + 30.0 && x < ex + 80.0 {
+                        self.size_field.set(0);
+                        self.sync_size_edit();
+                    } else if x >= ex + 110.0 && x < ex + 160.0 {
+                        self.size_field.set(1);
+                        self.sync_size_edit();
+                    }
+                    return;
+                }
+            }
+            self.size_edit_close();
+            return;
+        }
+        // 自定义取色 > 颜色板：点外面只关闭弹层，不落笔（对齐 macOS）
+        if self.custom_open.get() {
+            let (cx, cy) = self.custom_pos();
+            let inside = x >= cx - 2.0 && x <= cx + 218.0 && y >= cy - 2.0 && y <= cy + 194.0;
+            if !inside {
+                self.custom_open.set(false);
+                self.sync_sb();
+            }
+            return;
+        }
+        if self.pal_open.get() {
+            let (px, py) = self.palette_pos();
+            let inside =
+                x >= px - 2.0 && x <= px + 192.0 && y >= py - 2.0 && y <= py + self.palette_h() + 2.0;
+            if !inside {
+                self.pal_open.set(false);
+                self.sync_sb();
+            }
+            return;
+        }
+        // 左上信息条：拖圆角滑杆 / 点「宽 × 高」改尺寸
+        if let Some((bx, by, bw, bh)) = self.info_rect() {
+            if x >= bx - 2.0 && x <= bx + bw + 2.0 && y >= by - 2.0 && y <= by + bh + 2.0 {
+                if let Some((sx_, sy_, sw_, sh_)) = self.info_slider_rect() {
+                    if x >= sx_ - 2.0
+                        && x <= sx_ + sw_ + 2.0
+                        && y >= sy_ - 4.0
+                        && y <= sy_ + sh_ + 4.0
+                    {
+                        self.radius_drag.set(true);
+                        self.apply_radius(x);
+                        return;
+                    }
+                }
+                // 左侧 108px 是「宽 × 高」文字区
+                if x <= bx + 108.0 {
+                    self.size_edit_begin();
+                }
+                return;
+            }
+        }
+        if self.in_bar(x, y) {
+            return;
+        }
+        // 文字工具：点一下弹出输入框（覆盖窗在 XWayland 下抢不到真实键盘，
+        // 用 zenity 的输入框走系统输入法，中文也能打）
+        if self.tool.get() == 3 {
+            if let Some((sx, sy, sw, sh)) = self.sel.get() {
+                if x > sx && x < sx + sw && y > sy && y < sy + sh {
+                    let _ = send_cmd(UiCmd::ShotText(x, y));
+                    return;
+                }
+            }
+        }
+        // 选了注释工具：在选区内落笔
+        if self.tool.get() >= 0 {
+            if let Some((sx, sy, sw, sh)) = self.sel.get() {
+                if x > sx && x < sx + sw && y > sy && y < sy + sh {
+                    let scale = ui_scale();
+                    let p = (x * scale, y * scale);
+                    let tool = self.tool.get();
+                    // 马赛克画笔宽度按粗细的两倍，其它工具直接用线宽
+                    let width = if tool == 4 {
+                        self.line_w.get() * 2.0 * scale
+                    } else {
+                        self.line_w.get() * scale
+                    };
+                    *self.draft.borrow_mut() = Some(ShotAnn {
+                        tool,
+                        pts: vec![p, p],
+                        color: self.color.get(),
+                        width,
+                        shape: self.shape_kind.get(),
+                        filled: self.shape_filled.get(),
+                        block: (self.block.get() as f32 * scale).round() as i32,
+                        brush_mode: self.mosaic_brush.get(),
+                        blur: self.mosaic_blur.get(),
+                    });
+                    self.repaint();
+                    return;
+                }
+            }
+        }
+        self.press.set((x, y));
+        self.mode.set(0);
+        if let Some((sx, sy, sw, sh)) = self.sel.get() {
+            self.origin.set((sx, sy, sw, sh));
+            // 8 个把手：四角 + 四边中点，命中半径 10 逻辑 px
+            let pts = [
+                (sx, sy),
+                (sx + sw * 0.5, sy),
+                (sx + sw, sy),
+                (sx, sy + sh * 0.5),
+                (sx + sw, sy + sh * 0.5),
+                (sx, sy + sh),
+                (sx + sw * 0.5, sy + sh),
+                (sx + sw, sy + sh),
+            ];
+            for (i, (px, py)) in pts.iter().enumerate() {
+                if (x - px).abs() <= 10.0 && (y - py).abs() <= 10.0 {
+                    self.mode.set(2 + i as u8);
+                    return;
+                }
+            }
+            if x > sx && x < sx + sw && y > sy && y < sy + sh {
+                self.mode.set(1); // 选区内拖动 = 移动
+                return;
+            }
+        }
+        // 点选区外：先什么都别动（清空会让选区闪一下），等真的拖过阈值再开始新选区
+        self.sel_before.set(self.sel.get());
+        self.new_drag.set(true);
+        self.drag_start.set(Some((x, y)));
+    }
+
+    fn pointer_move(&self, x: f32, y: f32) {
+        self.last.set(std::time::Instant::now());
+        if self.radius_drag.get() {
+            self.apply_radius(x);
+            return;
+        }
+        // 正在落笔：更新草稿并重绘
+        if self.draft.borrow().is_some() {
+            let mut d = self.draft.borrow_mut().take().unwrap();
+            let scale = ui_scale();
+            let p = (x * scale, y * scale);
+            let rect_mode = d.tool == 0 || d.tool == 1 || (d.tool == 4 && !d.brush_mode);
+            if rect_mode {
+                if d.pts.len() > 1 {
+                    d.pts[1] = p;
+                } else {
+                    d.pts.push(p);
+                }
+            } else {
+                d.pts.push(p);
+            }
+            let throttle = self.draft_t.get().elapsed() < std::time::Duration::from_millis(33);
+            *self.draft.borrow_mut() = Some(d);
+            if !throttle {
+                self.repaint();
+            }
+            return;
+        }
+        match self.mode.get() {
+            1 => {
+                let (px, py) = self.press.get();
+                let (sx, sy, sw, sh) = self.origin.get();
+                let (sw_pt, sh_pt) = screen_size();
+                let nx = (sx + x - px).clamp(0.0, (sw_pt as f32 - sw).max(0.0));
+                let ny = (sy + y - py).clamp(0.0, (sh_pt as f32 - sh).max(0.0));
+                self.apply_sel(nx, ny, nx + sw, ny + sh);
+            }
+            m if m >= 2 => {
+                let (sx, sy, sw, sh) = self.origin.get();
+                let (mut l, mut t, mut r, mut b) = (sx, sy, sx + sw, sy + sh);
+                match (m - 2) as usize {
+                    0 => {
+                        l = x;
+                        t = y;
+                    }
+                    1 => t = y,
+                    2 => {
+                        r = x;
+                        t = y;
+                    }
+                    3 => l = x,
+                    4 => r = x,
+                    5 => {
+                        l = x;
+                        b = y;
+                    }
+                    6 => b = y,
+                    7 => {
+                        r = x;
+                        b = y;
+                    }
+                    _ => {}
+                }
+                self.apply_sel(l, t, r, b);
+            }
+            _ => {
+                if let Some((sx, sy)) = self.drag_start.get() {
+                    if self.new_drag.get() {
+                        if (x - sx).abs() < 3.0 && (y - sy).abs() < 3.0 {
+                            return;
+                        }
+                        // 真的开始拖了，这时候才丢掉旧选区
+                        self.new_drag.set(false);
+                        self.sel.set(None);
+                        self.comp.set_has_sel(false);
+                    }
+                    self.apply_sel(sx, sy, x, y);
+                }
+            }
+        }
+    }
+
+    fn pointer_up(&self, x: f32, y: f32) {
+        self.radius_drag.set(false);
+        // 只是点了一下（没拖动）：保留原选区
+        if self.new_drag.get() {
+            self.new_drag.set(false);
+            self.drag_start.set(None);
+            self.mode.set(0);
+            self.sel_before.set(None);
+            return;
+        }
+        if self.draft.borrow().is_some() {
+            let mut d = self.draft.borrow_mut().take().unwrap();
+            if d.pts.len() == 1 {
+                d.pts.push(d.pts[0]);
+            }
+            self.anns.borrow_mut().push(d);
+            self.repaint();
+            return;
+        }
+        self.pointer_move(x, y);
+        self.drag_start.set(None);
+        self.mode.set(0);
+        let tiny = match self.sel.get() {
+            Some((_, _, w, h)) => w < 4.0 || h < 4.0,
+            None => true,
+        };
+        if tiny {
+            // 只是点了一下（没拖动）：还原之前的选区，别让选区凭空消失
+            match self.sel_before.take() {
+                Some((sx, sy, sw, sh)) => self.apply_sel(sx, sy, sx + sw, sy + sh),
+                None => {
+                    self.sel.set(None);
+                    self.comp.set_has_sel(false);
+                }
+            }
+        } else {
+            self.sel_before.set(None);
+        }
+    }
+
+    /// 裁剪选区 → 编码 PNG → 临时文件路径（外壳负责落到桌面/剪贴板）
+    fn confirm(&self) -> Option<String> {
+        let (x, y, w, h) = self.sel.get()?;
+        let scale = ui_scale();
+        let iw = self.iw.get();
+        let ih = self.ih.get();
+        let x0 = ((x * scale).round() as i32).clamp(0, iw as i32) as u32;
+        let y0 = ((y * scale).round() as i32).clamp(0, ih as i32) as u32;
+        let cw = ((w * scale).round() as i32).clamp(0, iw as i32 - x0 as i32) as u32;
+        let ch = ((h * scale).round() as i32).clamp(0, ih as i32 - y0 as i32) as u32;
+        if cw == 0 || ch == 0 {
+            return None;
+        }
+        // 有注释时从合成图裁剪，否则用底图
+        let rgba = {
+            let work = self.work.borrow();
+            if work.len() == (iw * ih * 4) as usize {
+                work.clone()
+            } else {
+                self.rgba.borrow().clone()
+            }
+        };
+        let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+        for row in 0..ch {
+            let start = (((y0 + row) * iw + x0) * 4) as usize;
+            out.extend_from_slice(&rgba[start..start + (cw * 4) as usize]);
+        }
+        // 圆角：把四个角擦成透明（macOS composite 同款）
+        let corner = self.corner.get();
+        if corner > 0 {
+            apply_round_alpha(&mut out, cw, ch, corner as f32 * scale);
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("heng-shot-{ts}.png"));
+        let file = std::fs::File::create(&path).ok()?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), cw, ch);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(&out).ok()?;
+        drop(writer);
+        ui_log(&format!("shot: 已裁剪 {}x{} -> {}", cw, ch, path.display()));
+        Some(path.to_string_lossy().into_owned())
+    }
+}
+
 fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
     // Slint 平台必须先于组件创建注册
     slint::platform::set_platform(Box::new(XPlatform {
@@ -7033,6 +10194,97 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
 
     let vkbd = VkbdState::new(vui.clone(), msw5.clone());
 
+    // 截图覆盖窗（第 6 个组件实例 → MSW6）
+    let msw6 = MSW6.with(|w| w.clone());
+    let sui_shot = Rc::new(ShotOverlay::new().expect("heng-ui: 截图覆盖窗组件创建失败"));
+    let shot = Rc::new(ShotState::new(sui_shot.clone(), msw6.clone()));
+    {
+        let shot = shot.clone();
+        sui_shot.on_ptr_down(move |x, y, _btn| shot.pointer_down(x, y));
+    }
+    {
+        let shot = shot.clone();
+        sui_shot.on_ptr_move(move |x, y| shot.pointer_move(x, y));
+    }
+    {
+        let shot = shot.clone();
+        sui_shot.on_ptr_up(move |x, y| shot.pointer_up(x, y));
+    }
+    {
+        let tx = tx.clone();
+        sui_shot.on_confirm(move || {
+            let _ = tx.send(UiCmd::ShotConfirm);
+        });
+    }
+    {
+        let tx = tx.clone();
+        sui_shot.on_cancel(move || {
+            let _ = tx.send(UiCmd::ShotCancel);
+        });
+    }
+    {
+        let tx = tx.clone();
+        sui_shot.on_save_folder(move || {
+            let _ = tx.send(UiCmd::ShotSaveFolder);
+        });
+    }
+    {
+        let shot = shot.clone();
+        let tx = tx.clone();
+        {
+            let shot = shot.clone();
+            sui_shot.on_sb_click(move |i| shot.sb_click(i));
+        }
+        {
+            let shot = shot.clone();
+            sui_shot.on_sb_slider(move |which, ratio| shot.sb_slider(which, ratio));
+        }
+        {
+            let shot = shot.clone();
+            sui_shot.on_palette_pick(move |i| shot.palette_pick(i));
+        }
+        {
+            let shot = shot.clone();
+            sui_shot.on_custom_sv(move |s, v| shot.custom_sv(s, v));
+        }
+        {
+            let shot = shot.clone();
+            sui_shot.on_custom_hue(move |r| shot.custom_hue(r));
+        }
+        {
+            let s1 = shot.clone();
+            sui_shot.on_size_click(move || s1.size_edit_begin());
+            let s2 = shot.clone();
+            sui_shot.on_se_pick_field(move |i| {
+                s2.size_field.set(i);
+                s2.sync_size_edit();
+                s2.msw.window().request_redraw();
+            });
+            let s3 = shot.clone();
+            sui_shot.on_se_confirm(move || {
+                s3.size_edit_apply();
+                s3.msw.window().request_redraw();
+            });
+            let s4 = shot.clone();
+            sui_shot.on_radius_click(move |t| s4.apply_radius_ratio(t));
+        }
+        sui_shot.on_tool_clicked(move |i| {
+            match i {
+            0..=4 => shot.set_tool(i),
+            5 => shot.undo(),
+            6 => {
+                let _ = tx.send(UiCmd::ShotCancel);
+            }
+            7 => {
+                let _ = tx.send(UiCmd::ShotSaveFolder);
+            }
+            _ => {
+                let _ = tx.send(UiCmd::ShotConfirm);
+            }
+            }
+        });
+    }
+
     // 空闲时把「等下一条命令」交给 channel 阻塞（见循环末尾），
     // 这样窗口全隐藏时不必每 8ms 醒一次。
     let mut pending_cmd: Option<UiCmd> = None;
@@ -7303,6 +10555,66 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 UiCmd::VkbdDrag => {
                     backend.begin_drag(VkbdState::WIN);
                 }
+                UiCmd::ShotBegin(path) => {
+                    shot.show(&mut backend, &path);
+                }
+                UiCmd::ShotConfirm => {
+                    if let Some(tmp) = shot.confirm() {
+                        shot.hide(&mut backend);
+                        crate::capi::fire_shot_done(&tmp, 0);
+                    }
+                }
+                UiCmd::ShotSaveFolder => {
+                    if let Some(tmp) = shot.confirm() {
+                        shot.hide(&mut backend);
+                        crate::capi::fire_shot_done(&tmp, 1);
+                    }
+                }
+                UiCmd::ShotCancel => {
+                    shot.hide(&mut backend);
+                }
+                UiCmd::ShotText(x, y) => {
+                    // zenity 是 Wayland 原生窗口，会被 XWayland 覆盖窗压在下面，
+                    // 所以输入期间先把覆盖窗收起来（画面冻结内容还留在内存里）
+                    backend.set_mapped(ShotState::WIN, false);
+                    let tx2 = tx.clone();
+                    std::thread::spawn(move || {
+                        let out = std::process::Command::new("zenity")
+                            // 让输入框走 fcitx5 的 XIM，中文也能打
+                            .env("GTK_IM_MODULE", "fcitx")
+                            .env("XMODIFIERS", "@im=fcitx")
+                            .env("QT_IM_MODULE", "fcitx")
+                            .args([
+                                "--entry",
+                                "--title",
+                                "HengShotText",
+                                "--text",
+                                "输入文字（回车确认，取消放弃）",
+                                "--width",
+                                "380",
+                            ])
+                            .output();
+                        let text = match out {
+                            Ok(o) if o.status.success() => {
+                                String::from_utf8_lossy(&o.stdout).trim().to_string()
+                            }
+                            _ => String::new(),
+                        };
+                        let _ = tx2.send(UiCmd::ShotTextDone(x, y, text));
+                    });
+                }
+                UiCmd::ShotTextDone(x, y, s) => {
+                    backend.set_mapped(ShotState::WIN, true);
+                    if !s.is_empty() {
+                        shot.text_add(x, y, s);
+                    }
+                }
+                UiCmd::ShotEditKey(code) => {
+                    shot.size_edit_feed(code);
+                }
+                UiCmd::ShotKeyboard(on) => {
+                    backend.shot_key_window(on);
+                }
                 UiCmd::VkbdKey(ks, _mask) => {
                     // 修饰键只改状态（Shift/Caps/Ctrl/Alt/Win），普通键才送出
                     let Some((ks, mask)) = vkbd.press(ks) else {
@@ -7348,7 +10660,13 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                         ));
                         continue;
                     }
-                    // 负数是 UI 内部命令（截屏等），由外壳实现，不进按键链
+                    // 截屏（-6）必须交给外壳：Linux 走 xdg-desktop-portal、macOS 走
+                    // 自绘覆盖窗，core 自己不做截图。不能当纯内部命令吞掉。
+                    if ks == -6 {
+                        let _ = crate::capi::shell_handle_key(handle.unwrap_or(0), ks, 0);
+                        continue;
+                    }
+                    // 其余负数是 UI 内部命令（主题等），不进按键链
                     if ks < 0 {
                         ui_log(&format!("vkbd: ks={ks} 无本进程动作"));
                         continue;
@@ -7787,6 +11105,14 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 msw5.window().dispatch_event(event);
                 return;
             }
+            if tag == 6 {
+                if !shot.visible.get() {
+                    return;
+                }
+                let event = scale_pointer_event(event, scale);
+                msw6.window().dispatch_event(event);
+                return;
+            }
             if tag == 3 || tag == 4 {
                 // tag 3 = 符号窗（panes[1]），tag 4 = 表情窗（panes[0]）
                 let pane_idx = if tag == 4 { 0usize } else { 1usize };
@@ -7849,6 +11175,62 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
             msw.window().dispatch_event(event);
         });
 
+        // 防呆：覆盖窗全屏置顶，60 秒无交互自动退出（绝不锁死屏幕）
+        if shot.visible.get()
+            // macOS 的外壳 watchdog 是 180s；这里与之对齐（另有 5 分钟硬上限）
+            && (shot.idle() > std::time::Duration::from_secs(180)
+                || shot.uptime() > std::time::Duration::from_secs(300))
+        {
+            ui_log("shot: 超时自动关闭");
+            let _ = tx.send(UiCmd::ShotCancel);
+        }
+
+        // 键盘抓取请求（文字工具）
+        match shot.grab_req.replace(0) {
+            1 => backend.grab_kbd(true),
+            -1 => backend.grab_kbd(false),
+            _ => {}
+        }
+
+        // 截图覆盖窗抓到的键盘：尺寸输入 > 文字编辑 > 回车确认 / Esc 取消
+        if let Some((key, shift)) = backend.take_shot_key() {
+            if shot.size_edit.get() {
+                let ch = backend.key_char(key, shift);
+                shot.size_edit_key(key, ch);
+            } else if shot.text_editing.get() {
+                match key {
+                    22 => shot.text_backspace(),
+                    36 | 76 => shot.text_finish(true),
+                    9 => shot.text_finish(false),
+                    _ => {
+                        if let Some(ch) = backend.key_char(key, shift) {
+                            shot.text_push(ch);
+                        }
+                    }
+                }
+            } else {
+                match key {
+                    36 => {
+                        let _ = tx.send(UiCmd::ShotConfirm);
+                    }
+                    9 => {
+                        let _ = tx.send(UiCmd::ShotCancel);
+                    }
+                    // 方向键微调：111↑ 116↓ 113← 114→（X 固定 keycode）
+                    111 => shot.nudge(0.0, -1.0),
+                    116 => shot.nudge(0.0, 1.0),
+                    113 => shot.nudge(-1.0, 0.0),
+                    114 => shot.nudge(1.0, 0.0),
+                    _ => {}
+                }
+            }
+        }
+
+        // 尺寸输入条的光标闪烁
+        if shot.size_edit.get() {
+            shot.caret_tick();
+        }
+
         // 3. Slint 推进 + 渲染
         slint::platform::update_timers_and_animations();
         msw.draw_if_needed(|renderer: &SoftwareRenderer| {
@@ -7882,6 +11264,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
         }
         // 3b-3. 软键盘（长驻，可见才绘制）
         vkbd.draw(&mut backend);
+        shot.draw(&mut backend);
 
         // 3c. 气泡到期恢复：有输入上下文 → 重建横条；否则藏窗（不误杀打字中的候选）
         if let Some(deadline) = hint_deadline.get() {
@@ -8282,7 +11665,15 @@ fn load_settings_state(
 /// core 后面设的 `traits.app_name`（"rime.heng"）已不再影响位置
 /// （实测 `%TEMP%\rime.heng` 不存在）。与 weasel 侧 `WeaselLogPath()` 一致。
 fn log_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("rime.weasel")
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::temp_dir().join("rime.weasel");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Linux/macOS：fcitx5-heng.log、heng-ui.log 都直接落在临时目录
+        std::env::temp_dir()
+    }
 }
 
 fn empty_row(title: &str, sub: &str, active: bool) -> SetRow {
@@ -8514,7 +11905,17 @@ fn screen_size() -> (i32, i32) {
         }
         (1920, 1080)
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        // screen_px() 是设备像素；本函数与 macOS 同语义返回「点」，调用方
+        // 再乘 ui_scale 得到设备尺寸（软键盘定位/截图覆盖窗都按这个约定）。
+        if let Some((w, h)) = x11_backend::screen_px() {
+            let s = ui_scale();
+            return ((w as f32 / s).round() as i32, (h as f32 / s).round() as i32);
+        }
+        (1920, 1080)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         (1920, 1080)
     }

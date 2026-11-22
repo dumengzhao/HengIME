@@ -8,7 +8,7 @@
 //!
 //! M0 约束：每进程一个引擎；`heng_destroy` 之后的 librime 调用属未定义行为。
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -1100,6 +1100,74 @@ pub extern "C" fn heng_set_key_handler(cb: Option<KeyHandler>, ctx: *mut core::f
     if let Ok(mut g) = KEY_HANDLER.lock() {
         *g = cb.map(|f| (f, ctx as usize));
     }
+}
+
+/// 截图完成回调（v16）：core 已裁剪并编码好 PNG（临时文件），外壳负责落盘/剪贴板。
+/// action: 0 = 剪贴板+桌面（macOS 默认），1 = 保存到文件夹
+pub type ShotHandler =
+    extern "C" fn(ctx: *mut core::ffi::c_void, png_path: *const c_char, action: c_int);
+static SHOT_HANDLER: std::sync::Mutex<Option<(ShotHandler, usize)>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn fire_shot_done(path: &str, action: c_int) {
+    let cb = match SHOT_HANDLER.lock() {
+        Ok(g) => *g,
+        Err(_) => None,
+    };
+    if let Some((f, ctx)) = cb {
+        if let Ok(c) = CString::new(path) {
+            f(ctx as *mut core::ffi::c_void, c.as_ptr(), action);
+        }
+    }
+}
+
+/// 注册截图完成回调（v16）。传 NULL 注销。
+#[no_mangle]
+pub extern "C" fn heng_set_shot_handler(cb: Option<ShotHandler>, ctx: *mut core::ffi::c_void) {
+    if let Ok(mut g) = SHOT_HANDLER.lock() {
+        *g = cb.map(|f| (f, ctx as usize));
+    }
+}
+
+/// 打开截图选区覆盖窗（v16）。参数 = 冻结的全屏 PNG 路径（外壳用 portal 抓取）。
+#[no_mangle]
+pub extern "C" fn heng_shot_begin(png_path: *const c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if png_path.is_null() {
+            return HENG_FALSE;
+        }
+        let Ok(s) = (unsafe { CStr::from_ptr(png_path) }).to_str() else {
+            return HENG_FALSE;
+        };
+        if !crate::ui::ensure_started() {
+            return HENG_FALSE;
+        }
+        crate::ui::ui_shot_begin(s.to_string());
+        HENG_TRUE
+    })
+}
+
+/// 尺寸输入条是否在等键盘（v16）。外壳在 keyEvent 里先问这个，
+/// 为真时把按键用 heng_shot_editor_key 转给 core，不上屏给应用。
+#[no_mangle]
+pub extern "C" fn heng_shot_editor_active() -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if crate::ui::ui_shot_editor_active() {
+            HENG_TRUE
+        } else {
+            HENG_FALSE
+        }
+    })
+}
+
+/// 把按键转给尺寸输入条（v16）。
+/// code：-1 退格 / -2 回车（应用）/ -3 Esc（收起）/ -4 Tab（切换宽高）/ 其它 = 字符码。
+#[no_mangle]
+pub extern "C" fn heng_shot_editor_key(code: c_int) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        crate::ui::ui_shot_editor_key(code);
+        HENG_TRUE
+    })
 }
 
 /// 打开软键盘（v14；PC 端自绘，长驻、不抢焦点）。

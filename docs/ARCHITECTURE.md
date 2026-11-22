@@ -140,12 +140,13 @@ UIKit、ArkUI），外壳经 `heng_get_context` 取候选快照后填入；`heng
 
 软键盘窗口由 core 自绘（`VkbdWindow`，与候选窗同一套软件渲染 + 分层贴帧），
 窗口样式带 `NOACTIVATE`：点击不改变前台窗口，用户正在输入的应用保持前台。
-按键有两条投递通路：
+按键投递通路按平台分三种：
 
 | 平台 | 通路 | 实现 |
 |---|---|---|
 | Windows | 系统输入队列 | `win_backend::send_key` 以 `SendInput` 注入虚拟键事件（按下/释放成对，修饰键按需按下与释放），事件落到前台应用，宿主输入法按普通按键处理 |
 | macOS | 外壳按键回调 | `heng_set_key_handler` 注册的回调，按键喂进外壳自己的 `ProcessKeyEvent` 链 |
+| Linux | 系统输入队列（uinput） | 插件写 `/dev/uinput` 建虚拟键盘（`HengIME Virtual Keyboard`），按 keysym→evdev keycode 发真实按键；注入事件由合成器投给焦点窗口，Wayland 原生的 Chrome/Electron 也收得到。`/dev/uinput` 不可写时退回 `InputContext::keyEvent` → `forwardKey`：文本类按键（字母/数字/符号/退格）仍可用，方向键/F 区在 Wayland 原生客户端会丢 |
 
 两条通路都让按键经过宿主侧的输入法，于是预编辑显示在输入框内、上屏插在光标处、
 候选窗锚点取自宿主的真实光标。core 在本进程喂 librime 得到的是 core 内部的组合，
@@ -173,6 +174,17 @@ punctuator 决定。没有可用会话时只改显示，下一次 sync 以 rime 
 `h = k.h*47 - 3`，逻辑像素），刷新键帽时一并发布给窗口过程；键矩形尚未发布时整窗
 返回 `HTCLIENT`，避免把键当成拖动带导致键盘点不动。
 
+Linux 使用 uinput 需要一次系统放行（否则 `[heng] uinput 不可用` 并退回 forwardKey 通路）：
+
+```
+echo 'KERNEL=="uinput", MODE="0666", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-uinput-heng.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger && sudo modprobe uinput
+```
+
+keysym 约定：core 软键盘把 ↓/→ 定义成 `0xFF53`/`0xFF54`（与 X11 的 XK_Right/XK_Down 相反，
+macOS/Windows 外壳按同一约定映射）；Linux 外壳在入口把这两个值换算成标准 keysym，再做
+evdev 映射，否则会出现「右键按下键、下键没反应」。
+
 修饰键行按平台分两套排列：Windows 是 `Ctrl Win Alt … Alt Win`，Win 在 Ctrl 与 Alt
 之间；macOS 是 `Ctrl Option Command … Command Option`。锁存（键帽高亮、下一个键拼接
 修饰位）在 Windows 上只给 Ctrl 与 Alt，Win 走普通键通路（`0xFFEB` → `VK_LWIN`
@@ -182,7 +194,43 @@ punctuator 决定。没有可用会话时只改显示，下一次 sync 以 rime 
 目标进程完整性级别高于服务进程时（例如管理员终端），`SendInput` 被 UIPI 丢弃，
 `heng-ui.log` 记录实际发出条数。
 
-### 3.4 区域截图（Windows 外壳）
+### 3.4 区域截图
+
+Linux 走「portal 冻结 + core 自绘选区」：外壳先用 `org.freedesktop.portal.Screenshot`
+（`interactive=false`，GDBus 常驻到 Response）抓一张全屏 PNG，交给 core
+`heng_shot_begin`；core 显示全屏覆盖窗（第 6 个 Slint 窗口，override-redirect 置顶）
+展示冻结画面，拖拽选区后点「完成」裁剪并编码成临时 PNG，回调
+`heng_set_shot_handler` 注册的外壳函数；外壳负责复制到桌面
+（`~/桌面/衡截图-<时间>.png`）、放剪贴板（优先 `wl-copy`，缺失时退回
+`python3-gi` + Gtk 剪贴板常驻 120s）并发通知。Wayland 下第三方进程不能直接读屏，
+这是唯一不经过系统截图 UI 的路径。
+
+选区左上角有一条信息条（对齐 macOS `infoBar`）：左边是 `宽 × 高`，右边是圆角滑杆
+（0–100），圆角会同时作用到选区描边和导出图的四角（导出时把角外像素 alpha 清零）。
+点 `宽 × 高` 会在这条上方再弹一条输入条（宽/高两个输入格 + 确认），按左上角为锚点改尺寸。
+输入条和整个截图会话的键盘都由一个 1×1 的**普通窗口**接管：覆盖窗是
+override-redirect，合成器不给它键盘焦点，X 侧 grab 也收不到物理按键；临时激活一个 1×1
+普通窗口（`_NET_ACTIVE_WINDOW`）就能让 XWayland 成为活动客户端，按键经 X 焦点送到它，
+收起时 unmap 焦点自动回到原窗口。
+
+工具条按 macOS `ScreenshotOverlay` 分三级，全部在 Slint 覆盖窗里自绘：
+
+| 级别 | 内容 |
+|---|---|
+| 一级 | 形状 / 箭头 / 画笔 / 文字 / 马赛克 ｜ 撤销 / 取消 / 保存到文件夹 / 剪贴板+桌面 |
+| 二级 | 按工具切换：形状（矩形·圆·线 ＋ 外框/粗细/填充）、箭头与画笔（粗细＋颜色）、文字（字色/填充/字号）、马赛克（马赛克·模糊 ｜ 涂抹·框选 ＋ 像素大小） |
+| 三级 | 颜色板（11 个预设色 ＋ 末位彩虹格打开自定义取色；填充目标多一格「无填充」）|
+| 四级 | 自定义取色：饱和度/明度方块（底色调 + 白/黑覆盖贴图）、色相条、色块预览与 #RRGGBB 色值 |
+
+渐变不用 Slint 的 `@linear-gradient` —— 本项目的软件渲染路径下它画不出来（实测整块透明），
+改为把彩虹 / 白→透明 / 透明→黑三张很小的 PNG 贴在矩形里（`core/src/icons/grad-*.png`）。
+
+图标是编译进 core 的 2x PNG（`core/src/icons/`）：箭头 / 画笔 / 撤销由 macOS 补丁里的
+1024 坐标系 NSBezierPath 用 cairo 抗锯齿渲染，形状、A、马赛克、红叉、下载箭头、绿勾按同样
+的坐标与线宽绘制 —— 1x 屏上不再是锯齿矢量。注释放笔时把当前二级参数（颜色、线宽、形状
+种类、填充、块大小、涂抹/框选、模糊）一起记进 `ShotAnn`，确认时按这些参数合成到裁剪图。
+
+#### Windows 外壳
 
 菜单「截图」的区域截图不经过 core：Windows 侧在 `WeaselServerApp.cpp` 的 `shot`
 命名空间，macOS 侧是 squirrel 补丁里的 `ScreenshotOverlay`，两端各持有一份覆盖窗。

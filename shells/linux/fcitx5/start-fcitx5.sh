@@ -16,11 +16,16 @@ export RUST_BACKTRACE=1
 
 # X 环境：从任意 shell 启动时自动补齐（GNOME Wayland 的 XWayland 授权文件
 # 每次开机随机后缀，必须实时探测）。缺失时 fcitx5 与自绘候选窗都无法连 X。
-if [ -z "$DISPLAY" ]; then
+# SSH 会话里 DISPLAY 常是 localhost:10.0（X11 转发），而本机 XWayland 在 :0；
+# 沿用转发 DISPLAY 会让自绘候选窗 create_backend 失败（回退宿主候选窗），
+# 所以除了空值，指向 localhost 转发显示时也要纠正回 :0。
+if [ -z "$DISPLAY" ] || [ "${DISPLAY#localhost:}" != "$DISPLAY" ]; then
     export DISPLAY=:0
 fi
 if [ -z "$XAUTHORITY" ]; then
-    AUTH_FILE=$(ls /run/user/$(id -u)/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
+    # 每次会话重启都会生成新的授权文件，必须取最新的（ls -t），
+    # 取到旧的会连不上 X：自绘候选窗 create_backend 失败。
+    AUTH_FILE=$(ls -t /run/user/$(id -u)/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
     if [ -n "$AUTH_FILE" ]; then
         export XAUTHORITY="$AUTH_FILE"
     elif [ -f "$HOME/.Xauthority" ]; then
@@ -37,7 +42,9 @@ if RUNNING=$(pgrep -x fcitx5) && tr '\0' '\n' < "/proc/$RUNNING/environ" 2>/dev/
     echo "fcitx5 已在运行（PID $RUNNING，插件目录含 fcitx5-dev）"
 else
     [ -n "${RUNNING:-}" ] && { pkill -x fcitx5; sleep 2; }
-    fcitx5 -d 2>/tmp/fcitx5-heng.log
+    # -r/--replace：systemd/dbus 可能在 pkill 后抢先拉起一个不带
+    # FCITX_ADDON_DIRS 的实例，必须直接替换掉它，否则衡Dev 不加载
+    fcitx5 -d -r 2>/tmp/fcitx5-heng.log
     sleep 1
     echo "fcitx5 已启动（日志：/tmp/fcitx5-heng.log）"
 fi

@@ -35,6 +35,11 @@ pub fn ensure_started() -> bool {
     false
 }
 
+pub fn ui_shot_begin(_path: String) {}
+pub fn ui_shot_editor_active() -> bool {
+    false
+}
+pub fn ui_shot_editor_key(_code: i32) {}
 pub fn ui_sync(_rime_id: RimeSessionId, _x: i32, _y: i32) {}
 pub fn ui_sync_ex(_rime_id: RimeSessionId, _x: i32, _y: i32, _top: i32) {}
 pub fn ui_hide() {}

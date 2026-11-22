@@ -27,6 +27,9 @@ serde_json = "1"
 serde_yaml = "0.9"
 # 工具窗口彩色 emoji 雪碧图解码（Slint 软件渲染器画不出 CBDT 位图字形）
 png = "0.18"
+# 截图文字工具：把输入的文字烘焙进 PNG（系统字体，含 CJK）。两者已随
+# slint 进过依赖图，这里只是显式引用，不新增下载。
+swash = "0.2"
 
 # 同步模块（六端常驻，无 feature 门控）：阻塞式 HTTP 客户端 + 快照摘要 +
 # installation_id 随机段。

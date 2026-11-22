@@ -363,6 +363,21 @@ HENG_API int heng_vkbd_hide(void);
 /* 切换软键盘（v14）：菜单项用，可见则关、否则开。 */
 HENG_API int heng_vkbd_toggle(void);
 
+/* ---- 截图选区（v16，Linux 自绘）----
+ * 外壳先用 xdg-desktop-portal 抓一张全屏 PNG（冻结画面），交给 core 显示选区
+ * 覆盖窗；用户拖选并确认后，core 裁剪并编码成临时 PNG，再回调 shot handler，
+ * 由外壳负责落到桌面 / 剪贴板。 */
+HENG_API int heng_shot_begin(const char* png_path);
+
+/* 截图尺寸输入条（v16）：active 非 0 时外壳应把按键转给 core，不要上屏。 */
+HENG_API int heng_shot_editor_active(void);
+/* code：-1 退格 / -2 回车 / -3 Esc / -4 Tab / 其它 = 字符码 */
+HENG_API int heng_shot_editor_key(int code);
+
+/* action: 0 = 剪贴板 + 桌面（macOS 默认「剪贴板+桌面」），1 = 保存到文件夹 */
+typedef void (*heng_shot_handler_fn)(void* ctx, const char* png_path, int action);
+HENG_API void heng_set_shot_handler(heng_shot_handler_fn cb, void* ctx);
+
 /* 关闭设置窗口（v9）。 */
 HENG_API int heng_settings_hide(void);
 
