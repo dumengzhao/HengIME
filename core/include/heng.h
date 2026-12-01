@@ -403,6 +403,11 @@ HENG_API int heng_set_service_handler(heng_service_handler_fn cb, void* ctx);
  * 目录不存在或参数非法返回 HENG_FALSE。 */
 HENG_API int heng_open_dir(const char* dir);
 
+/* 导入一个细胞词库文件（v16 追加）。外壳弹出文件选择器后回调本函数。
+ * path 为 UTF-8 路径；成功返回导入的词条数，失败返回 -1。
+ * 结果提示通过设置窗页头显示，无需调用方处理。 */
+HENG_API int heng_dict_import(const char* path);
+
 /* 上屏回调（v10 追加）：cb(ctx, session, text)。
  *
  * 注册后 UI 内的鼠标点击选词**立即**回调通知外壳上屏，不再等外壳来取。

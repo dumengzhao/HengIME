@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use heng_core::{Engine, EngineConfig};
 
-const USAGE: &str = "用法: heng-cli <version|cand|commit|bench|serve|sync|settings|tools|abitest> [参数]\n       heng-cli sync <status|login|now|on|off>  用户词库同步\n       heng-cli tools [tab]  工具窗口真机调试（0=最近 1=表情 2=符号，保持 120 秒）";
+const USAGE: &str = "用法: heng-cli <version|cand|commit|bench|serve|sync|settings|tools|dict-import|dict-list|abitest> [参数]\n       heng-cli sync <status|login|now|on|off>  用户词库同步\n       heng-cli tools [tab]  工具窗口真机调试（0=最近 1=表情 2=符号，保持 120 秒）\n       heng-cli dict-import <文件.scel|.qcel> [-o 输出] [--format phrase|dict] [--name 词库名]\n                             [--min-weight N] [--max N] [--keep-single]";
 const DEFAULT_PORT: u16 = 9371;
 
 fn runtime_dir() -> PathBuf {
@@ -78,6 +78,106 @@ fn cmd_cand(engine: &Engine, seq: &str) -> Result<(), Box<dyn std::error::Error>
     match session.context() {
         Some(ctx) => print_context(&ctx),
         None => println!("（无组合串状态）"),
+    }
+    Ok(())
+}
+
+/// 列出用户目录里的行业词库包
+fn cmd_dict_list(engine: &Engine, dir: Option<&String>) -> Result<(), Box<dyn std::error::Error>> {
+    let user = match dir {
+        Some(d) => PathBuf::from(d),
+        None => engine.user_data_dir().to_path_buf(),
+    };
+    let shared = engine.shared_data_dir();
+    let packs = heng_core::dict_pack::list(&user, shared);
+    let phrase = heng_core::dict_pack::phrase_stats(&user);
+    println!("目录: {}", user.display());
+    if packs.is_empty() {
+        println!("  （无行业词库）");
+    }
+    for p in &packs {
+        println!(
+            "  {:<20} {:>7} 条 {:>8.0} KB  {}",
+            p.name,
+            p.entries,
+            p.bytes as f64 / 1024.0,
+            if p.enabled { "已启用" } else { "已停用" }
+        );
+    }
+    if let Some((n, b)) = phrase {
+        println!("  {:<20} {:>7} 条 {:>8.0} KB  自定义短语", "custom_phrase.txt", n, b as f64 / 1024.0);
+    }
+    Ok(())
+}
+
+/// 细胞词库导入：解析 .scel / .qcel，输出 custom_phrase 片段或 dict.yaml
+fn cmd_dict_import(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut format = "phrase".to_string();
+    let mut name = String::from("pack");
+    let mut min_weight: u32 = 1;
+    let mut max: usize = 20_000;
+    let mut keep_single = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => {
+                i += 1;
+                out_path = args.get(i).map(PathBuf::from);
+            }
+            "--format" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    format = v.clone();
+                }
+            }
+            "--name" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    name = v.clone();
+                }
+            }
+            "--min-weight" => {
+                i += 1;
+                min_weight = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+            }
+            "--max" => {
+                i += 1;
+                max = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(20_000);
+            }
+            "--keep-single" => keep_single = true,
+            other => files.push(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+
+    if files.is_empty() {
+        return Err("dict-import 需要至少一个 .scel / .qcel 文件".into());
+    }
+
+    let fmt = if format == "dict" {
+        heng_core::dict_import::OutFormat::Dict { name }
+    } else {
+        heng_core::dict_import::OutFormat::Phrase
+    };
+
+    let mut parsed = Vec::new();
+    for f in &files {
+        let entries = heng_core::dict_import::parse_file(f)?;
+        eprintln!("# {}: {} 条", f.display(), entries.len());
+        parsed.push((f.display().to_string(), entries));
+    }
+
+    let text = heng_core::dict_import::render(&parsed, &fmt, min_weight, max, keep_single);
+    match out_path {
+        Some(p) => {
+            let n = text.lines().filter(|l| l.contains('\t')).count();
+            std::fs::write(&p, &text)?;
+            eprintln!("写出 {} 条 → {}", n, p.display());
+        }
+        None => print!("{text}"),
     }
     Ok(())
 }
@@ -956,6 +1056,7 @@ fn main() -> ExitCode {
         || args[0] == "bartest"
         || args[0] == "settings"
         || args[0] == "tools"
+        || args[0] == "dict-import"
         || args[0] == "sync"
     {
         let result: Result<(), Box<dyn std::error::Error>> = match args[0].as_str() {
@@ -971,6 +1072,7 @@ fn main() -> ExitCode {
             "bartest" => cmd_bartest(),
             "settings" => cmd_settings(args.get(1)),
             "tools" => cmd_tools(args.get(1)),
+            "dict-import" => cmd_dict_import(&args[1..]),
             "sync" => cmd_sync(&args[1..]),
             _ => cmd_abitest(),
         };
@@ -1004,6 +1106,7 @@ fn main() -> ExitCode {
             Some(seq) => cmd_commit(&engine, seq),
             None => Err("commit 需要按键序列参数，如 heng-cli commit nihao".into()),
         },
+        "dict-list" => cmd_dict_list(&engine, args.get(1)),
         "bench" => {
             let seq = args.get(1).map(String::as_str).unwrap_or("nihao");
             let n: usize = args

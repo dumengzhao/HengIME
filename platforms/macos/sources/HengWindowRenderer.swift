@@ -49,6 +49,9 @@ final class HengWindowRenderer: NSObject {
 
   /// 窗口池。惰性创建 —— 候选窗先到，设置窗按需。
   private var panels: [Int: NSPanel] = [:]
+
+  /// 设置窗的 NSWindow：取字/导入等系统面板要作为 sheet 挂在它上面
+  var settingsWindow: NSWindow? { panels[Win.settings.rawValue] }
   /// 承载帧的视图（与 panels 同生命周期）
   private var layers: [Int: CALayer] = [:]
   /// 各窗口当前尺寸，拖动带的 × 排除区要用

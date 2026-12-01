@@ -12,6 +12,7 @@ import UserNotifications
 import Sparkle
 import AppKit
 import InputMethodKit
+import UniformTypeIdentifiers
 
 final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegate, UNUserNotificationCenterDelegate {
   static let rimeWikiURL = URL(string: "https://github.com/rime/home/wiki")!
@@ -226,6 +227,70 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
       let message = heng_last_error().map { String(cString: $0) } ?? "(no error message)"
       print("heng_create failed: \(message)")
       Self.showMessage(msgText: "heng_create failed: \(message)")
+    } else {
+      // core 没有 GUI 能力：设置页「导入词库」需要弹文件选择器，由外壳代劳
+      _ = heng_set_service_handler({ _, action in
+        SquirrelApplicationDelegate.handleService(action)
+      }, nil)
+    }
+  }
+
+  /// core 抛上来的服务级动作（SERVICE_* 见 core/src/ui.rs）
+  fileprivate static func handleService(_ action: Int32) {
+    // core 是 dylib，重启/退出宿主只能由外壳做
+    DispatchQueue.main.async {
+      switch action {
+      case 2: relaunchApp()                       // 重启输入法
+      case 3: NSApp.terminate(nil)                // 退出输入法
+      case 4:                                     // 打开程序目录
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+      case 5: pickDictionaryFile()                // 选择细胞词库
+      default: break
+      }
+    }
+  }
+
+  /// 重启：等本进程退出后再拉起新实例（同一个 .app，走 open 让 LaunchServices 记住路径）
+  fileprivate static func relaunchApp() {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    // $0 占位，$1 是 app 路径：避免路径里的空格/引号被 shell 解析
+    p.arguments = ["-c", "sleep 1; exec /usr/bin/open \"$1\"", "heng", Bundle.main.bundlePath]
+    try? p.run()
+    NSApp.terminate(nil)
+  }
+
+  /// 选 .scel / .qcel → 交给 core 导入（core 负责转 dict.yaml、启用、部署）
+  ///
+  /// 以 sheet 形式挂在设置窗上：sheet 属于父窗口，一定显示在它之上，
+  /// 不受窗口层级（设置窗在 CGShieldingWindowLevel）影响。
+  fileprivate static func pickDictionaryFile() {
+    NSApp.activate(ignoringOtherApps: true)
+
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = true
+    if let scel = UTType(filenameExtension: "scel"), let qcel = UTType(filenameExtension: "qcel") {
+      panel.allowedContentTypes = [scel, qcel]
+    }
+    panel.message = "选择搜狗 / QQ 细胞词库（.scel / .qcel）"
+    panel.prompt = "导入"
+
+    let importPicked: (NSApplication.ModalResponse) -> Void = { resp in
+      guard resp == .OK else { return }
+      for url in panel.urls {
+        let n = heng_dict_import(url.path)
+        print("dict import \(url.lastPathComponent) -> \(n)")
+      }
+    }
+
+    if let host = HengWindowRenderer.shared.settingsWindow, host.isVisible {
+      panel.beginSheetModal(for: host, completionHandler: importPicked)
+    } else {
+      // 兜底：拿不到设置窗时走普通模态（层级再抬一级）
+      panel.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 1)
+      if panel.runModal() == .OK { importPicked(.OK) }
     }
   }
 

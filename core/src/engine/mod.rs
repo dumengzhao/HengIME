@@ -62,6 +62,13 @@ pub struct Candidate {
     pub commit_text: Option<String>,
 }
 
+/// 显示用拼音：rime 的 preedit 用空格分音节，UI 上换成上置短竖线
+/// （U+02C8，微信/搜狗那种很短的竖线）。1 字符换 1 字符，
+/// cursor_pos / sel_start / sel_end 的偏移都不用改。
+pub fn display_preedit(preedit: &str) -> String {
+    preedit.replace(' ', "ˈ")
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ContextSnapshot {
     pub preedit: String,
@@ -249,7 +256,45 @@ impl Engine {
     }
 
     /// 重新部署（full_check）：设置中心写入 custom.yaml patch 后调用。
-    /// 阻塞至部署完成（毫秒级），期间 session 全部重建。
+    ///
+    /// 只启动 librime 的 maintenance 线程，不等它结束。Squirrel 官方也是这么用的
+    /// ——部署在 librime 自己的线程里跑，输入照常。原来的 redeploy() 会 join，
+    /// 把 1~2 秒部署时间全压到调用线程上，设置里改个快捷键就会卡住输入。
+    /// 部署**不会**刷新已存在的会话（key_binder 等是建会话时读的），
+    /// 需要配合 join_maintenance + reload_schema，见 global::deploy_now。
+    pub fn redeploy_async(&self) -> bool {
+        match self.api().start_maintenance.as_ref() {
+            Some(sm) => unsafe { sm(rime_ffi::TRUE) == rime_ffi::TRUE },
+            None => false,
+        }
+    }
+
+    /// 等后台 maintenance 线程结束（通常 1~2 秒）。只该在后台线程里调。
+    pub fn join_maintenance(&self) {
+        if let Some(join) = self.api().join_maintenance_thread.as_ref() {
+            unsafe { join() };
+        }
+    }
+
+    /// 原位重建会话（同一个方案 id 重新 ApplySchema，会话 id 不变）。
+    ///
+    /// 部署产物换了之后，老会话的处理器链还是旧的：key_binder 的翻页键、
+    /// schema_list 之类只在建会话时读一次。不重建的话，「改成逗号翻页」
+    /// 在当前会话里逗号照样直接上屏。
+    pub fn reload_schema(&self, id: RimeSessionId) -> Result<(), EngineError> {
+        let select = self
+            .api()
+            .select_schema
+            .ok_or(EngineError::ApiMissing("select_schema"))?;
+        let schema_id = self.get_status(id)?.schema_id;
+        let name =
+            CString::new(schema_id).map_err(|_| EngineError::ApiCall("select_schema"))?;
+        if unsafe { select(id, name.as_ptr()) } == rime_ffi::FALSE {
+            return Err(EngineError::ApiCall("select_schema"));
+        }
+        Ok(())
+    }
+
     pub fn redeploy(&self) {
         if let (Some(sm), Some(join)) = (
             self.api().start_maintenance.as_ref(),

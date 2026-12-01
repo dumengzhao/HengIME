@@ -33,8 +33,8 @@ use slint::{LogicalPosition, ModelRc, PhysicalSize, SharedString, VecModel};
 use crate::engine::RimeSessionId;
 use crate::global::{engine, SESSIONS, OP_LOCK};
 use crate::settings::{
-    build_bindings, parse_bindings, Settings, FULL_PRESETS, LR_PRESETS, PAGING_PRESETS,
-    PATCH_WEASEL, PUNCT_PRESETS, SIMP_PRESETS,
+    build_bindings, parse_bindings, Settings, FULL_PRESETS, PATCH_WEASEL, PUNCT_PRESETS,
+    SIMP_PRESETS,
 };
 use crate::Engine;
 
@@ -130,6 +130,10 @@ enum UiCmd {
     SelectByRowSeq(i32),
     /// 打开设置窗口（参数 = 初始页索引）
     SettingsShow(i32),
+    /// 设置窗已打开时原地刷新（重新读状态并重画当前页），可带一条页头提示
+    SettingsReload(Option<String>),
+    /// 重读配色/粗细（助手改完 weasel.custom.yaml 后调用）
+    ThemeReload,
     /// 关闭设置窗口
     SettingsHide,
     /// 打开 / 关闭工具窗口（参数：0 = 表情窗，1 = 符号窗）
@@ -228,12 +232,19 @@ pub const SERVICE_RESTART: i32 = 2;
 pub const SERVICE_QUIT: i32 = 3;
 /// 打开程序目录（宿主可执行文件同级）
 pub const SERVICE_OPEN_INSTALL: i32 = 4;
+/// 弹出文件选择器挑 .scel/.qcel（core 没有 GUI 能力，交给外壳）
+pub const SERVICE_PICK_DICT: i32 = 5;
 
 /// ctx 以 usize 存（不透明地址）：裸指针非 Send，跨线程静态存储需此包装。
 pub static SERVICE_HANDLER: LazyLock<Mutex<Option<(ServiceHandler, usize)>>> =
     LazyLock::new(|| Mutex::new(None));
 
 /// 触发一次服务级动作。未注册回调时静默返回 false（轮询式外壳用不上这些）。
+/// 外壳是否注册了服务回调（用来判断能否让外壳代劳）
+pub fn service_registered(_action: i32) -> bool {
+    SERVICE_HANDLER.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
 pub fn fire_service(action: i32) -> bool {
     let handler = SERVICE_HANDLER.lock().unwrap();
     let Some((cb, ctx)) = *handler else { return false };
@@ -386,6 +397,22 @@ pub fn ui_menu_close() {
 }
 
 /// 打开设置窗口（capi：托盘菜单/快捷键；page = 初始页索引 0-5）
+/// 原地刷新设置窗（不重建窗口）：导入词库、外部改动后使用
+pub fn ui_settings_reload(notice: Option<String>) {
+    send_cmd(UiCmd::SettingsReload(notice));
+}
+
+/// 重新打开设置窗并显示一条提示（窗口被临时隐藏过时用）
+pub fn ui_settings_show_notice(page: i32, notice: String) {
+    send_cmd(UiCmd::SettingsShow(page));
+    send_cmd(UiCmd::SettingsReload(Some(notice)));
+}
+
+/// 重读主题（配色 + 粗细）并重画候选窗
+pub fn ui_theme_reload() {
+    send_cmd(UiCmd::ThemeReload);
+}
+
 pub fn ui_settings_show(page: i32) {
     ui_log(&format!("ui_settings_show: page={page}"));
     send_cmd(UiCmd::SettingsShow(page));
@@ -781,6 +808,8 @@ slint::slint! {
         in property <int> hint;       // 中英切换瞬态提示：0=无 1=中 2=英
         in property <bool> hint-only; // hint 独占气泡形态：窗口临时缩成胶囊，候选内容全部隐藏
         in property <string> input-text; // 内嵌关时有值（独立字母窗口显示用）
+        // 拼音光标：input-text 里光标左侧的那一段，用它的排版宽度定位竖线
+        in property <string> letters-prefix;
         // 字母区是否显示在候选窗上方（无字母区时收起条需自己垂直居中）
         in property <bool> show-letters;
         // 收起态首行下移量：条高 34、格高 26，垂直居中需 y=4 而非设计稿的 2，
@@ -806,6 +835,9 @@ slint::slint! {
         in property <color> col-hilite-text;
         // 未选中候选词字体色（容器转深色时必需，否则深底深字）
         in property <color> col-cand-text;
+        // 文字粗细（400 常规 / 500 中黑 / 600 半粗 / 700 加粗）
+        in property <int> weight-text: 400;
+        in property <int> weight-hilite: 600;
         // —— 文本测宽探针 ——
         // 候选格宽度必须用"真实排版宽度"而不是估算表：估算系数随字号漂移，
         // 字号一改就全员省略号（历史事故）。探针 Text 与候选格同字号、
@@ -819,6 +851,13 @@ slint::slint! {
             y: -100px;
             text: root.probe-text;
             font-size: root.probe-font * 1px;
+        }
+        // 字母区光标定位探针：与字母区同字号，量出光标前缀的排版宽度
+        lpx := Text {
+            x: 0;
+            y: -100px;
+            text: root.letters-prefix;
+            font-size: root.cand-font * 1px;
         }
         width: root.hint-only ? 30px : root.panel-width * 1px;
         height: root.hint-only ? 30px
@@ -847,6 +886,14 @@ slint::slint! {
             vertical-alignment: center;
             overflow: elide;
             visible: root.letters-row-h > 0px && !root.hint-only;
+        }
+        // 字母区光标：一条 1px 竖线，标出当前编辑到哪个字母（内嵌关时宿主不画）
+        if root.letters-row-h > 0px && !root.hint-only: Rectangle {
+            x: (10px + lpx.preferred-width) < (parent.width - 12px) ? (10px + lpx.preferred-width) : (parent.width - 12px);
+            y: (root.letters-row-h - root.font-scale * 13px) / 2;
+            width: 1px;
+            height: root.font-scale * 13px;
+            background: root.col-cand-text;
         }
         // 字母区内嵌后整个窗口是一个圆角矩形，不再需要「顶部方角」拼接技巧
         border-top-left-radius: root.hint-only ? 10px : root.font-scale * 8px;
@@ -892,6 +939,7 @@ slint::slint! {
                         text: cell.num;
                         // 与正文同色（原来浅灰/浅蓝在浅底上不显眼）
                         color: cell.hl ? root.col-hilite-text : root.col-cand-text;
+                        font-weight: cell.hl ? root.weight-hilite : root.weight-text;
                         font-size: root.font-scale * 11px;
                         vertical-alignment: center;
                     }
@@ -903,6 +951,7 @@ slint::slint! {
             height: parent.height;
                         text: cell.text;
                         color: cell.hl ? root.col-hilite-text : root.col-cand-text;
+                        font-weight: cell.hl ? root.weight-hilite : root.weight-text;
                         font-size: root.cand-font * 1px;
                         vertical-alignment: center;
                         overflow: elide;
@@ -1095,6 +1144,7 @@ slint::slint! {
         in property <[string]> nav-names;
         in property <string> head-text;
         in property <[SetRow]> page-rows;
+        in property <int> pack-count;   // 页4：前几条是词库（带启停胶囊）
         in property <int> font-size;
         in property <bool> inline-preedit;
         in property <bool> ascii-punct;
@@ -1125,6 +1175,7 @@ slint::slint! {
         in property <bool> sync-configured;  // 是否已登录（地址 + 令牌俱全）
         callback nav_clicked(int);
         callback row_clicked(int);
+        callback pack_toggled(int);      // 点词库行的启用/停用胶囊
         callback toggle_clicked(string);
         callback scale_clicked(float); // 参数 = 点击位置占轨道比例 0-1
         callback action_clicked(string);
@@ -1460,6 +1511,23 @@ slint::slint! {
                         Text { text: row.title; font-size: 14px; color: #1f2328; vertical-alignment: center; overflow: elide; }
                         Rectangle { horizontal-stretch: 1; }
                         Text { text: row.sub; font-size: 12px; color: #999999; vertical-alignment: center; overflow: elide; }
+                        // 布局会把子项纵向拉满行高，所以外层只做占位，内层绝对定位居中
+                        if root.page == 4 && r < root.pack-count: Rectangle {
+                            width: 52px;
+                            Rectangle {
+                                y: (parent.height - 22px) / 2;
+                                width: 52px; height: 22px; border-radius: 11px;
+                                background: row.active ? #2164f1 : #c9ced6;
+                                Text {
+                                    text: row.active ? "已启用" : "已停用";
+                                    font-size: 11px;
+                                    color: #ffffff;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                pta := TouchArea { mouse-cursor: pointer; clicked => { root.pack_toggled(r); } }
+                            }
+                        }
                     }
                     rta := TouchArea { mouse-cursor: pointer; clicked => { root.row_clicked(r); } }
                 }
@@ -1482,11 +1550,11 @@ slint::slint! {
                     }
                     pta3 := TouchArea { clicked => { root.toggle_clicked("punct"); } }
                 }
-                // —— 页4 词库：动作按钮 ——
+                // —— 页4 词库：只留导入；部署/目录/备份归「服务」页 ——
                 if root.page == 4: HorizontalLayout {
                     height: 40px; spacing: 8px;
-                    SetBtn { text: "打开用户目录"; clicked => { root.action_clicked("open-user"); } }
-                    SetBtn { text: "备份用户词典"; clicked => { root.action_clicked("backup"); } }
+                    SetBtn { text: "导入词库"; clicked => { root.action_clicked("import-dict"); } }
+                    Rectangle { horizontal-stretch: 1; }
                 }
                 // —— 页5 服务：原托盘/语言栏菜单里搬过来的运维类功能 ——
                 // 分三组：服务生命周期 / 数据与部署 / 目录与诊断。
@@ -1518,6 +1586,7 @@ slint::slint! {
                 if root.page == 5: HorizontalLayout {
                     height: 40px; spacing: 8px;
                     SetBtn { text: "重新部署"; clicked => { root.action_clicked("redeploy"); } }
+                    SetBtn { text: "备份用户词典"; clicked => { root.action_clicked("backup"); } }
                     SetBtn { text: "词典管理"; clicked => { root.action_clicked("dict"); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
@@ -5983,12 +6052,18 @@ fn set_bar_cells(
         .unwrap_or(false);
     #[cfg(not(target_os = "macos"))]
     let inline_on = weasel_inline.unwrap_or(false); // Linux 默认关
-    let input_text = if !inline_on {
-        snapshot.preedit.clone()
+    // 内嵌关：字母区由本窗口画，光标位置也要自己画（宿主没有 marked text 可依托）。
+    // cursor_pos 是原串（纯 ASCII）的字节偏移，与显示串的字符下标一一对应。
+    let (input_text, letters_prefix) = if !inline_on {
+        let display = crate::engine::display_preedit(&snapshot.preedit);
+        let caret = (snapshot.cursor_pos.max(0) as usize).min(display.chars().count());
+        let prefix: String = display.chars().take(caret).collect();
+        (display, prefix)
     } else {
-        String::new()
+        (String::new(), String::new())
     };
     ui.set_input_text(input_text.into());
+    ui.set_letters_prefix(letters_prefix.into());
     // 只保留首行可见词：40px 横条只显示一行，放不下的词不显示也不参与
     // 键盘导航（否则 → 要穿过一堆看不见的词才能到图标）
     let (cells0, _) = build_flow_cells(&texts, hl);
@@ -9341,9 +9416,10 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
         ui.set_cand_font(f);
         let k = f as f32 / 14.0;
         ui.set_font_scale(k);
-        // 自定义配色：启动即应用（不走 redeploy，纯 UI 属性）
+        // 自定义配色与粗细：启动即应用（不走 redeploy，纯 UI 属性）
         let colors = read_theme_colors(&sett);
         apply_theme_colors(&ui, &colors);
+        apply_theme_weights(&ui, &sett);
     }
     // DPI 缩放：布局用逻辑像素，渲染/窗口尺寸放大到物理像素
     let scale = ui_scale();
@@ -9387,6 +9463,8 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
     // 光标所在文本行顶边（外壳经 heng_ui_sync_ex 传入；旧路径按底边-40 估算）
     let last_caret_top = Cell::new(0);
     let last_preedit: RefCell<String> = RefCell::new(String::new());
+    // 拼音光标位置：拼音串没变、只是在音节内挪光标时，也要让字母区的光标线跟上
+    let last_cursor: std::cell::Cell<i32> = std::cell::Cell::new(-1);
     let hint_mode = Cell::new(0i32);
     // 气泡态自动恢复期限：到期后按输入上下文决定回横条还是藏窗（不误杀候选）
     let hint_deadline: Cell<Option<std::time::Instant>> = Cell::new(None);
@@ -9843,6 +9921,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
             let _guard = OP_LOCK.lock().unwrap();
             let settings = Settings::new(&engine);
             let mut changed = false;
+            let mut notice: Option<String> = None;
             match page {
                 0 => {
                     if let Some((id, _)) = st.schemas.get(r as usize) {
@@ -9858,19 +9937,15 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     // 页2（外观）行由专属块处理，行点击不再切预设配色
                 }
                 2 => {
-                    let (l, p2, si, pu, fu) =
-                        (st.lr_on, st.paging, st.simp, st.punct, st.full);
-                    let (l, p2, si, pu, fu) = match r {
-                        0 => (!l, p2, si, pu, fu),
-                        1 => (l, (p2 + 1) % PAGING_PRESETS.len(), si, pu, fu),
-                        2 => (l, p2, (si + 1) % SIMP_PRESETS.len(), pu, fu),
-                        3 => (l, p2, si, (pu + 1) % PUNCT_PRESETS.len(), fu),
-                        _ => (l, p2, si, pu, (fu + 1) % FULL_PRESETS.len()),
+                    let (si, pu, fu) = (st.simp, st.punct, st.full);
+                    let (si, pu, fu) = match r {
+                        0 => ((si + 1) % SIMP_PRESETS.len(), pu, fu),
+                        1 => (si, (pu + 1) % PUNCT_PRESETS.len(), fu),
+                        _ => (si, pu, (fu + 1) % FULL_PRESETS.len()),
                     };
-                    changed = settings
-                        .set_bindings(build_bindings(l, p2, si, pu, fu))
-                        .is_ok();
+                    changed = settings.set_bindings(build_bindings(si, pu, fu)).is_ok();
                 }
+                // 页4 的启停走行内胶囊（pack_toggled），整行点击不切换
                 _ => {}
             }
             if changed {
@@ -9883,8 +9958,46 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 // 会话已重建：候选窗回初始态
                 let _ = tx.send(UiCmd::Hide);
             }
+            if let Some(m) = notice {
+                show_notice(&sui, &m);
+            }
         }
     });
+    // —— 词库：行内胶囊切换启用/停用 ——
+    sui.on_pack_toggled({
+        let sui = sui.clone();
+        let sstate = sstate.clone();
+        let tx = tx.clone();
+        move |r| {
+            let Some(st) = sstate.borrow().as_ref().map(|s| s.clone()) else { return };
+            let Ok(engine) = engine() else { return };
+            let _guard = OP_LOCK.lock().unwrap();
+            let settings = Settings::new(&engine);
+            let Some(pack) = st.packs.get(r as usize) else { return };
+            let on = !pack.enabled;
+            let name = pack.name.clone();
+            match crate::dict_pack::set_enabled(
+                settings.user_dir(),
+                engine.shared_data_dir(),
+                &name,
+                on,
+            ) {
+                Ok(true) => {
+                    engine.redeploy();
+                    let ns = load_settings_state(&engine, &settings, None);
+                    *sstate.borrow_mut() = Some(ns);
+                    if let Some(ns) = sstate.borrow().as_ref() {
+                        settings_apply_page(&sui, ns, page_id::DICT);
+                    }
+                    let _ = tx.send(UiCmd::Hide);
+                    show_notice(&sui, &format!("{name} 已{}", if on { "启用" } else { "停用" }));
+                }
+                Ok(false) => {}
+                Err(e) => show_notice(&sui, &format!("切换失败：{e}")),
+            }
+        }
+    });
+
     // —— 自定义配色：点行开取色器 / 点色块即生效 ——
     // 不走 redeploy（配色只喂 Slint 属性，librime 不参与），故不杀会话、
     // 不 Hide 候选窗；写 patch 成功即推属性 + 重绘。
@@ -10114,6 +10227,47 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     }
                 }
                 "open-user" => open_in_explorer(settings.user_dir()),
+                // 词库页「导入词库」：扫用户目录下的 .scel/.qcel，转成 dict.yaml 并启用
+                "import-dict" => {
+                    ui_log("action import-dict");
+                    // 先请外壳弹文件选择器；外壳不支持时退回「扫描用户目录」。
+                    // 交给外壳弹文件选择器（macOS 上做成设置窗的 sheet，
+                    // 天然在父窗口之上；外壳没注册时退回扫描用户目录）
+                    if fire_service(SERVICE_PICK_DICT) {
+                        return;
+                    }
+                    let _guard = OP_LOCK.lock().unwrap();
+                    match crate::dict_pack::import_scels(
+                        settings.user_dir(),
+                        engine.shared_data_dir(),
+                    ) {
+                        Ok(v) if !v.is_empty() => {
+                            engine.redeploy();
+                            let ns = load_settings_state(&engine, &settings, None);
+                            *sstate.borrow_mut() = Some(ns);
+                            if let Some(ns) = sstate.borrow().as_ref() {
+                                settings_apply_page(&sui, ns, page_id::DICT);
+                            }
+                            let names: Vec<String> = v
+                                .iter()
+                                .map(|(n, c)| format!("{n}（{c} 条）"))
+                                .collect();
+                            show_notice(
+                                &sui,
+                                &format!("已导入 {} 个词库：{}", v.len(), names.join("、")),
+                            );
+                        }
+                        Ok(_) => {
+                            // 没有可导入的文件：把用户目录打开，引导放文件后重试
+                            open_in_explorer(settings.user_dir());
+                            show_notice(
+                                &sui,
+                                "把 .scel / .qcel 文件放进弹出的目录，再点一次「导入词库」",
+                            );
+                        }
+                        Err(e) => show_notice(&sui, &format!("导入失败：{e}")),
+                    }
+                }
                 // 日志目录 = %TEMP%\rime.weasel（见 log_dir() 处的说明）
                 "open-log" => open_in_explorer(&log_dir()),
                 // 程序目录 = WeaselServer.exe 同级。外壳未注册服务回调时，
@@ -10337,6 +10491,8 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                         // 输入串变化才收起面板（↓/↑ 导航不改 preedit，面板保持）
                         let input_changed = *last_preedit.borrow() != snapshot.preedit;
                         *last_preedit.borrow_mut() = snapshot.preedit.clone();
+                        let caret_changed = last_cursor.get() != snapshot.cursor_pos;
+                        last_cursor.set(snapshot.cursor_pos);
                         // 只有「既无候选又无组合串」才藏窗。
                         // 拼音输入存在合法的「有组合串、无候选」中间态（某些字母
                         // 前缀匹配不到任何词），此时上游 Squirrel/weasel 保留窗口、
@@ -10364,6 +10520,24 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                             // - visible：窗口可能已被 hidePalettes / 上屏等
                             //   路径 orderOut 过，此时 preedit 没变也不能什么都不做，
                             //   否则窗口再也回不来
+                            //
+                            // 例外：拼音光标在音节内挪动时 preedit 不变，但字母区的
+                            // 光标竖线要跟着走。这种情况只更新光标前缀重绘一帧，
+                            // 不重建候选格子（重建会把本地视觉高亮打回 rime 的值）。
+                            if caret_changed && ui.get_show_letters() && panel.borrow().is_none() {
+                                let display = crate::engine::display_preedit(&snapshot.preedit);
+                                let n = (snapshot.cursor_pos.max(0) as usize)
+                                    .min(display.chars().count());
+                                ui.set_letters_prefix(display.chars().take(n).collect::<String>().into());
+                                paint(
+                                    &mut backend,
+                                    (lay_panel_w() as f32 * scale).round() as u32,
+                                    bar_h_now(),
+                                    last_x.get(),
+                                    last_y.get(),
+                                    false,
+                                );
+                            }
                         } else {
                             // 新输入 / 首次显示：重建横条（借页凑满需持锁翻页）
                             let _guard = OP_LOCK.lock().unwrap();
@@ -10458,6 +10632,40 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                         // 会让第 6 页「关于」永远打不开。
                         let max_page = (SET_NAV.len() - 1) as i32;
                         settings_apply_page(&sui, st, page.clamp(0, max_page));
+                    }
+                }
+                UiCmd::ThemeReload => {
+                    if let Ok(eng) = engine() {
+                        let sett = Settings::new(&eng);
+                        let colors = read_theme_colors(&sett);
+                        apply_theme_colors(&ui, &colors);
+                        apply_theme_weights(&ui, &sett);
+                        // 字号一起重读：候选窗尺寸由字号推导，改完要重排
+                        let f = sett
+                            .get_path(crate::settings::PATCH_WEASEL, "style/font_point_size")
+                            .and_then(|v| v.as_i64())
+                            .map(|v| v.clamp(14, 20) as i32)
+                            .unwrap_or(16);
+                        ui.set_cand_font(f);
+                        ui.set_font_scale(f as f32 / 14.0);
+                    }
+                }
+                UiCmd::SettingsReload(notice) => {
+                    if settings_visible.get() {
+                        if let Ok(engine) = engine() {
+                            let st = {
+                                let _guard = OP_LOCK.lock().unwrap();
+                                let cur = *current.borrow();
+                                load_settings_state(&engine, &Settings::new(&engine), cur)
+                            };
+                            *sstate.borrow_mut() = Some(st);
+                            if let Some(st) = sstate.borrow().as_ref() {
+                                settings_apply_page(&sui, st, sui.get_page());
+                            }
+                            if let Some(msg) = notice {
+                                show_notice(&sui, &msg);
+                            }
+                        }
                     }
                 }
                 UiCmd::SettingsHide => {
@@ -11380,6 +11588,8 @@ use page_id::{ABOUT as PAGE_ABOUT, DICT as PAGE_DICT, SYNC as PAGE_SYNC};
 
 /// 托盘/语言栏「关于」菜单要跳的页号（保持与 SET_NAV 下标一致）
 pub const PAGE_ABOUT_FOR_MENU: i32 = PAGE_ABOUT;
+/// 词库页下标（供 capi 的表层调用使用）
+pub const PAGE_DICT_FOR_MENU: i32 = PAGE_DICT;
 
 /// 设置页运行态（打开时从 staging + patch 加载一次，改动后重载）
 #[derive(Clone)]
@@ -11393,14 +11603,16 @@ struct SettingsState {
     inline: bool,
     font: i32,
     schemas: Vec<(String, String)>, // id, name（顺序 = 启用序，首个 = 默认）
-    lr_on: bool,
-    paging: usize,
     simp: usize,
     punct: usize,
     full: usize,
     ascii_punct: bool,
     about: String,
     user_files: Vec<(String, u64)>,
+    /// 行业词库包（用户目录 cn_dicts/*.dict.yaml）
+    packs: Vec<crate::dict_pack::PackInfo>,
+    /// 自定义短语：条数 + 字节
+    phrase: Option<(usize, u64)>,
     /// 同步状态快照（打开设置窗时取一次；timer 线程异步推进的值由
     /// 主循环轮询刷新，不走这里）
     sync: crate::sync::SyncStatus,
@@ -11558,6 +11770,24 @@ fn is_hex_color(s: &str) -> bool {
 }
 
 /// 把四项配色推给候选窗 + 字母区（内嵌关时字母窗也要跟，否则字母区仍白底）
+/// 读文字粗细（weasel.custom.yaml style/heng_*），缺省 400 / 600
+fn read_theme_weights(settings: &Settings) -> (i32, i32) {
+    let get = |key: &str, def: i32| -> i32 {
+        settings
+            .get_path(PATCH_WEASEL, &format!("style/heng_{key}"))
+            .and_then(|v| v.as_i64())
+            .map(|n| n.clamp(100, 900) as i32)
+            .unwrap_or(def)
+    };
+    (get("weight", 400), get("hilite_weight", 600))
+}
+
+fn apply_theme_weights(ui: &CandWindow, settings: &Settings) {
+    let (w, h) = read_theme_weights(settings);
+    ui.set_weight_text(w);
+    ui.set_weight_hilite(h);
+}
+
 fn apply_theme_colors(ui: &CandWindow, colors: &[String; 4]) {
     let container = theme_color(&colors[0]);
     let hl_back = theme_color(&colors[1]);
@@ -11581,14 +11811,14 @@ fn load_settings_state(
         inline: true,
         font: 14,
         schemas: vec![],
-        lr_on: false,
-        paging: 0,
         simp: 0,
         punct: 0,
         full: 0,
         ascii_punct: false,
         about: String::new(),
         user_files: vec![],
+        packs: vec![],
+        phrase: None,
         sync: crate::sync::status_snapshot(),
     };
     if let Ok(mut cfg) = engine.config_open("weasel") {
@@ -11638,9 +11868,7 @@ fn load_settings_state(
         }
     }
     st.schemas = engine.schema_list();
-    let (lr_on, paging, simp, punct, full) = parse_bindings(settings.get_bindings().as_ref());
-    st.lr_on = lr_on;
-    st.paging = paging;
+    let (simp, punct, full) = parse_bindings(settings.get_bindings().as_ref());
     st.simp = simp;
     st.punct = punct;
     st.full = full;
@@ -11655,6 +11883,8 @@ fn load_settings_state(
         log_dir().display(),
     );
     st.user_files = settings.list_user_files();
+    st.packs = crate::dict_pack::list(settings.user_dir(), engine.shared_data_dir());
+    st.phrase = crate::dict_pack::phrase_stats(settings.user_dir());
     st
 }
 
@@ -11736,12 +11966,6 @@ fn settings_apply_page(sui: &SettingsWindow, st: &SettingsState, page: i32) {
         }
         2 => {
             head = "快捷键 · 点击行切换预设（自动重新部署）".into();
-            rows.push(empty_row(
-                "左右键行为",
-                LR_PRESETS[st.lr_on as usize].0,
-                false,
-            ));
-            rows.push(empty_row("翻页键", PAGING_PRESETS[st.paging].0, false));
             rows.push(empty_row("简繁切换键", SIMP_PRESETS[st.simp].0, false));
             rows.push(empty_row("标点切换键", PUNCT_PRESETS[st.punct].0, false));
             rows.push(empty_row("全半角切换键", FULL_PRESETS[st.full].0, false));
@@ -11750,11 +11974,30 @@ fn settings_apply_page(sui: &SettingsWindow, st: &SettingsState, page: i32) {
             head = "标点符号 · 拨杆立即生效".into();
         }
         4 => {
-            head = "词库 · 用户目录文件".into();
-            for (name, size) in &st.user_files {
+            head = format!(
+                "词库 · {} 个行业词库，点击可启用/停用",
+                st.packs.iter().filter(|p| p.enabled).count()
+            );
+            for pack in &st.packs {
+                let sub = format!(
+                    "{} 条 · {:.0} KB · {}",
+                    pack.entries,
+                    pack.bytes as f64 / 1024.0,
+                    if pack.enabled { "已启用" } else { "已停用" }
+                );
+                rows.push(empty_row(&pack.name, &sub, pack.enabled));
+            }
+            if let Some((n, bytes)) = st.phrase {
                 rows.push(empty_row(
-                    name,
-                    &format!("{:.1} KB", *size as f64 / 1024.0),
+                    "custom_phrase.txt",
+                    &format!("{} 条 · {:.0} KB · 自定义短语", n, bytes as f64 / 1024.0),
+                    false,
+                ));
+            }
+            if st.packs.is_empty() {
+                rows.push(empty_row(
+                    "（还没有行业词库）",
+                    "把 .scel 放进用户目录后点「导入词库」",
                     false,
                 ));
             }
@@ -11771,6 +12014,7 @@ fn settings_apply_page(sui: &SettingsWindow, st: &SettingsState, page: i32) {
     }
     sui.set_head_text(head.into());
     sui.set_page_rows(Rc::new(VecModel::from(rows)).into());
+    sui.set_pack_count(st.packs.len() as i32);
     sui.set_font_size(st.font);
     sui.set_inline_preedit(st.inline);
     sui.set_ascii_punct(st.ascii_punct);

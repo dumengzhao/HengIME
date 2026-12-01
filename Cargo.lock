@@ -1510,6 +1510,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
+ "heng-dict",
  "png",
  "serde",
  "serde_json",
@@ -1521,6 +1522,13 @@ dependencies = [
  "ureq",
  "windows-sys 0.59.0",
  "x11rb",
+]
+
+[[package]]
+name = "heng-dict"
+version = "0.1.0"
+dependencies = [
+ "serde_yaml",
 ]
 
 [[package]]

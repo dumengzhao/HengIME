@@ -149,6 +149,8 @@ fn fill_context(out: *mut HengContext, snapshot: crate::engine::ContextSnapshot)
         (*out).page_no = snapshot.page_no;
         (*out).is_last_page = snapshot.is_last_page as c_int;
 
+        // 这里给的是**原串**（音节间是空格）：cursor_pos / sel_start / sel_end
+        // 都是它的字节偏移，外壳要按同一串算完偏移再换显示字符（见 Swift show()）
         (*out).preedit = match CString::new(snapshot.preedit) {
             Ok(c) => c.into_raw(),
             Err(_) => ptr::null_mut(),
@@ -223,7 +225,11 @@ pub extern "C" fn heng_create(
             }
         }
         match engine_with(config) {
-            Ok(_) => 0,
+            Ok(_) => {
+                // 设置助手写完词库会置 reload 标记；这里起常驻监听（1s 一次 stat）
+                crate::global::start_dict_watcher();
+                0
+            }
             Err(e) => {
                 set_err(e);
                 -1
@@ -383,6 +389,7 @@ pub extern "C" fn heng_process_key(session: HengSession, keysym: c_int, mask: c_
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
+        crate::global::SESSIONS.touch(session);
         let _guard = crate::global::OP_LOCK.lock().unwrap();
         match engine.process_key(rime_id, keysym, mask) {
             Ok(handled) => handled as c_int,
@@ -899,6 +906,7 @@ pub extern "C" fn heng_process_key_ex(
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
+        crate::global::SESSIONS.touch(session);
         let _guard = crate::global::OP_LOCK.lock().unwrap();
         // 0. Caps Lock 开启时字母一律大写直出：不进组字流程，也就不会弹候选窗。
         //    锁定位沿用 librime/X 的 LockMask(1<<1)，外壳把 CapsLock 状态并入 mask。
@@ -924,7 +932,7 @@ pub extern "C" fn heng_process_key_ex(
         //    与 heng_ui_nav_key（macOS 专用入口）共用同一实现，避免两端漂移。
         //    keyup（RELEASE_MASK）不拦截，否则一次按键 = keydown+keyup 两次导航。
         let ui_nav = if mask & (1 << 30) == 0 {
-            ui_nav_key(&engine, rime_id, keysym)
+            ui_nav_key(&engine, rime_id, keysym, mask)
         } else {
             false
         };
@@ -1408,6 +1416,59 @@ pub extern "C" fn heng_set_service_handler(
     })
 }
 
+/// 导入一个细胞词库文件（v16）：外壳弹文件选择器后回调此函数。
+///
+/// 成功返回导入的词条数；失败返回 -1，失败原因通过设置窗页头提示给出。
+#[no_mangle]
+pub extern "C" fn heng_dict_import(path: *const c_char) -> c_int {
+    ffi_guard!(-1, {
+        if path.is_null() {
+            return -1;
+        }
+        let Ok(s) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+            return -1;
+        };
+        if s.is_empty() {
+            return -1;
+        }
+        let Ok(eng) = engine() else { return -1 };
+        let user = eng.user_data_dir().to_path_buf();
+        let files = [std::path::PathBuf::from(s)];
+        crate::ui::ui_log(&format!("heng_dict_import: {s}"));
+        match crate::dict_pack::import_files(&user, eng.shared_data_dir(), &files) {
+            Ok(v) if !v.is_empty() => {
+                // 部署要 1~2 秒，不能压在外壳主线程（会卡输入）；后台跑并重建会话
+                std::thread::spawn(|| {
+                    if let Ok(e) = crate::global::engine() {
+                        crate::global::deploy_and_reload(e);
+                    }
+                });
+                let (name, n) = &v[0];
+                crate::ui::ui_log(&format!("heng_dict_import ok: {name} {n} 条"));
+                crate::ui::ui_settings_show_notice(
+                    crate::ui::PAGE_DICT_FOR_MENU,
+                    format!("已导入 {name}（{n} 条）"),
+                );
+                *n as c_int
+            }
+            Ok(_) => {
+                crate::ui::ui_settings_show_notice(
+                    crate::ui::PAGE_DICT_FOR_MENU,
+                    "没有可导入的词条".into(),
+                );
+                -1
+            }
+            Err(e) => {
+                crate::ui::ui_settings_show_notice(
+                    crate::ui::PAGE_DICT_FOR_MENU,
+                    format!("导入失败：{e}"),
+                );
+                -1
+            }
+        }
+    })
+}
+
 /// 在资源管理器中打开某个目录（v10）。
 ///
 /// 供设置页「服务」页的「打开用户目录 / 程序目录 / 日志目录」使用。
@@ -1469,7 +1530,7 @@ pub extern "C" fn heng_ui_nav_key(session: HengSession, keysym: c_int, mask: c_i
         if mask & (1 << 30) != 0 {
             return HENG_FALSE;
         }
-        if ui_nav_key(&engine, rime_id, keysym) {
+        if ui_nav_key(&engine, rime_id, keysym, mask) {
             HENG_TRUE
         } else {
             HENG_FALSE
@@ -2232,6 +2293,8 @@ unsafe fn cstr_to_string(p: *const c_char) -> Option<String> {
 ///
 /// ↓ 未展开 → 打开面板；面板内 ↑↓ = 行间移动、←→ = 格间移动
 /// （纯面板视觉高亮，不碰 librime）；↑ 在第一行 → 收起；
+/// 收起单行时 ←→ = 横排候选左右移；到边界后放行给 librime——
+/// 高亮已在首词再按 ←、拼音光标还没回末尾时按 →，都变成移拼音光标。
 /// 空格/回车 → 选中面板当前高亮项（真实候选翻页选中 / 同音词清串直上屏）
 ///
 /// mask 的 keyup 检查由调用方负责：ibus RELEASE_MASK（weasel 的 bit14 经
@@ -2241,12 +2304,21 @@ fn ui_nav_key(
     engine: &crate::engine::Engine,
     rime_id: crate::engine::RimeSessionId,
     keysym: c_int,
+    mask: c_int,
 ) -> bool {
     const XK_UP: i32 = 0xff52;
     const XK_DOWN: i32 = 0xff54;
     const XK_LEFT: i32 = 0xff51;
     const XK_RIGHT: i32 = 0xff53;
     const XK_RETURN: i32 = 0xff0b;
+
+    // 带修饰键的按键一律放行给 librime：Shift+空格 切全半角、Ctrl+←/→ 单词移动、
+    // Alt+←/→ 等都在 key_binder/editor 里，被这里按「空格=选词、←→=导航」吃掉就失效。
+    // 锁定位（CapsLock，bit1）不算修饰键。
+    const MOD_MASK: c_int = 1 | (1 << 2) | (1 << 3) | (1 << 6);
+    if mask & MOD_MASK != 0 {
+        return false;
+    }
 
     let mut ui_nav = false;
     let expanded = crate::ui::UI_EXPANDED.load(Ordering::Relaxed);
@@ -2287,9 +2359,15 @@ fn ui_nav_key(
         // 收起单行：不分页，←→/空格/回车/数字 全部本地处理（↑ 吞掉）。
         // 键盘**不进入右侧图标**（☰ 选中态要画硬编码蓝底，自定义配色下
         // 与容器色打架）：→ 到最后一个预选词即展开，☰ 只响应鼠标点击。
-        let has_menu = engine
-            .get_context(rime_id)
+        let ctx = engine.get_context(rime_id).ok();
+        let has_menu = ctx
+            .as_ref()
             .map(|s| !s.candidates.is_empty())
+            .unwrap_or(false);
+        // 拼音光标是否停在末尾：preedit 里音节用空格分隔，cursor_pos 按同一串计
+        let caret_mid = ctx
+            .as_ref()
+            .map(|s| s.cursor_pos >= 0 && (s.cursor_pos as usize) < s.preedit.chars().count())
             .unwrap_or(false);
         // UI_BAR_COUNT>0 = 横条状态已建立（UI 线程在跑且 sync 过）；
         // 否则（HTTP/CLI/测试等无 UI 线程场景）全部回落 librime 原行为
@@ -2322,20 +2400,24 @@ fn ui_nav_key(
                         ui_nav = true;
                     }
                     XK_RIGHT => {
-                        if hl >= bar_last {
+                        if caret_mid {
+                            // 拼音光标还没回到末尾：先让它回末尾，不消费，
+                            // 交给 librime 的 editor 移光标
+                        } else if hl >= bar_last {
                             // 末词再 → = 直接展开面板（不经过图标焦点）
                             crate::ui::ui_toggle();
+                            ui_nav = true;
                         } else {
                             crate::ui::ui_move_hl(1);
+                            ui_nav = true;
                         }
-                        ui_nav = true;
                     }
                     XK_LEFT => {
                         if hl > 0 {
                             crate::ui::ui_move_hl(-1);
+                            ui_nav = true;
                         }
-                        // 首词再 ←：吞掉（不分页）
-                        ui_nav = true;
+                        // 首词再 ←：不消费，交给 librime 把拼音光标左移
                     }
                     0x20 | XK_RETURN => {
                         // 内联同步选词（横条锚定菜单第一页，高亮序号

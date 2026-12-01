@@ -24,6 +24,9 @@
 //! 不涉及平台框架，进移动端产物无负担。
 
 pub mod capi;
+/// 细胞词库与词库包（实现见 heng-dict；这里转出以保持 core::dict_* 的调用路径）
+pub use heng_dict::dict_import;
+pub use heng_dict::dict_pack;
 pub mod engine;
 pub mod global;
 pub mod settings;

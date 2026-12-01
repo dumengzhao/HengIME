@@ -1,0 +1,24 @@
+[package]
+name = "heng-settings"
+version = "0.1.0"
+edition = "2021"
+
+# 独立 workspace：wry/tao 的 objc 依赖与根 workspace 的 slint 版本容易打架
+[workspace]
+
+[dependencies]
+wry = "0.58"
+tao = "0.38"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+heng-dict = { path = "../crates/heng-dict" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+
+[profile.release]
+strip = "none"

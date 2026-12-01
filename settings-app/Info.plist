@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>HengSettings</string>
+  <key>CFBundleDisplayName</key><string>衡 · 设置</string>
+  <key>CFBundleIdentifier</key><string>im.heng.inputmethod.HengSettings.dev</string>
+  <key>CFBundleExecutable</key><string>heng-settings</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>LSBackgroundOnly</key><false/>
+  <!-- 保留程序坞图标（用户要求）；图标由安装脚本拷入 AppIcon.icns -->
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+</dict>
+</plist>

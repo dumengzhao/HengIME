@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>衡 · 设置</title>
+<style>
+  :root {
+    --bg: #f7f8fa; --card: #fff; --text: #1f2328; --sub: #9aa0a8;
+    --line: #e6e8ec; --blue: #2164f1; --grey: #c9ced6; --danger: #e5484d;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: 14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--text); background: var(--bg);
+    display: flex; user-select: none; -webkit-user-select: none;
+  }
+  nav {
+    width: 148px; flex: 0 0 148px; background: #fff;
+    border-right: 1px solid var(--line); padding: 12px 8px; overflow: auto;
+  }
+  nav .item {
+    height: 34px; display: flex; align-items: center;
+    padding: 0 10px; border-radius: 8px; color: #4a5058; cursor: pointer;
+  }
+  nav .item:hover { background: #f1f3f6; }
+  nav .item.active { background: #e8eefa; color: var(--blue); font-weight: 500; }
+  main { flex: 1; padding: 16px 18px; overflow: auto; }
+  h1 { font-size: 13px; font-weight: 400; color: var(--sub); margin: 0 0 12px; }
+  .row {
+    min-height: 44px; background: var(--card); border-radius: 8px;
+    display: flex; align-items: center; padding: 0 12px; margin-bottom: 6px;
+  }
+  .row.click { cursor: pointer; }
+  .row.click:hover { background: #fbfcfe; }
+  .row .name { font-size: 14px; }
+  .row .spacer { flex: 1; }
+  .row .sub { font-size: 12px; color: var(--sub); margin-right: 10px; }
+  .pill {
+    width: 52px; height: 22px; border-radius: 11px;
+    background: var(--grey); color: #fff; font-size: 11px;
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .pill.on { background: var(--blue); }
+  .tag {
+    font-size: 11px; color: var(--blue); background: #e8eefa;
+    border-radius: 6px; padding: 1px 6px; margin-left: 8px;
+  }
+  .actions { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    min-width: 104px; height: 32px; border: 0; border-radius: 8px;
+    background: #e9ebef; color: var(--text); font-size: 13px; cursor: pointer;
+  }
+  button:hover { background: #dfe6f5; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.danger { background: var(--danger); color: #fff; }
+  button.danger:hover { background: #d93b40; }
+  input[type=color] {
+    width: 40px; height: 24px; padding: 0; border: 1px solid var(--line);
+    border-radius: 6px; background: none; cursor: pointer;
+  }
+  input[type=range] { width: 220px; accent-color: var(--blue); }
+
+  /* 带刻度的滑块块（字号 / 粗细） */
+  .sblock {
+    background: var(--card); border-radius: 8px;
+    padding: 10px 12px 8px; margin-bottom: 6px;
+  }
+  .sblock .shead { display: flex; align-items: center; font-size: 14px; }
+  .sblock .shead .val { margin-left: auto; font-size: 12px; color: var(--sub); }
+  .sblock .srow { position: relative; height: 30px; margin-top: 4px; }
+  .sblock input[type=range] {
+    position: absolute; left: 0; right: 0; top: 4px;
+    width: 100%; height: 16px; margin: 0;
+    -webkit-appearance: none; appearance: none; background: transparent;
+  }
+  .sblock input[type=range]::-webkit-slider-runnable-track {
+    height: 4px; border-radius: 2px; background: #e0e3e8;
+  }
+  .sblock input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 14px; height: 14px; border-radius: 50%;
+    background: #fff; border: 2px solid var(--blue);
+    margin-top: -5px; box-shadow: 0 1px 2px rgba(0,0,0,.16);
+  }
+  .sblock .tick {
+    position: absolute; bottom: 0; width: 1px; height: 6px;
+    background: #d5d9e0; transform: translateX(-.5px);
+  }
+  .sblock .tick.major { background: #b9bfc9; height: 8px; }
+  .sblock .slabels { position: relative; height: 14px; font-size: 11px; color: var(--sub); }
+  .sblock .slabels span { position: absolute; white-space: nowrap; }
+  .kv { font-size: 13px; color: #4a5058; line-height: 1.9; word-break: break-all; }
+  .hint { font-size: 12px; color: var(--sub); margin: 10px 2px 0; }
+  .empty { color: var(--sub); font-size: 13px; padding: 8px 2px; }
+  #toast { margin-top: 12px; font-size: 12px; color: var(--sub); min-height: 18px; }
+  #toast.err { color: var(--danger); }
+
+  .overlay {
+    position: fixed; inset: 0; background: rgba(15, 18, 24, .18);
+    display: flex; align-items: center; justify-content: center;
+    opacity: 0; pointer-events: none; transition: opacity .16s ease;
+  }
+  .overlay.show { opacity: 1; pointer-events: auto; }
+  .overlay .card {
+    background: #fff; border-radius: 12px;
+    box-shadow: 0 10px 30px rgba(0,0,0,.18), 0 2px 6px rgba(0,0,0,.08);
+  }
+  #loading .card {
+    min-width: 132px; padding: 18px 20px 16px;
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  #loading .ring {
+    width: 22px; height: 22px; border: 2.5px solid #dfe6f5; border-top-color: var(--blue);
+    border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #loading .text { font-size: 12px; color: var(--sub); }
+  #confirm .card { width: 320px; padding: 18px 18px 14px; }
+  #confirm .title { font-size: 14px; font-weight: 500; margin-bottom: 8px; }
+  #confirm .msg { font-size: 13px; color: #4a5058; line-height: 1.6; }
+  #confirm .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  #confirm button { min-width: 68px; height: 30px; font-size: 13px; }
+
+  /* 个人中心：账号卡 */
+  .pcard {
+    display: flex; align-items: center; gap: 12px;
+    background: var(--card); border-radius: 10px; padding: 14px 12px; margin-bottom: 10px;
+  }
+  .pcard .avatar {
+    width: 40px; height: 40px; border-radius: 50%; flex: 0 0 40px;
+    background: #e8eefa; color: var(--blue);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 16px; font-weight: 600;
+  }
+  .pcard .who { flex: 1; min-width: 0; }
+  .pcard .who-name { font-size: 14px; }
+  .pcard .who-sub {
+    font-size: 12px; color: var(--sub);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .pcard button { min-width: 76px; height: 30px; font-size: 13px; }
+
+  /* 登录弹窗 */
+  #login .card { width: 360px; padding: 20px 20px 16px; }
+  #login .ltitle { font-size: 16px; font-weight: 600; }
+  #login .lsub { font-size: 12px; color: var(--sub); margin: 4px 0 14px; }
+  #login .field {
+    display: flex; align-items: center; gap: 8px;
+    height: 38px; padding: 0 10px; margin-bottom: 8px;
+    border: 1px solid var(--line); border-radius: 8px;
+  }
+  #login .field:focus-within { border-color: var(--blue); }
+  #login .field .prefix { font-size: 12px; color: var(--sub); flex: 0 0 auto; }
+  #login .field input {
+    flex: 1; min-width: 0; height: 100%; border: 0; outline: none;
+    background: transparent; font-size: 13px; color: var(--text);
+    user-select: text; -webkit-user-select: text;
+  }
+  #login .msg { min-height: 18px; font-size: 12px; color: var(--danger); }
+  #login .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+  #login button { min-width: 76px; height: 32px; font-size: 13px; }
+  button.primary { background: var(--blue); color: #fff; }
+  button.primary:hover { background: #1b57d6; }
+  .row-del {
+    margin-left: 8px; min-width: 0; height: 24px; padding: 0 8px;
+    font-size: 12px; color: var(--sub); background: transparent; border-radius: 6px;
+  }
+  .row-del:hover { background: #fdecec; color: #d93025; }
+
+  /* 自绘取色器 */
+  #picker .picker { width: 300px; padding: 14px 14px 12px; }
+  .picker-head {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 13px; margin-bottom: 10px;
+  }
+  #pk-hex-label { color: var(--sub); font-size: 12px; font-family: ui-monospace, Menlo, monospace; }
+  .sv {
+    position: relative; width: 268px; height: 168px; border-radius: 8px;
+    overflow: hidden; cursor: crosshair; touch-action: none;
+  }
+  .sv-white {
+    position: absolute; inset: 0;
+    background: linear-gradient(to right, #fff, rgba(255,255,255,0));
+  }
+  .sv-black {
+    position: absolute; inset: 0;
+    background: linear-gradient(to top, #000, rgba(0,0,0,0));
+  }
+  .sv-cursor {
+    position: absolute; width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.35);
+    transform: translate(-50%, -50%); pointer-events: none;
+  }
+  .hue {
+    position: relative; width: 268px; height: 14px; margin-top: 10px;
+    border-radius: 7px; cursor: pointer; touch-action: none;
+    background: linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00);
+  }
+  .hue-cursor {
+    position: absolute; top: 50%; width: 14px; height: 14px; border-radius: 50%;
+    background: #fff; border: 1px solid rgba(0,0,0,.25);
+    box-shadow: 0 1px 3px rgba(0,0,0,.3);
+    transform: translate(-50%, -50%); pointer-events: none;
+  }
+  .presets {
+    display: grid; grid-template-columns: repeat(8, 1fr);
+    gap: 6px; margin-top: 10px;
+  }
+  .presets .preset {
+    height: 22px; border-radius: 6px; cursor: pointer;
+    border: 1px solid rgba(0, 0, 0, .10);
+  }
+  .presets .preset:hover { border-color: rgba(0, 0, 0, .28); }
+  .presets .preset.sel { box-shadow: 0 0 0 2px var(--blue); border-color: transparent; }
+  .picker-foot { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+  .picker-foot .nofill {
+    font-size: 12px; color: #4a5058; display: flex; align-items: center; gap: 4px;
+    white-space: nowrap; flex: 0 0 auto;
+  }
+  .picker-foot .nofill.hidden { display: none; }
+  .picker-foot .hex {
+    width: 78px; flex: 0 0 78px; height: 26px; padding: 0 8px; font-size: 12px;
+    border: 1px solid var(--line); border-radius: 6px;
+    font-family: ui-monospace, Menlo, monospace; color: var(--text);
+    background: #fff; outline: none;
+  }
+  .picker-foot .hex:focus { border-color: var(--blue); }
+  .picker-foot .spacer2 { flex: 1; }
+  .picker-foot button { min-width: 56px; height: 28px; font-size: 12px; }
+  .picker-foot button.primary { background: var(--blue); color: #fff; }
+  .picker-foot button.primary:hover { background: #1b57d6; }
+  .swatch {
+    width: 40px; height: 24px; border-radius: 6px; border: 1px solid var(--line);
+    cursor: pointer; padding: 0;
+  }
+</style>
+</head>
+<body>
+  <nav id="nav"></nav>
+  <main>
+    <h1 id="head">加载中…</h1>
+    <div id="rows"></div>
+    <div class="actions" id="actions"></div>
+    <div id="toast"></div>
+  </main>
+
+<div id="loading" class="overlay"><div class="card"><div class="ring"></div><div class="text">加载中…</div></div></div>
+<div id="picker" class="overlay"><div class="card picker">
+  <div class="picker-head"><span id="pk-title">颜色</span><span id="pk-hex-label">#FFFFFF</span></div>
+  <div class="sv" id="pk-sv">
+    <div class="sv-white"></div>
+    <div class="sv-black"></div>
+    <div class="sv-cursor" id="pk-cursor"></div>
+  </div>
+  <div class="hue" id="pk-hue"><div class="hue-cursor" id="pk-hue-cursor"></div></div>
+  <div class="presets" id="pk-presets"></div>
+  <div class="picker-foot">
+    <label class="nofill" id="pk-nofill-wrap"><input type="checkbox" id="pk-nofill"> 不填充</label>
+    <input class="hex" id="pk-hex" maxlength="7" spellcheck="false">
+    <div class="spacer2"></div>
+    <button id="pk-cancel">取消</button>
+    <button class="primary" id="pk-ok">确定</button>
+  </div>
+</div></div>
+<div id="login" class="overlay"><div class="card">
+  <div class="ltitle">账号登录</div>
+  <div class="lsub">登录后同步词库、设置与你的累计输入</div>
+  <div class="field"><span class="prefix">服务器</span><input id="lg-server" spellcheck="false" placeholder="http://127.0.0.1:8080"></div>
+  <div class="field"><span class="prefix">账号</span><input id="lg-user" spellcheck="false" placeholder="账号"></div>
+  <div class="field"><span class="prefix">密码</span><input id="lg-pass" type="password" placeholder="密码"></div>
+  <div class="msg" id="lg-msg"></div>
+  <div class="btns">
+    <button id="lg-cancel">取消</button>
+    <button class="primary" id="lg-ok">登录</button>
+  </div>
+</div></div>
+<div id="confirm" class="overlay"><div class="card">
+  <div class="title">删除词库</div>
+  <div class="msg"></div>
+  <div class="btns">
+    <button id="c-cancel">取消</button>
+    <button class="danger" id="c-ok">删除</button>
+  </div>
+</div></div>
+</body>
+</html>

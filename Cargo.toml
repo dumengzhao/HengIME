@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "server", "tools/heng-cli"]
+members = ["core", "server", "tools/heng-cli", "crates/heng-dict"]
 
 [workspace.package]
 version = "0.1.0"

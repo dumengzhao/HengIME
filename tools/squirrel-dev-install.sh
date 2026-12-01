@@ -173,6 +173,24 @@ if [ -d "$REPO_ROOT/platforms/macos/data/ocr" ]; then
   /usr/bin/ditto "$REPO_ROOT/platforms/macos/data/ocr/." "$STAGING/Contents/SharedSupport/ocr/" \
     && echo "  ocr 模型 ok"
 fi
+# 设置助手：wry + 内嵌 HTML 的独立 app，放进 Contents/Helpers
+if [ -d "$REPO_ROOT/settings-app" ]; then
+  echo "  编译 heng-settings..."
+  if ( cd "$REPO_ROOT/settings-app" && cargo build --release >/dev/null 2>&1 ); then
+    H="$STAGING/Contents/Helpers/HengSettings.app/Contents"
+    mkdir -p "$H/MacOS" "$H/Resources"
+    # 助手图标与菜单栏一致：「中」字，浅灰圆角底
+    ICON="${HENG_SETTINGS_ICNS:-$(dirname "$0")/icons/HengSettings.icns}"
+    /usr/bin/ditto "$REPO_ROOT/settings-app/target/release/heng-settings" "$H/MacOS/heng-settings" \
+      && /usr/bin/ditto "$REPO_ROOT/settings-app/Info.plist" "$H/Info.plist" \
+      && { [ -f "$ICON" ] && /usr/bin/ditto "$ICON" "$H/Resources/AppIcon.icns" || true; } \
+      && /usr/bin/touch "$STAGING/Contents/Helpers/HengSettings.app" \
+      && echo "  设置助手 ok"
+  else
+    echo "  ⚠️ heng-settings 编译失败，设置继续走 Slint"
+  fi
+fi
+
 if [ -f "$SQUIRREL_DIR/lib/libheng_ocr.dylib" ]; then
   mkdir -p "$STAGING/Contents/Frameworks"
   /usr/bin/ditto "$SQUIRREL_DIR/lib/libheng_ocr.dylib" "$STAGING/Contents/Frameworks/libheng_ocr.dylib" \

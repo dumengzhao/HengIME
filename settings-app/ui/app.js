@@ -1,0 +1,814 @@
+// 衡 · 设置 —— 前端（原生 JS，无框架）
+
+const PAGES = [
+  { id: "profile", name: "个人中心" },
+  { id: "schemas", name: "输入方案" },
+  { id: "look",    name: "外观" },
+  { id: "keys",    name: "快捷键" },
+  { id: "punct",   name: "标点符号" },
+  { id: "dict",    name: "词库" },
+  { id: "service", name: "服务" },
+  { id: "about",   name: "关于" },
+];
+
+// 默认打开第一页（输入方案）；菜单可用 --page 指定落到某一页
+let pageId = PAGES[0].id;
+let S = null;          // 最近一次 state
+let lastRuntime = "";   // 上次看到的运行时状态（选项/同步），用来判断要不要刷新页面
+let seq = 0;
+const pending = new Map();
+
+function ipc(cmd, args) {
+  return new Promise((resolve) => {
+    const id = ++seq;
+    pending.set(id, resolve);
+    window.ipc.postMessage(JSON.stringify({ id, cmd, args: args || null }));
+  });
+}
+
+window.__reply = (id, payload) => {
+  const fn = pending.get(id);
+  pending.delete(id);
+  if (fn) fn(payload);
+};
+
+window.__imported = (payload) => {
+  // 转换完成 ≠ 部署完成：部署在输入法进程后台跑，词库可用要等它结束
+  setToast(
+    payload.ok ? "已导入：" + payload.data + "（输入法后台部署中，稍等几秒可用）" : "导入失败：" + payload.error,
+    !payload.ok,
+  );
+  hideLoading();
+  if (payload.ok) load({ quiet: true });
+};
+
+window.__import_cancelled = () => hideLoading();
+
+// ---------- 通用 UI ----------
+
+function setToast(text, isErr) {
+  const t = document.getElementById("toast");
+  t.textContent = text || "";
+  t.className = isErr ? "err" : "";
+}
+
+let loadingSince = 0, loadingTimer = 0;
+function showLoading(text) {
+  const el = document.getElementById("loading");
+  el.querySelector(".text").textContent = text || "加载中…";
+  el.classList.add("show");
+  loadingSince = Date.now();
+  clearTimeout(loadingTimer);
+}
+function hideLoading() {
+  const el = document.getElementById("loading");
+  const wait = Math.max(0, 250 - (Date.now() - loadingSince));
+  clearTimeout(loadingTimer);
+  loadingTimer = setTimeout(() => el.classList.remove("show"), wait);
+}
+
+let confirmResolve = null;
+function confirmDialog(title, msg, okText) {
+  const el = document.getElementById("confirm");
+  el.querySelector(".title").textContent = title;
+  el.querySelector(".msg").textContent = msg;
+  el.querySelector("#c-ok").textContent = okText || "确定";
+  el.classList.add("show");
+  return new Promise((r) => { confirmResolve = r; });
+}
+function closeConfirm(v) {
+  document.getElementById("confirm").classList.remove("show");
+  const fn = confirmResolve; confirmResolve = null;
+  if (fn) fn(v);
+}
+document.getElementById("c-cancel").onclick = () => closeConfirm(false);
+document.getElementById("c-ok").onclick = () => closeConfirm(true);
+document.getElementById("confirm").onclick = (e) => {
+  if (e.target.id === "confirm") closeConfirm(false);
+};
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function row(title, sub, opts) {
+  opts = opts || {};
+  const r = el("div", "row" + (opts.click ? " click" : ""));
+  const name = el("span", "name", title);
+  r.appendChild(name);
+  if (opts.tag) r.appendChild(el("span", "tag", opts.tag));
+  r.appendChild(el("div", "spacer"));
+  if (sub) r.appendChild(el("span", "sub", sub));
+  if (opts.pill != null) {
+    const p = el("div", "pill" + (opts.pill ? " on" : ""), opts.pill ? "已开启" : "已关闭");
+    p.onclick = (e) => { e.stopPropagation(); opts.onPill && opts.onPill(); };
+    r.appendChild(p);
+  }
+  if (opts.extra) r.appendChild(opts.extra);
+  if (opts.click) r.onclick = opts.click;
+  return r;
+}
+
+function actions(btns) {
+  const box = document.getElementById("actions");
+  box.innerHTML = "";
+  for (const b of btns) {
+    const n = el("button", b.danger ? "danger" : "", b.text);
+    n.onclick = b.onClick;
+    box.appendChild(n);
+  }
+}
+
+// ---------- 导航 ----------
+
+function renderNav() {
+  const nav = document.getElementById("nav");
+  nav.innerHTML = "";
+  for (const p of PAGES) {
+    const n = el("div", "item" + (p.id === pageId ? " active" : ""), p.name);
+    n.onclick = () => { pageId = p.id; renderNav(); render(); };
+    nav.appendChild(n);
+  }
+}
+
+// ---------- 各页 ----------
+
+function pageSchemas() {
+  head("输入方案 · 点击设为默认（排到最前）");
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  if (!S.schemas.length) { rows.appendChild(el("div", "empty", "没有可用方案")); return; }
+  S.schemas.forEach((s, i) => {
+    rows.appendChild(row(s.name, s.name === s.id ? "" : s.id, {
+      tag: i === 0 ? "默认" : null,
+      click: async () => {
+        if (i === 0) return;
+        const r = await ipc("schema.default", { id: s.id });
+        if (!r.ok) return setToast("切换失败：" + r.error, true);
+        setToast("默认方案已改为「" + s.name + "」（后台部署中）", false);
+        load({ quiet: true });
+      },
+    }));
+  });
+  actions([]);
+}
+
+/// 带刻度的滑块块：字号、粗细共用
+function sliderBlock(opts) {
+  const box = el("div", "sblock");
+  const head = el("div", "shead");
+  head.appendChild(el("span", "", opts.title));
+  const val = el("span", "val", opts.format(opts.value));
+  head.appendChild(val);
+
+  const srow = el("div", "srow");
+  const input = document.createElement("input");
+  input.type = "range";
+  input.min = String(opts.min);
+  input.max = String(opts.max);
+  input.step = String(opts.step);
+  input.value = String(opts.value);
+  input.oninput = () => { val.textContent = opts.format(Number(input.value)); };
+  input.onchange = () => opts.onChange(Number(input.value));
+  srow.appendChild(input);
+
+  // 手柄宽 14px：轨道可用区间是 [7px, 100%-7px]，刻度和标签都按这个算，
+  // 否则刻度落在两端、手柄中心却偏移半个手柄宽
+  const THUMB = 14;
+  const posAt = (t) => "calc(" + (THUMB / 2) + "px + (100% - " + THUMB + "px) * " + t + ")";
+
+  const count = Math.round((opts.max - opts.min) / opts.step);
+  for (let i = 0; i <= count; i++) {
+    const t = el("div", "tick" + (i === 0 || i === count ? " major" : ""));
+    t.style.left = posAt(i / count);
+    t.style.transform = "translateX(-50%)";
+    srow.appendChild(t);
+  }
+  box.appendChild(head);
+  box.appendChild(srow);
+
+  if (opts.labels) {
+    const lab = el("div", "slabels");
+    for (const item of opts.labels) {
+      const sp = el("span", "", item.text);
+      if (item.at <= 0) {
+        sp.style.left = "0";
+      } else if (item.at >= 1) {
+        sp.style.left = "100%";
+        sp.style.transform = "translateX(-100%)";
+      } else {
+        sp.style.left = posAt(item.at);
+        sp.style.transform = "translateX(-50%)";
+      }
+      lab.appendChild(sp);
+    }
+    box.appendChild(lab);
+  }
+  return box;
+}
+
+function pageLook() {
+  head("外观 · 改动即时生效");
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  const a = S.appearance;
+
+  rows.appendChild(row("内嵌编码（inline preedit）", a.inline ? "候选直接显示在输入框内" : "候选在浮窗显示", {
+    pill: a.inline,
+    onPill: async () => {
+      const r = await ipc("appearance.inline", { on: !a.inline });
+      if (!r.ok) return setToast("保存失败：" + r.error, true);
+      setToast("已切换内嵌编码", false);
+      load({ quiet: true });
+    },
+  }));
+
+  rows.appendChild(sliderBlock({
+    title: "候选字号",
+    min: 14, max: 20, step: 1, value: a.font,
+    format: (v) => v + " px",
+    labels: [
+      { at: 0, text: "最小" },
+      { at: 2 / 6, text: "默认" },
+      { at: 1, text: "最大" },
+    ],
+    onChange: async (v) => {
+      const r = await ipc("appearance.font", { n: v });
+      if (!r.ok) return setToast("保存失败：" + r.error, true);
+      setToast("字号已保存", false);
+      load({ quiet: true });
+    },
+  }));
+
+  // 文字粗细：滚轴（400 常规 / 500 中黑 / 600 半粗 / 700 加粗）
+  const WEIGHT_NAMES = { 400: "常规", 500: "中黑", 600: "半粗", 700: "加粗" };
+  const weightRow = (title, which, cur) => {
+    rows.appendChild(sliderBlock({
+      title,
+      min: 400, max: 700, step: 100, value: cur,
+      format: (v) => WEIGHT_NAMES[v] || String(v),
+      labels: [
+        { at: 0, text: "常规" },
+        { at: 1 / 3, text: "中黑" },
+        { at: 2 / 3, text: "半粗" },
+        { at: 1, text: "加粗" },
+      ],
+      onChange: async (v) => {
+        const res = await ipc("appearance.weight", { which, value: v });
+        if (!res.ok) return setToast("保存失败：" + res.error, true);
+        setToast(title + "：" + (WEIGHT_NAMES[v] || v), false);
+        load({ quiet: true });
+      },
+    }));
+  };
+  // 容错：兼容 snake_case 字段（历史上踩过序列化命名不一致）
+  const pick = (obj, camel, snake, def) =>
+    (obj[camel] != null ? obj[camel] : (obj[snake] != null ? obj[snake] : def));
+  weightRow("默认文字粗细", "text", pick(a, "weightText", "weight_text", 400));
+  weightRow("选中文字粗细", "hilite", pick(a, "weightHilite", "weight_hilite", 600));
+
+  const KEYS = ["back", "hilite_back", "hilite_text", "text"];
+  a.colors.forEach((c, i) => {
+    const r = row(a.labels[i] || KEYS[i], c || "默认");
+    const sw = document.createElement("button");
+    sw.className = "swatch";
+    sw.title = "点击选色";
+    if (c === "transparent") {
+      // 显式「不填充」才画棋盘格
+      sw.style.background =
+        "repeating-conic-gradient(#ddd 0% 25%, #fff 0% 50%) 50% / 8px 8px";
+    } else if (c && c.startsWith("#")) {
+      sw.style.background = c;
+    } else {
+      sw.style.background = "#f0f1f4";   // 未自定义：中性灰，表示用主题默认
+    }
+    sw.onclick = () => openPicker(i);
+    r.appendChild(sw);
+    rows.appendChild(r);
+  });
+  actions([]);
+}
+
+function pageKeys() {
+  head("快捷键 · 点击切换下一档");
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  const k = S.keys;
+  const defs = [
+    ["简繁切换键", "simp", k.simpLabels],
+    ["标点切换键", "punct", k.punctLabels],
+    ["全半角切换键", "full", k.fullLabels],
+  ];
+  for (const [title, key, labels] of defs) {
+    const cur = k[key];
+    rows.appendChild(row(title, labels[cur] || "—", {
+      click: async () => {
+        const next = (cur + 1) % labels.length;
+        const payload = { simp: k.simp, punct: k.punct, full: k.full };
+        payload[key] = next;
+        const r = await ipc("keys.set", payload);
+        if (!r.ok) return setToast("保存失败：" + r.error, true);
+        setToast(title + "：" + labels[next] + "（输入法后台部署中）", false);
+        load({ quiet: true });
+      },
+    }));
+  }
+  actions([]);
+}
+
+function pagePunct() {
+  head("标点符号 · 立即生效");
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  const on = runtimeOn("ascii_punct", S.asciiPunct);
+  rows.appendChild(row("半角标点模式", on ? "当前输出半角标点" : "当前输出全角标点", {
+    pill: on,
+    onPill: async () => {
+      showLoading("正在切换…");
+      const r = await ipc("punct.set", { on: !on });
+      hideLoading();
+      if (!r.ok) return setToast("切换失败：" + r.error, true);
+      setToast(on ? "已切到全角标点" : "已切到半角标点", false);
+      // 选项由输入法进程应用，稍等再刷新
+      setTimeout(() => load({ quiet: true }), 600);
+    },
+  }));
+  actions([]);
+}
+
+/// 运行时状态优先（真实生效值），没有就退回配置文件
+function runtimeOn(key, fallback) {
+  const rt = S.runtime;
+  if (rt && typeof rt[key] === "boolean") return rt[key];
+  return !!fallback;
+}
+
+function pageDict() {
+  const enabled = S.packs.filter((p) => p.enabled).length;
+  head("词库 · " + enabled + " 个行业词库，点击胶囊启用/停用");
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+
+  if (!S.packs.length) rows.appendChild(el("div", "empty", "还没有行业词库，点下方「导入词库」添加"));
+
+  for (const p of S.packs) {
+    const pill = el("div", "pill" + (p.enabled ? " on" : ""), p.enabled ? "已启用" : "已停用");
+    pill.onclick = async () => {
+      pill.style.opacity = .5;
+      showLoading(p.enabled ? "正在停用…" : "正在启用…");
+      const r = await ipc("dict.toggle", { name: p.name, on: !p.enabled });
+      hideLoading();
+      if (!r.ok) return setToast("切换失败：" + r.error, true);
+      setToast(p.name + (p.enabled ? " 已停用" : " 已启用"), false);
+      load({ quiet: true });
+    };
+    const del = el("button", "row-del", "删除");
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      const msg = p.enabled
+        ? "「" + p.name + "」正在启用，删除会先停用它，然后移除词库文件。此操作不可撤销。"
+        : "「" + p.name + "」的词库文件将被移除，此操作不可撤销。";
+      if (!(await confirmDialog("删除词库", msg, "删除"))) return;
+      showLoading("正在删除…");
+      const r = await ipc("dict.remove", { name: p.name });
+      hideLoading();
+      if (!r.ok) return setToast("删除失败：" + r.error, true);
+      setToast("已删除：" + p.name, false);
+      load({ quiet: true });
+    };
+    const r = row(p.name, p.entries + " 条 · " + (p.bytes / 1024).toFixed(0) + " KB");
+    r.appendChild(pill);
+    r.appendChild(del);
+    rows.appendChild(r);
+  }
+
+  actions([{ text: "导入词库", onClick: async () => { showLoading("处理中…"); await ipc("dict.import"); } }]);
+}
+
+function pageService() {
+  head("服务 · 运维动作");
+  document.getElementById("rows").innerHTML = "";
+  actions([
+    { text: "重新部署", onClick: () => svc("redeploy", "已请求重新部署") },
+    { text: "备份用户词典", onClick: () => svc("backup", "已请求备份") },
+    { text: "打开用户目录", onClick: () => ipc("service", { action: "open-user" }) },
+    { text: "打开程序目录", onClick: () => svc("open-install", "已请求打开程序目录") },
+    { text: "打开日志目录", onClick: () => svc("open-log", "已请求打开日志目录") },
+    { text: "重启算法服务", onClick: () => svc("restart", "已请求重启算法服务") },
+    { text: "退出算法服务", danger: true, onClick: () => svc("quit", "已请求退出算法服务") },
+  ]);
+}
+
+async function svc(action, okMsg) {
+  const r = await ipc("service", { action });
+  setToast(r.ok ? okMsg : "失败：" + r.error, !r.ok);
+}
+
+const SYNC_LABEL = {
+  idle: "空闲待同步", running: "同步中…", ok: "正常", error: "上次失败",
+  deferred: "等待空闲", skipped: "已跳过", not_configured: "未配置",
+};
+
+function timeAgo(unix) {
+  if (!unix) return "—";
+  const d = Math.max(0, Math.floor(Date.now() / 1000 - unix));
+  if (d < 60) return "刚刚";
+  if (d < 3600) return Math.floor(d / 60) + " 分钟前";
+  if (d < 86400) return Math.floor(d / 3600) + " 小时前";
+  return Math.floor(d / 86400) + " 天前";
+}
+
+function pageProfile() {
+  head("个人中心 · 账号与同步");
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  const s = (S.runtime && S.runtime.sync) || {};
+  const logged = !!s.account;
+
+  // 账号卡
+  const card = el("div", "pcard");
+  card.appendChild(el("div", "avatar", logged ? s.account.slice(0, 1).toUpperCase() : "未"));
+  const who = el("div", "who");
+  who.appendChild(el("div", "who-name", logged ? s.account : "未登录"));
+  who.appendChild(el("div", "who-sub", logged ? (s.server || "") : "登录后可同步词库、设置"));
+  card.appendChild(who);
+  const btn = el("button", logged ? "" : "primary", logged ? "退出登录" : "登录");
+  btn.onclick = async () => {
+    if (!logged) return openLogin();
+    const yes = await confirmDialog("退出登录", "退出后自动同步会停用，本机词库与设置不受影响。", "退出");
+    if (!yes) return;
+    const r = await ipc("sync", { action: "logout" });
+    setToast(r.ok ? "已退出登录" : "失败：" + r.error, !r.ok);
+    if (r.ok) load({ quiet: true });
+  };
+  card.appendChild(btn);
+  rows.appendChild(card);
+
+  // 同步状态
+  rows.appendChild(row("同步状态", SYNC_LABEL[s.state] || "未配置", {}));
+  rows.appendChild(row("自动同步", s.enabled ? "已启用" : "已停用", {
+    pill: !!s.enabled,
+    onPill: async () => {
+      const r = await ipc("sync", { action: s.enabled ? "off" : "on" });
+      setToast(r.ok ? (s.enabled ? "已停用自动同步" : "已启用自动同步") : "失败：" + r.error, !r.ok);
+      if (r.ok) load({ quiet: true });
+    },
+  }));
+  if (logged) rows.appendChild(row("上次同步", timeAgo(s.last_sync_at), {}));
+  if (s.last_error) rows.appendChild(row("上次错误", s.last_error, {}));
+
+  // 快捷入口
+  const packCount = (S.packs || []).length;
+  rows.appendChild(row("我的词库", packCount + " 个词库 · " + ((S.phrase && S.phrase.entries) || 0) + " 条短语", {
+    click: () => { pageId = "dict"; renderNav(); render(); },
+  }));
+  rows.appendChild(row("外观与配色", "候选窗配色、字号、取色", {
+    click: () => { pageId = "look"; renderNav(); render(); },
+  }));
+
+  actions([
+    { text: "立即同步", onClick: async () => {
+        if (!logged) return openLogin();
+        const r = await ipc("sync", { action: "now" });
+        setToast(r.ok ? "已触发同步" : "失败：" + r.error, !r.ok);
+      } },
+  ]);
+}
+
+// ---------- 登录弹窗 ----------
+
+function loginMsg(text) {
+  document.getElementById("lg-msg").textContent = text || "";
+}
+
+function openLogin() {
+  const s = (S.runtime && S.runtime.sync) || {};
+  document.getElementById("lg-server").value = s.server || "http://127.0.0.1:8080";
+  document.getElementById("lg-user").value = s.account || "";
+  document.getElementById("lg-pass").value = "";
+  loginMsg("");
+  document.getElementById("login").classList.add("show");
+  setTimeout(() => document.getElementById("lg-user").focus(), 30);
+}
+
+function closeLogin() {
+  document.getElementById("login").classList.remove("show");
+}
+
+async function submitLogin() {
+  const val = (id) => document.getElementById(id).value;
+  const server = val("lg-server").trim();
+  const username = val("lg-user").trim();
+  const password = val("lg-pass");
+  if (!server || !username || !password) {
+    loginMsg("服务器、账号、密码都要填");
+    return;
+  }
+  const btn = document.getElementById("lg-ok");
+  btn.disabled = true;
+  loginMsg("登录中…");
+  const r = await ipc("sync.login", { server, username, password });
+  if (!r.ok) {
+    btn.disabled = false;
+    loginMsg("登录失败：" + r.error);
+    return;
+  }
+  // 由输入法进程真正发请求，结果落在 .heng/sync_login_result，轮询取回
+  for (let i = 0; i < 60; i++) {
+    await new Promise((res) => setTimeout(res, 300));
+    const st = await ipc("state.poll");
+    if (!st.ok) continue;
+    S.runtime = st.data.runtime;
+    const lg = st.data.login;
+    if (!lg) continue;
+    await ipc("sync.loginAck");
+    btn.disabled = false;
+    if (lg.ok) {
+      closeLogin();
+      setToast("登录成功，已启用自动同步", false);
+      load({ quiet: true });
+    } else {
+      loginMsg("登录失败：" + (lg.error || "未知错误"));
+    }
+    return;
+  }
+  btn.disabled = false;
+  loginMsg("登录超时，检查服务器地址后重试");
+}
+
+document.getElementById("lg-cancel").onclick = closeLogin;
+document.getElementById("lg-ok").onclick = submitLogin;
+document.getElementById("login").onclick = (e) => {
+  if (e.target.id === "login") closeLogin();
+};
+for (const id of ["lg-server", "lg-user", "lg-pass"]) {
+  document.getElementById(id).addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitLogin();
+    if (e.key === "Escape") closeLogin();
+  });
+}
+
+function pageAbout() {
+  head("关于");
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  const kv = el("div", "kv");
+  kv.innerHTML = [
+    "衡输入法 · HengIME",
+    "设置助手版本：" + S.version,
+    "用户目录：" + S.user,
+  ].map((s) => "<div>" + s + "</div>").join("");
+  rows.appendChild(kv);
+  actions([]);
+}
+
+// ---------- 渲染入口 ----------
+
+function head(text) {
+  document.getElementById("head").textContent = text;
+}
+
+function render() {
+  if (!S) return;
+  const fn = { profile: pageProfile, schemas: pageSchemas, look: pageLook, keys: pageKeys,
+               punct: pagePunct, dict: pageDict, service: pageService, about: pageAbout }[pageId];
+  (fn || pageDict)();
+}
+
+async function load(opts) {
+  if (!opts || !opts.quiet) showLoading("加载中…");
+  try {
+    const r = await ipc("state.load");
+    if (!r.ok) { setToast("读取失败：" + r.error, true); return; }
+    S = r.data;
+    lastRuntime = JSON.stringify(S.runtime || null);
+    renderNav();
+    render();
+  } finally {
+    hideLoading();
+  }
+}
+
+window.__reload = () => load({ quiet: true });
+
+// 运行时状态轮询：快捷键在输入框里切的选项（半角标点/全半角/简繁）以及同步进度。
+// 输入法进程每秒写回 .heng/state.json，这里变了才重绘（只在标点/个人中心两页）。
+let pollTimer = 0;
+
+async function pollStep() {
+  if (!S) return;
+  if (document.getElementById("login").classList.contains("show")) return;
+  if (document.getElementById("loading").classList.contains("show")) return;
+  const r = await ipc("state.poll");
+  if (!r.ok) return;
+  const rt = JSON.stringify(r.data.runtime || null);
+  if (rt === lastRuntime) return;
+  lastRuntime = rt;
+  S.runtime = r.data.runtime;
+  // 只在「看选项的页」重绘，避免打字时把正在拖滑块的外观页重置掉
+  if (pageId === "punct" || pageId === "profile") render();
+}
+
+// 定时任务只跟页面同生命周期：关窗保活期间继续跑（重建比空转更麻烦），
+// 进程退出时随页面一起销毁。
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(pollStep, 1000);
+}
+
+// 供外壳指定初始页（--page）
+window.__setPage = (id) => {
+  if (!PAGES.some((p) => p.id === id)) return;
+  pageId = id;
+  renderNav();
+  render();
+};
+
+renderNav();
+load();
+startPolling();
+// ---------- 自绘取色器 ----------
+
+const PK = { index: 0, h: 210, s: 0, v: 100, transparent: false, key: "" };
+
+function hsv2rgb(h, s, v) {
+  s /= 100; v /= 100;
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+}
+
+function rgb2hsv(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d !== 0) {
+    if (max === r) h = 60 * (((g - b) / d) % 6);
+    else if (max === g) h = 60 * ((b - r) / d + 2);
+    else h = 60 * ((r - g) / d + 4);
+  }
+  if (h < 0) h += 360;
+  return [h, max === 0 ? 0 : (d / max) * 100, max * 100];
+}
+
+function toHex(r, g, b) {
+  return "#" + [r, g, b].map((n) => n.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+function parseHex(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+// 预选色：两排，必含黑白红
+const PRESETS = [
+  "#FFFFFF", "#000000", "#E5484D", "#F59E0B",
+  "#FACC15", "#22C55E", "#06B6D4", "#2164F1",
+  "#8B5CF6", "#EC4899", "#4A5058", "#9AA0A8",
+  "#E5E7EB", "#F5F0E6", "#1E3A8A", "#065F46",
+];
+
+function pkBuildPresets() {
+  const box = document.getElementById("pk-presets");
+  box.innerHTML = "";
+  for (const hex of PRESETS) {
+    const d = document.createElement("div");
+    d.className = "preset";
+    d.style.background = hex;
+    d.dataset.hex = hex;
+    d.onclick = () => {
+      const rgb = parseHex(hex);
+      if (!rgb) return;
+      const [h, s, v] = rgb2hsv(rgb[0], rgb[1], rgb[2]);
+      PK.h = h; PK.s = s; PK.v = v;
+      PK.transparent = false;
+      document.getElementById("pk-nofill").checked = false;
+      pkRefresh();
+    };
+    box.appendChild(d);
+  }
+}
+
+function pkMarkPreset() {
+  const cur = document.getElementById("pk-hex").value.toUpperCase();
+  for (const d of document.querySelectorAll("#pk-presets .preset")) {
+    d.classList.toggle("sel", d.dataset.hex === cur && !PK.transparent);
+  }
+}
+
+function pkRefresh() {
+  const [r, g, b] = hsv2rgb(PK.h, PK.s, PK.v);
+  const hex = toHex(r, g, b);
+  const sv = document.getElementById("pk-sv");
+  sv.style.background = "hsl(" + PK.h + ", 100%, 50%)";
+  document.getElementById("pk-cursor").style.left = PK.s + "%";
+  document.getElementById("pk-cursor").style.top = (100 - PK.v) + "%";
+  document.getElementById("pk-hue-cursor").style.left = (PK.h / 360 * 100) + "%";
+  document.getElementById("pk-hex-label").textContent = PK.transparent ? "不填充" : hex;
+  document.getElementById("pk-hex").value = hex;
+  pkMarkPreset();
+}
+
+function openPicker(i) {
+  const a = S.appearance;
+  PK.index = i;
+  PK.key = ["back", "hilite_back", "hilite_text", "text"][i];
+  const cur = a.colors[i];
+  PK.transparent = cur === "transparent";
+  let rgb = parseHex(cur || "#ffffff") || [255, 255, 255];
+  const [h, s, v] = rgb2hsv(rgb[0], rgb[1], rgb[2]);
+  PK.h = h; PK.s = s; PK.v = v;
+  // 首次打开且无自定义值时，给个中性起点
+  if (!cur || !parseHex(cur)) { PK.h = 216; PK.s = 70; PK.v = 95; }
+
+  document.getElementById("pk-title").textContent = (a.labels[i] || PK.key);
+  const wrap = document.getElementById("pk-nofill-wrap");
+  const box = document.getElementById("pk-nofill");
+  // 仅「选中背景」允许不填充（与 Slint 版一致）
+  const allow = i === 1;
+  wrap.classList.toggle("hidden", !allow);
+  box.checked = PK.transparent;
+  document.getElementById("picker").classList.add("show");
+  pkRefresh();
+}
+
+function closePicker() {
+  document.getElementById("picker").classList.remove("show");
+}
+
+function bindDrag(el, onMove) {
+  let dragging = false;
+  const apply = (e) => {
+    const r = el.getBoundingClientRect();
+    const x = Math.min(Math.max(e.clientX - r.left, 0), r.width);
+    const y = Math.min(Math.max(e.clientY - r.top, 0), r.height);
+    onMove(x / r.width, y / r.height);
+  };
+  el.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    el.setPointerCapture(e.pointerId);
+    apply(e);
+  });
+  el.addEventListener("pointermove", (e) => { if (dragging) apply(e); });
+  el.addEventListener("pointerup", (e) => {
+    dragging = false;
+    try { el.releasePointerCapture(e.pointerId); } catch (_) {}
+  });
+}
+
+pkBuildPresets();
+
+bindDrag(document.getElementById("pk-sv"), (fx, fy) => {
+  PK.s = fx * 100;
+  PK.v = (1 - fy) * 100;
+  PK.transparent = false;
+  document.getElementById("pk-nofill").checked = false;
+  pkRefresh();
+});
+
+bindDrag(document.getElementById("pk-hue"), (fx) => {
+  PK.h = fx * 360;
+  pkRefresh();
+});
+
+document.getElementById("pk-hex").oninput = (e) => {
+  const rgb = parseHex(e.target.value);
+  if (!rgb) return;
+  const [h, s, v] = rgb2hsv(rgb[0], rgb[1], rgb[2]);
+  PK.h = h; PK.s = s; PK.v = v;
+  PK.transparent = false;
+  document.getElementById("pk-nofill").checked = false;
+  pkRefresh();
+};
+
+document.getElementById("pk-nofill").onchange = (e) => {
+  PK.transparent = e.target.checked;
+  pkRefresh();
+};
+
+document.getElementById("pk-cancel").onclick = closePicker;
+document.getElementById("pk-ok").onclick = async () => {
+  const value = PK.transparent ? "transparent" : document.getElementById("pk-hex").value;
+  if (!PK.transparent && !parseHex(value)) return setToast("颜色格式不对", true);
+  closePicker();
+  showLoading("正在保存…");
+  const r = await ipc("appearance.color", { key: PK.key, hex: value });
+  hideLoading();
+  if (!r.ok) return setToast("保存失败：" + r.error, true);
+  setToast("颜色已保存", false);
+  load({ quiet: true });
+};

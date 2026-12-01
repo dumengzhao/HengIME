@@ -36,19 +36,22 @@ impl Settings {
     }
 
     /// 读 patch 文件为 Mapping；不存在/解析失败 → 空（失败静默 = 回退默认）
+    ///
+    /// librime 只认根节点带 `patch:` 的 *.custom.yaml，缺了它整份文件被静默忽略
+    /// （症状：改了翻页键、逗号照样上屏）。对内仍是补丁正文的扁平路径。
     fn load_patch(&self, file: &str) -> Mapping {
         match std::fs::read_to_string(self.patch_path(file)) {
             Ok(text) => serde_yaml::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| v.as_mapping().cloned())
+                .map(patch_body)
                 .unwrap_or_default(),
             Err(_) => Mapping::new(),
         }
     }
 
     fn save_patch(&self, file: &str, map: &Mapping) -> std::io::Result<()> {
-        let text = serde_yaml::to_string(&Value::Mapping(map.clone()))
-            .map_err(std::io::Error::other)?;
+        let text = serde_yaml::to_string(&patch_root(map)).map_err(std::io::Error::other)?;
         std::fs::write(self.patch_path(file), text)
     }
 
@@ -145,6 +148,21 @@ impl Settings {
     }
 }
 
+/// 取补丁正文：根有 `patch:` 就用它，否则整份当正文（兼容早期没有 patch 根的旧文件）
+fn patch_body(root: Mapping) -> Mapping {
+    match root.get(Value::from("patch")) {
+        Some(Value::Mapping(m)) => m.clone(),
+        _ => root,
+    }
+}
+
+/// 包成 librime 能识别的补丁文件：`patch:` 为根
+fn patch_root(body: &Mapping) -> Value {
+    let mut root = Mapping::new();
+    root.insert(Value::from("patch"), Value::Mapping(body.clone()));
+    Value::Mapping(root)
+}
+
 /// 沿路径创建/合并 Mapping 节点，末段赋值（切片递归，避免迭代器链类型爆炸）
 fn merge_at(map: &mut Mapping, segs: &[&str], value: Value) {
     let Some(first) = segs.first() else { return };
@@ -180,135 +198,12 @@ fn remove_at(map: &mut Mapping, segs: &[&str]) {
     }
 }
 
-// ---------- 快捷键预设（S2；整键拥有 bindings，见 SETTINGS-PLAN.md §2） ----------
-
-/// 翻页键预设：[(显示名, accept 上一页, accept 下一页)]
-pub const PAGING_PRESETS: &[(&str, &str, &str)] = &[
-    ("减号 等号（- / =）", "Minus", "Equal"),
-    ("逗号 句号（, / .）", "comma", "period"),
-    ("方括号（[ / ]）", "bracketleft", "bracketright"),
-];
-/// 左右键行为预设：[(显示名, 是否启用 has_menu Left→Up/Right→Down)]
-pub const LR_PRESETS: &[(&str, bool)] = &[
-    ("左右键切换候选", true),
-    ("左右键移动光标（默认）", false),
-];
-/// 简繁切换键预设：[(显示名, accept 或 空=禁用)]
-pub const SIMP_PRESETS: &[(&str, &str)] = &[
-    ("Ctrl+Shift+4（默认）", "Control+Shift+4"),
-    ("Ctrl+Shift+F", "Control+Shift+F"),
-    ("禁用", ""),
-];
-/// 标点切换键预设：[(显示名, accept 或 空=禁用)]
-pub const PUNCT_PRESETS: &[(&str, &str)] = &[
-    ("Ctrl+句号（默认）", "Control+period"),
-    ("Ctrl+Shift+P", "Control+Shift+P"),
-    ("禁用", ""),
-];
-/// 全半角切换键预设：[(显示名, accept 或 空=禁用)]
-pub const FULL_PRESETS: &[(&str, &str)] = &[
-    ("Shift+空格（默认）", "Shift+space"),
-    ("禁用", ""),
-];
-
-/// 组装整键 bindings：
-/// 基础 = 左右键切候选（lr_on 时）+ 翻页 + 简繁/标点/全半角切换键。
-/// 现实对照：这些是自用输入法的全部自定义键位，覆盖式 patch 可预期。
-pub fn build_bindings(
-    lr_on: bool,
-    paging: usize,
-    simp: usize,
-    punct: usize,
-    full: usize,
-) -> Value {
-    let mut out: Vec<Value> = Vec::new();
-    fn push_toggle(out: &mut Vec<Value>, accept: &str, option: &str) {
-        if accept.is_empty() {
-            return;
-        }
-        let mut m = Mapping::new();
-        m.insert(Value::from("when"), Value::from("always"));
-        m.insert(Value::from("accept"), Value::from(accept));
-        m.insert(Value::from("toggle"), Value::from(option));
-        out.push(Value::Mapping(m));
-    }
-    if lr_on {
-        for (accept, send) in [("Left", "Up"), ("Right", "Down")] {
-            let mut m = Mapping::new();
-            m.insert(Value::from("when"), Value::from("has_menu"));
-            m.insert(Value::from("accept"), Value::from(accept));
-            m.insert(Value::from("send"), Value::from(send));
-            out.push(Value::Mapping(m));
-        }
-    }
-    if let Some((_, up, down)) = PAGING_PRESETS.get(paging) {
-        for (accept, send) in [(*up, "Page_Up"), (*down, "Page_Down")] {
-            let mut m = Mapping::new();
-            m.insert(Value::from("when"), Value::from("has_menu"));
-            m.insert(Value::from("accept"), Value::from(accept));
-            m.insert(Value::from("send"), Value::from(send));
-            out.push(Value::Mapping(m));
-        }
-    }
-    if let Some((_, accept)) = SIMP_PRESETS.get(simp) {
-        push_toggle(&mut out, accept, "simplification");
-    }
-    if let Some((_, accept)) = PUNCT_PRESETS.get(punct) {
-        push_toggle(&mut out, accept, "ascii_punct");
-    }
-    if let Some((_, accept)) = FULL_PRESETS.get(full) {
-        push_toggle(&mut out, accept, "full_shape");
-    }
-    Value::from(out)
-}
-
-/// 从整键 bindings 反推各预设索引（设置页初始态）。
-/// bindings 键存在时我们总是写全四个 toggle，缺失 = 禁用；
-/// 键不存在 = 从未配置过 → 全部取默认（索引 0）。
-pub fn parse_bindings(v: Option<&Value>) -> (bool, usize, usize, usize, usize) {
-    let Some(Value::Sequence(seq)) = v else {
-        return (false, 0, 0, 0, 0);
-    };
-    let disabled = |t: &[(&str, &str)]| {
-        t.iter().position(|(_, a)| a.is_empty()).unwrap_or(0)
-    };
-    let mut simp = disabled(SIMP_PRESETS);
-    let mut punct = disabled(PUNCT_PRESETS);
-    let mut full = disabled(FULL_PRESETS);
-    let mut paging = 0;
-    let mut lr_on = false;
-    for item in seq {
-        let Value::Mapping(m) = item else { continue };
-        let get = |k: &str| {
-            m.get(Value::from(k)).and_then(|v| v.as_str()).unwrap_or("")
-        };
-        let (accept, send, toggle) = (get("accept"), get("send"), get("toggle"));
-        if toggle == "simplification" {
-            simp = SIMP_PRESETS
-                .iter()
-                .position(|(_, a)| !a.is_empty() && *a == accept)
-                .unwrap_or(0);
-        } else if toggle == "ascii_punct" {
-            punct = PUNCT_PRESETS
-                .iter()
-                .position(|(_, a)| !a.is_empty() && *a == accept)
-                .unwrap_or(0);
-        } else if toggle == "full_shape" {
-            full = FULL_PRESETS
-                .iter()
-                .position(|(_, a)| !a.is_empty() && *a == accept)
-                .unwrap_or(0);
-        } else if send == "Page_Up" {
-            paging = PAGING_PRESETS
-                .iter()
-                .position(|(_, a, _)| *a == accept)
-                .unwrap_or(0);
-        } else if send == "Up" && accept == "Left" {
-            lr_on = true;
-        }
-    }
-    (lr_on, paging, simp, punct, full)
-}
+// ---------- 快捷键预设 ----------
+//
+// 预设表与 build/parse 都搬到了 heng-dict（core 与设置助手共用，避免两边各写一份）。
+pub use heng_dict::key_bindings::{
+    build_bindings, parse_bindings, FULL_PRESETS, PUNCT_PRESETS, SIMP_PRESETS,
+};
 
 #[cfg(test)]
 mod tests {
@@ -335,19 +230,14 @@ mod tests {
                 .as_i64(),
             Some(16)
         );
+        // 写入的必须是带 patch 根的补丁文件，否则 librime 整份忽略
+        let raw = std::fs::read_to_string(dir.join(PATCH_DEFAULT)).unwrap();
+        assert!(raw.starts_with("patch:"), "缺 patch 根：\n{raw}");
+        assert!(raw.contains("page_size: 9"));
+
         s.remove_path(PATCH_DEFAULT, "menu/page_size").unwrap();
         assert!(s.get_path(PATCH_DEFAULT, "menu/page_size").is_none());
         assert!(s.get_path(PATCH_DEFAULT, "style/font_point_size").is_some());
         std::fs::remove_file(dir.join(PATCH_DEFAULT)).unwrap();
-    }
-
-    #[test]
-    fn bindings_roundtrip() {
-        let v = build_bindings(true, 0, 1, 0, 0);
-        let (lr, paging, simp, punct, full) = parse_bindings(Some(&v));
-        assert!(lr && paging == 0 && simp == 1 && punct == 0 && full == 0);
-        let v = build_bindings(false, 2, 0, 2, 1);
-        let (lr, paging, simp, punct, full) = parse_bindings(Some(&v));
-        assert!(!lr && paging == 2 && simp == 0 && punct == 2 && full == 1);
     }
 }

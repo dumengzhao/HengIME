@@ -60,3 +60,7 @@ shells/linux/*/build-dev/
 Thumbs.db
 installation.yaml
 user.yaml
+settings-app/target/
+crates/heng-dict/target/
+# 一次性排查脚本（保留在本机，不进库）
+tools/dev/

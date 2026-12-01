@@ -765,7 +765,35 @@ final class SquirrelInputController: IMKInputController {
   }
 
   @objc func openSettings() {
-    _ = heng_settings_show(SettingsPage.service.rawValue)
+    openSettingsPage(nil)
+  }
+
+  /// 打开 HTML 设置助手；page 为 nil = 默认页，否则落到指定页（如 "about"）。
+  /// 找不到助手就退回 Slint 内置设置（Linux/Windows 目前只有那套）。
+  private func openSettingsPage(_ page: String?) {
+    let fallback = page == "about" ? SettingsPage.about : SettingsPage.service
+    if let helper = Self.settingsHelperURL() {
+      let cfg = NSWorkspace.OpenConfiguration()
+      var args = [
+        "--user", SquirrelApp.userDir.path,
+        "--shared", Bundle.main.sharedSupportPath ?? "",
+      ]
+      if let page { args += ["--page", page] }
+      cfg.arguments = args
+      cfg.activates = true
+      NSWorkspace.shared.openApplication(at: helper, configuration: cfg) { _, err in
+        if err != nil { _ = heng_settings_show(fallback.rawValue) }
+      }
+      return
+    }
+    _ = heng_settings_show(fallback.rawValue)
+  }
+
+  /// Contents/Helpers/HengSettings.app（安装脚本放进来的）
+  private static func settingsHelperURL() -> URL? {
+    let url = Bundle.main.bundleURL
+      .appendingPathComponent("Contents/Helpers/HengSettings.app")
+    return FileManager.default.fileExists(atPath: url.path) ? url : nil
   }
 
   @objc func openEmoji() {
@@ -791,7 +819,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   @objc func openAbout() {
-    _ = heng_settings_show(SettingsPage.about.rawValue)
+    openSettingsPage("about")
   }
 
   @objc func checkForUpdates() {
@@ -1192,12 +1220,17 @@ private extension SquirrelInputController {
     }
 
     let start = selRange.location
-    let attrString = NSMutableAttributedString(string: preedit)
+    // 音节分隔显示：空格 → 上置短竖线（U+02C8，微信那种很短的竖线）。
+    // 必须在这里换、不能在上游换：cursor_pos / sel_start / sel_end 都是**原串**
+    // 的字节偏移，原串是纯 ASCII，提前换成多字节字符会让插入符算错、在拼音里乱跳。
+    // 1 字符换 1 字符，selRange / caretPos 在显示串上同样成立。
+    let display = preedit.replacingOccurrences(of: " ", with: "\u{02C8}")
+    let attrString = NSMutableAttributedString(string: display)
     if start > 0 {
       let attrs = mark(forStyle: kTSMHiliteConvertedText, at: NSRange(location: 0, length: start))! as! [NSAttributedString.Key: Any]
       attrString.setAttributes(attrs, range: NSRange(location: 0, length: start))
     }
-    let remainingRange = NSRange(location: start, length: preedit.utf16.count - start)
+    let remainingRange = NSRange(location: start, length: display.utf16.count - start)
     let attrs = mark(forStyle: kTSMHiliteSelectedRawText, at: remainingRange)! as! [NSAttributedString.Key: Any]
     attrString.setAttributes(attrs, range: remainingRange)
     client.setMarkedText(attrString, selectionRange: NSRange(location: caretPos, length: 0), replacementRange: .empty)

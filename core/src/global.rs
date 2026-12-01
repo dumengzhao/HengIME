@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use crate::engine::{Engine, EngineConfig, EngineError, RimeSessionId};
@@ -235,6 +235,22 @@ impl SessionRegistry {
         id
     }
 
+    /// 标记「刚有按键进来」的会话：多应用各有一个会话时，只有它代表用户当前在打的那个。
+    pub fn touch(&self, id: u64) {
+        if SESSION_MAP.lock().unwrap().contains_key(&id) {
+            LAST_ACTIVE.store(id, Ordering::Relaxed);
+        }
+    }
+
+    /// 最近活跃的会话句柄（没有就退回最近登记的）。
+    pub fn active_handle(&self) -> Option<u64> {
+        let id = LAST_ACTIVE.load(Ordering::Relaxed);
+        if id != 0 && SESSION_MAP.lock().unwrap().contains_key(&id) {
+            return Some(id);
+        }
+        self.last_handle()
+    }
+
     /// 最近登记的会话句柄（工具窗口点击上屏兜底）。
     pub fn last_handle(&self) -> Option<u64> {
         let id = LAST_SESSION.load(Ordering::Relaxed);
@@ -314,4 +330,374 @@ impl SessionRegistry {
     }
 }
 
+/// 最近一次有按键进的会话句柄（write_state / 设置助手读的「当前会话」）
+static LAST_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
 pub static SESSIONS: SessionRegistry = SessionRegistry;
+/// 词典重载监听（设置助手写完文件后置 reload 标记）。
+///
+/// 独立进程改不了 librime，只能写标记；这里每秒 stat 一次，mtime 变化就重新部署。
+/// 只有 1 个线程 + 1 次 stat/秒，且不依赖 UI 线程（UI 线程只有打字时才启动）。
+pub fn start_dict_watcher() {
+    use std::sync::Once;
+    use std::time::Duration;
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        std::thread::Builder::new()
+            .name("heng-dict-watch".into())
+            .spawn(|| {
+                // 上次进程没来得及消费的登录请求（里面有明文密码）：过期即弃，
+                // 否则下次启动会用旧口令偷偷登录一次
+                if let Ok(e) = engine() {
+                    let dir = e.user_data_dir().join(".heng");
+                    let _ = std::fs::remove_file(dir.join("sync_login"));
+                    // 上次没被设置助手取走的登录结果：留着只会在下次登录时误导
+                    let _ = std::fs::remove_file(dir.join("sync_login_result"));
+                }
+                // None = 还没建立基线。启动后第一次只记录当前状态、不部署：
+                // 上一次会话留下的标记不能算「刚变化」，否则每次启动都要白跑一次部署。
+                let mut seen: Option<Option<std::time::SystemTime>> = None;
+                // 合并连续改动：标记变化后等 2 个心跳再部署。
+                // 连点快捷键/切方案时只部署最后那一次，避免每点一下都卡 1~2 秒。
+                let mut pending: u32 = 0;
+
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let Ok(eng) = engine() else { continue };
+                    // 命令文件每轮都消费：theme / option / service / sync 不依赖 reload 标记
+                    run_cmds(eng);
+                    handle_sync_login(eng);
+                    // 每秒回写一次运行时状态（内容不变不落盘），供设置助手展示
+                    write_state(eng);
+                    // 上次部署时有会话正在打字 → 空闲了再补重建（新键位才会生效）
+                    if PENDING_RELOAD.load(Ordering::Relaxed) && !any_composing(eng) {
+                        PENDING_RELOAD.store(false, Ordering::SeqCst);
+                        reload_sessions(eng);
+                    }
+
+                    let marker = eng.user_data_dir().join(".heng/reload");
+                    let mtime = std::fs::metadata(&marker)
+                        .ok()
+                        .and_then(|m| m.modified().ok());
+
+                    match seen {
+                        None => {
+                            seen = Some(mtime);
+                            continue;
+                        }
+                        Some(prev) if prev == mtime => {
+                            // 没有新标记：倒计时到了就部署
+                            if pending > 0 {
+                                pending -= 1;
+                                if pending == 0 {
+                                    deploy_now(eng, &marker);
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    // 有新标记：消费掉、重新开始倒计时（不立刻部署）
+                    seen = Some(None);
+                    let _ = std::fs::remove_file(&marker);
+                    pending = 2;
+                }
+            })
+            .ok();
+    });
+}
+
+/// 部署重入保护：watcher 和「导入词库」等后台线程可能同时触发
+static DEPLOYING: AtomicBool = AtomicBool::new(false);
+/// 有会话因为正在打字而没能重建：等它空闲再补
+static PENDING_RELOAD: AtomicBool = AtomicBool::new(false);
+
+/// 部署进行中又来了新请求：收尾后再补一轮，不能直接丢掉
+/// （否则「导入词库」撞上正在跑的部署时，那次 reload 标记就白消费了）
+static DEPLOY_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// 出作用域清标志：中途 panic 也不会把 DEPLOYING 永久卡住
+struct DeployGuard;
+impl Drop for DeployGuard {
+    fn drop(&mut self) {
+        DEPLOYING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 供其它线程调用：部署 + 重建会话（阻塞调用线程约 1~2 秒）
+pub fn deploy_and_reload(eng: &Engine) {
+    deploy_now(eng, &eng.user_data_dir().join(".heng/reload"));
+}
+
+/// 真正执行一次部署（带 watch.log 便于排查）
+fn deploy_now(eng: &Engine, marker: &std::path::Path) {
+    // 已经在部署：记一个「再来一轮」，等当前这次收尾后补跑
+    if DEPLOYING.swap(true, Ordering::SeqCst) {
+        DEPLOY_AGAIN.store(true, Ordering::SeqCst);
+        return;
+    }
+    let _guard = DeployGuard;
+    let log_path = marker.with_file_name("watch.log");
+    loop {
+        DEPLOY_AGAIN.store(false, Ordering::SeqCst);
+        let _ = std::fs::write(
+            &log_path,
+            format!("{:?} redeploy start\n", std::time::SystemTime::now()),
+        );
+        // 部署跑在 librime 自己的 maintenance 线程里，输入线程不受影响
+        // （官方 Squirrel 也是这么做的）；下面的 join 压在后台线程上
+        let started = eng.redeploy_async();
+        let _ = std::fs::write(
+            &log_path,
+            format!(
+                "{:?} redeploy spawned={started}\n",
+                std::time::SystemTime::now()
+            ),
+        );
+        // 等部署写完再重建会话：key_binder、schema_list 都是建会话时读一次，
+        // 后台部署本身不刷新老会话。join 只压在后台线程上，输入不受影响。
+        if started {
+            eng.join_maintenance();
+            let n = reload_sessions(eng);
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&log_path)
+            {
+                let _ = writeln!(f, "{:?} sessions reloaded={n}", std::time::SystemTime::now());
+            }
+        }
+        // 部署期间又来了请求 → 再补一轮
+        if !DEPLOY_AGAIN.swap(false, Ordering::SeqCst) {
+            break;
+        }
+    }
+}
+
+/// 是否有会话正在组字（有拼音串）——用来推迟会话重建
+fn any_composing(eng: &Engine) -> bool {
+    let ids = SESSIONS.ids();
+    let _guard = OP_LOCK.lock().unwrap();
+    ids.into_iter()
+        .any(|h| eng.get_status(h as usize).map(|s| s.is_composing).unwrap_or(false))
+}
+
+/// 部署完成后让现有会话按新产物重建（会话 id 不变，拼音上下文会被清空）。
+/// 返回重建成功的会话数，供 watch.log 排查「部署了但键位没变」。
+fn reload_sessions(eng: &Engine) -> usize {
+    // ApplySchema 会重跑 InitializeOptions，会话里的开关会被打回方案默认值，
+    // 重建前后手动搬一次，免得改个快捷键把「中文标点/简繁」悄悄改掉。
+    // 正在打字的会话（有拼音串）先跳过：重建会把候选和拼音一起清掉，
+    // 等它空闲了再补（watcher 每秒检查一次）。
+    const KEEP: &[&str] = &[
+        "ascii_mode",
+        "ascii_punct",
+        "simplification",
+        "traditionalization",
+        "full_shape",
+    ];
+    let ids = SESSIONS.ids();
+    let _guard = OP_LOCK.lock().unwrap();
+    let mut ok = 0;
+    for id in ids {
+        let id = id as usize;
+        if eng.get_status(id).map(|s| s.is_composing).unwrap_or(false) {
+            PENDING_RELOAD.store(true, Ordering::SeqCst);
+            continue;
+        }
+        let opts: Vec<(&str, bool)> = KEEP
+            .iter()
+            .filter_map(|k| eng.get_option(id, k).ok().map(|v| (*k, v)))
+            .collect();
+        if eng.reload_schema(id).is_ok() {
+            for (k, v) in opts {
+                let _ = eng.set_option(id, k, v);
+            }
+            ok += 1;
+        }
+    }
+    ok
+}
+
+/// 设置助手投递的登录请求（.heng/sync_login）：登录要发 HTTP 并更新
+/// 本进程的同步配置/定时器，助手进程做不到，只能由这里执行。
+/// 结果写回 .heng/sync_login_result，前端轮询取走。
+/// HTTP 放在临时线程里跑：ureq 超时可能几十秒，不能卡住 watcher（部署/状态回写都靠它）。
+fn handle_sync_login(eng: &Engine) {
+    let dir = eng.user_data_dir().join(".heng");
+    let path = dir.join("sync_login");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let (server, username, password) = (get("server"), get("username"), get("password"));
+    std::thread::spawn(move || {
+        let out = match crate::sync::configure(&server, &username, &password) {
+            Ok(()) => serde_json::json!({ "ok": true }),
+            Err(e) => serde_json::json!({ "ok": false, "error": e }),
+        };
+        let _ = std::fs::write(dir.join("sync_login_result"), out.to_string());
+    });
+}
+
+/// 消费 user/.heng/cmd：一行一条命令，读完即清空。
+///
+/// 支持：
+/// - option <name> <0|1>   运行时选项（ascii_punct 等），作用于最近会话
+/// - service redeploy|backup|open-install|open-log|restart|quit
+/// - sync now|on|off|logout
+fn run_cmds(eng: &Engine) {
+    let path = eng.user_data_dir().join(".heng/cmd");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut it = line.split_whitespace();
+        let Some(kind) = it.next() else { continue };
+        match kind {
+            "option" => {
+                let (Some(name), Some(val)) = (it.next(), it.next()) else { continue };
+                let on = val == "1" || val.eq_ignore_ascii_case("true");
+                if let Some(id) = SESSIONS.active_handle().and_then(|h| SESSIONS.rime_id(h)) {
+                    let _guard = OP_LOCK.lock().unwrap();
+                    let _ = eng.set_option(id, name, on);
+                }
+            }
+            // 助手改完 weasel.custom.yaml 的配色/粗细 → 让 UI 重读
+            "theme" => crate::ui::ui_theme_reload(),
+            "service" => match it.next().unwrap_or("") {
+                "redeploy" => {
+                    // 与改配置同一条路径，但丢到后台线程：部署要 1~2 秒，
+                    // 占住 watcher 会让同批命令（theme/option…）跟着延后
+                    std::thread::spawn(|| {
+                        if let Ok(e) = engine() {
+                            deploy_and_reload(e);
+                        }
+                    });
+                }
+                "backup" => backup_userdb(eng.user_data_dir()),
+                "open-install" => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        if let Some(dir) = exe.parent() {
+                            open_path(dir);
+                        }
+                    }
+                }
+                "open-log" => open_path(&std::env::temp_dir()),
+                "restart" => {
+                    crate::ui::fire_service(crate::ui::SERVICE_RESTART);
+                }
+                "quit" => {
+                    crate::ui::fire_service(crate::ui::SERVICE_QUIT);
+                }
+                _ => {}
+            },
+            "sync" => match it.next().unwrap_or("") {
+                "now" => {
+                    crate::sync::request_sync_now();
+                }
+                "on" => {
+                    let _ = crate::sync::set_enabled(true);
+                }
+                "off" => {
+                    let _ = crate::sync::set_enabled(false);
+                }
+                "logout" => {
+                    let _ = crate::sync::logout();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// 备份用户词典（*.userdb 复制成 backup-userdb-<时间戳>）
+fn backup_userdb(user_dir: &std::path::Path) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dst = user_dir.join(format!("backup-userdb-{secs}"));
+    let _ = std::fs::create_dir_all(&dst);
+    let Ok(rd) = std::fs::read_dir(user_dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".userdb") {
+            let _ = copy_dir(&e.path(), &dst.join(&name));
+        }
+    }
+}
+
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)?.flatten() {
+        let to = dst.join(e.file_name());
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &to)?;
+        } else {
+            std::fs::copy(e.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+fn open_path(p: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(p).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(p).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+/// 把运行时状态写回 user/.heng/state.json，供设置助手展示
+/// （选项只存在于会话里，助手进程拿不到；同步状态在内存里）。
+fn write_state(eng: &Engine) {
+    use serde_json::json;
+
+    let (ascii_punct, simplification, full_shape, ascii_mode) = {
+        let _guard = OP_LOCK.lock().unwrap();
+        match SESSIONS.active_handle().and_then(|h| SESSIONS.rime_id(h)) {
+            Some(id) => (
+                eng.get_option(id, "ascii_punct").unwrap_or(false),
+                // rime-ice 的简繁开关叫 traditionalization，老方案用 simplification
+                eng.get_option(id, "traditionalization").unwrap_or(false)
+                    || eng.get_option(id, "simplification").unwrap_or(false),
+                eng.get_option(id, "full_shape").unwrap_or(false),
+                eng.get_option(id, "ascii_mode").unwrap_or(false),
+            ),
+            None => (false, false, false, false),
+        }
+    };
+
+    let sync = crate::sync::status_snapshot();
+    let payload = json!({
+        "ascii_punct": ascii_punct,
+        "simplification": simplification,
+        "full_shape": full_shape,
+        "ascii_mode": ascii_mode,
+        "sync": {
+            "configured": sync.configured,
+            "enabled": sync.enabled,
+            "state": sync.state,
+            "server": sync.server_url,
+            "account": sync.username,
+            "last_error": sync.last_error,
+            "last_sync_at": sync.last_sync_at,
+        }
+    });
+
+    let dir = eng.user_data_dir().join(".heng");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("state.json");
+    let text = payload.to_string();
+    // 内容没变就不写盘
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+        return;
+    }
+    let _ = std::fs::write(&path, text);
+}
