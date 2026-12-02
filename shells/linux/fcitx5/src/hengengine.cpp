@@ -29,6 +29,7 @@
 #include <linux/uinput.h>
 #include <spawn.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cctype>
@@ -629,6 +630,62 @@ private:
 
 } // namespace
 
+// ---- 设置助手（HTML 版）的查找与拉起 ----
+//
+// Linux 上设置界面的首选是独立的 heng-settings（wry + 内嵌 HTML），
+// 只有找不到可执行文件时才回落到 core 内置的 Slint 设置窗。
+// 查找顺序：$HENG_SETTINGS_APP → ~/.local/bin/heng-settings → PATH。
+static std::string find_settings_helper() {
+    if (const char *env = std::getenv("HENG_SETTINGS_APP")) {
+        if (env[0] != '\0' && ::access(env, X_OK) == 0) return env;
+    }
+    if (const char *home = std::getenv("HOME")) {
+        std::string p = std::string(home) + "/.local/bin/heng-settings";
+        if (::access(p.c_str(), X_OK) == 0) return p;
+    }
+    if (const char *path = std::getenv("PATH")) {
+        const char *p = path;
+        while (*p != '\0') {
+            const char *q = std::strchr(p, ':');
+            size_t len = q ? static_cast<size_t>(q - p) : std::strlen(p);
+            std::string cand(p, len);
+            if (!cand.empty()) {
+                cand += "/heng-settings";
+                if (::access(cand.c_str(), X_OK) == 0) return cand;
+            }
+            if (!q) break;
+            p = q + 1;
+        }
+    }
+    return {};
+}
+
+// 返回 false = 找不到助手（调用方回落 Slint 设置窗）
+static bool launch_settings_helper(const char *page) {
+    std::string exe = find_settings_helper();
+    if (exe.empty()) return false;
+    // 双 fork 脱钩：助手不能是 fcitx5 的直接子进程（fcitx5 重启会带走它）；
+    // 中间进程立刻退出，也避免留僵尸
+    pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        ::setsid();
+        pid_t inner = ::fork();
+        if (inner > 0) ::_exit(0);
+        if (page) {
+            ::execl(exe.c_str(), exe.c_str(), "--user", HENG_USER_DIR, "--shared",
+                    HENG_SHARED_DIR, "--page", page, static_cast<char *>(nullptr));
+        } else {
+            ::execl(exe.c_str(), exe.c_str(), "--user", HENG_USER_DIR, "--shared",
+                    HENG_SHARED_DIR, static_cast<char *>(nullptr));
+        }
+        ::_exit(127);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return true;
+}
+
 class HengEngine : public InputMethodEngineV2 {
 public:
     HengEngine(Instance *instance);
@@ -677,12 +734,16 @@ private:
 
 HengEngine::HengEngine(Instance *instance)
     : instance_(instance),
-      settingsAction_([] { heng_settings_show(0); }),
+      settingsAction_([] {
+          if (!launch_settings_helper(nullptr)) heng_settings_show(0);
+      }),
       vkbdAction_([] { heng_vkbd_toggle(); }),
       emojiAction_([] { heng_emoji_show(); }),
       symbolsAction_([] { heng_symbols_show(); }),
       screenshotAction_([] { open_system_screenshot(); }),
-      aboutAction_([] { heng_settings_show(7); }),
+      aboutAction_([] {
+          if (!launch_settings_helper("about")) heng_settings_show(7);
+      }),
       updateAction_([] {
           open_url("https://github.com/dumengzhao/HengIME/releases");
       }) {
