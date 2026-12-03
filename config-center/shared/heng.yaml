@@ -8,10 +8,8 @@ config_version: "0.1"
 # 开关传播策略：per_session（会话独立）| per_app（同应用广播）| global（全局广播）
 # 对齐 fcitx5-rime SharedStatePolicy 三档 + Weasel global_ascii 的统一化
 propagation:
-  policy: per_session
+  policy: global
 
 # 按应用初始选项（键 = 外壳上报的 app_id；可用选项见 core APPLICABLE_OPTIONS：
 # ascii_mode / full_shape / simplification / ascii_punct）
-app_options:
-  abitest.exe:
-    full_shape: true
+app_options: {}

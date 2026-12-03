@@ -2988,29 +2988,82 @@ fn create_backend() -> Option<Box<dyn UiBackend>> {
 /// 系统 DPI 缩放因子（96dpi = 1.0）。渲染与窗口尺寸均按此放大；
 /// 指针事件坐标反向除回逻辑像素。
 ///
-/// 为什么不用 `GetDeviceCaps(GetDC(NULL), LOGPIXELSX)`（旧实现）：
-/// 该 API 的返回值**取决于进程的 DPI 感知状态**——未声明感知的宿主进程里
-/// 它返回虚拟化的 96 而不是真实 DPI，缩放静默退化成 1.0，表现为
-/// 「高分辨率屏上界面很小」，且换宿主就变。
+/// RDP / 无显示面会话会把桌面窗口、系统、显示器 effective DPI 虚拟化成 96，
+/// 前台窗口仍返回真实值（本机注册 AppliedDPI=144，前台窗口 144、桌面窗口 96）。
+/// 因此先问前台窗口，再回落桌面窗口，最后才用 `LOGPIXELSX`——后者取决于进程
+/// DPI 感知状态，未声明感知的宿主进程里会返回虚拟化的 96，缩放静默退化成 1.0。
 ///
-/// 改用 `GetDpiForWindow(GetDesktopWindow())`：实测该API **完全不受进程
-/// 感知状态影响**（本机未声明aware 与 PM aware 下都返回 192=2.0×，而
-/// `GetDpiForSystem` 在未声明 aware 时错返回 96）。取桌面窗口的 DPI 而非
-/// 具体窗口，是为了让「窗口创建前」也能拿到正确值（设置窗/候选窗的
-/// HWND 此时还不存在）。
-///
-/// 已知局限：多屏异构缩放（两屏缩放不同）下取的是主屏 DPI，副屏上的窗口
-/// 会偏大/偏小。彻底解决需处理 `WM_DPICHANGED` + 按窗口取 DPI，暂未做。
+/// `HENG_UI_SCALE` 可显式指定缩放（0.5–4.0），用于多屏异构与无显示面环境。
+/// 多屏异构缩放下取的是前台窗口所在屏的 DPI，窗口拖到另一屏后下一次取值才更新。
 #[cfg(target_os = "windows")]
 fn ui_scale() -> f32 {
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+    if let Some(v) = ui_scale_env() {
+        return v;
+    }
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    let hwnd = unsafe { GetDesktopWindow() };
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi >= 96 {
-        return dpi as f32 / 96.0;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetDesktopWindow, GetForegroundWindow,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg as isize != 0 {
+            let d = GetDpiForWindow(fg);
+            if d >= 96 {
+                return d as f32 / 96.0;
+            }
+        }
+    }
+    // 无前台窗口（RDP / 锁屏 / 后台服务）时，桌面窗口与系统 DPI 都被
+    // 虚拟化成 96；AppliedDPI 是系统主屏缩放设置，不受会话状态影响。
+    if let Some(v) = ui_scale_registry() {
+        return v;
+    }
+    unsafe {
+        let d = GetDpiForWindow(GetDesktopWindow());
+        if d >= 96 {
+            return d as f32 / 96.0;
+        }
     }
     ui_scale_fallback()
+}
+
+/// HKCU\Control Panel\Desktop\WindowMetrics\AppliedDPI：系统主屏缩放。
+/// 该项由「显示设置 → 缩放」写入，RDP / 无前台窗口会话里仍保留真实值。
+#[cfg(target_os = "windows")]
+fn ui_scale_registry() -> Option<f32> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_READ,
+    };
+    let subkey: Vec<u16> = "Control Panel\\Desktop\\WindowMetrics\0"
+        .encode_utf16().collect();
+    let name: Vec<u16> = "AppliedDPI\0".encode_utf16().collect();
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ,
+                         &mut hkey) != 0 {
+            return None;
+        }
+        let mut dpi: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let mut kind: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey, name.as_ptr(), std::ptr::null_mut(), &mut kind,
+            &mut dpi as *mut u32 as *mut u8, &mut size);
+        RegCloseKey(hkey);
+        if rc == 0 && dpi >= 96 {
+            Some(dpi as f32 / 96.0)
+        } else {
+            None
+        }
+    }
+}
+
+/// `HENG_UI_SCALE` 覆盖平台探测结果。
+#[cfg(target_os = "windows")]
+fn ui_scale_env() -> Option<f32> {
+    let v = std::env::var("HENG_UI_SCALE").ok()?.parse::<f32>().ok()?;
+    (0.5..=4.0).contains(&v).then_some(v)
 }
 
 /// 老系统（< Win10 1607）回落：GetDC(NULL) + LOGPIXELSX
@@ -5592,6 +5645,25 @@ use std::cell::RefCell;
     /// 软键盘窗口是 WS_EX_NOACTIVATE，点击不改变前台窗口，所以事件落在用户
     /// 正在输入的应用上。目标进程完整性级别高于本进程时 SendInput 会被 UIPI
     /// 丢弃，返回的条数小于期望条数，这里记日志但不重试。
+    /// 软键盘「截屏」功能键（ks=-6）：负数命令不进按键链，SendInput 无法表达。
+    /// core 与外壳同进程，直接把外壳注册的截图消息投给主线程的消息窗。
+    pub(super) fn post_screenshot() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, PostMessageW, RegisterWindowMessageW,
+        };
+        let class: Vec<u16> = "heng_shot_host\0".encode_utf16().collect();
+        let name: Vec<u16> = "heng.screenshot.open\0".encode_utf16().collect();
+        unsafe {
+            let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+            if hwnd as isize != 0 {
+                let msg = RegisterWindowMessageW(name.as_ptr());
+                if msg != 0 {
+                    let _ = PostMessageW(hwnd, msg, 0, 0);
+                }
+            }
+        }
+    }
+
     pub(super) fn send_key(ks: i32, mask: i32) {
         // 修饰位与 librime 一致：1 Shift / 2 Lock / 4 Control / 8 Alt / 0x40 Super
         let mut shift = mask & 1 != 0;
@@ -12099,14 +12171,25 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                         continue;
                     }
                     // 截屏（-6）必须交给外壳：Linux 走 xdg-desktop-portal、macOS 走
-                    // 自绘覆盖窗，core 自己不做截图。不能当纯内部命令吞掉。
+                    // 自绘覆盖窗、Windows 走同进程消息窗，core 自己不做截图。
+                    // 不能当纯内部命令吞掉。
                     if ks == -6 {
+                        #[cfg(target_os = "windows")]
+                        win_backend::post_screenshot();
+                        #[cfg(not(target_os = "windows"))]
                         let _ = crate::capi::shell_handle_key(handle.unwrap_or(0), ks, 0);
                         continue;
                     }
                     // 其余负数是 UI 内部命令（主题等），不进按键链
                     if ks < 0 {
-                        ui_log(&format!("vkbd: ks={ks} 无本进程动作"));
+                        // 截屏键投给同进程外壳的消息窗；其余负数命令只改键盘自身状态。
+                        #[cfg(target_os = "windows")]
+                        if ks == -6 {
+                            win_backend::post_screenshot();
+                            ui_log("vkbd: ks=-6 已转投外壳截图");
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        ui_log(&format!("vkbd: ks={ks} 由外壳处理"));
                         continue;
                     }
                     ui_log(&format!("vkbd: 送出 ks={ks} mask={mask}"));

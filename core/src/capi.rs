@@ -710,20 +710,12 @@ pub extern "C" fn heng_set_session_owner(session: HengSession, app_id: *const c_
         }
         match unsafe { cstr_to_string(app_id) } {
             Some(app) if !app.is_empty() => {
-                let bound = SESSIONS.set_owner(session, app.clone()) as c_int - 1;
-                if bound == 0 {
-                    // v6：改绑归属应用时应用该应用的初始选项（不重放持久化值，
-                    // 避免覆盖用户当前会话里的实时开关状态）
-                    if let (Ok(engine), Some(rime_id)) = (engine(), SESSIONS.rime_id(session)) {
-                        let _guard = crate::global::OP_LOCK.lock().unwrap();
-                        crate::global::apply_session_initial_state(
-                            engine,
-                            rime_id,
-                            Some(app.as_str()),
-                        );
-                    }
-                }
-                bound
+                // 只登记归属，不重放任何选项。会话初值在新建时应用一次
+                // （heng_start_session）；焦点切换是高频事件，Windows 外壳每换
+                // 一个窗口都会调本函数，在这里重放会把用户刚切好的中英/简繁/
+                // 全半角覆盖回持久化值，表现为「状态跟着应用变」。另两端外壳
+                // 不调用本函数，状态由传播策略统一。
+                SESSIONS.set_owner(session, app) as c_int - 1
             }
             _ => -1,
         }

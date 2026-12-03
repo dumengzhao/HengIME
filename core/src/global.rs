@@ -144,6 +144,11 @@ pub fn propagate_option(engine: &Engine, source_rime_id: RimeSessionId, option: 
     if policy == POLICY_PER_SESSION {
         return;
     }
+    // 只广播状态开关。inline_preedit / soft_cursor 这类显示选项由外壳按会话
+    // 每轮刷新，广播会让一次焦点切换把所有会话的显示配置一起改掉。
+    if !APPLICABLE_OPTIONS.contains(&option) {
+        return;
+    }
     let source_owner = SESSIONS.owner_of(source_rime_id);
     for (rime_id, owner) in SESSIONS.entries() {
         if rime_id == source_rime_id {

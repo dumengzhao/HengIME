@@ -66,5 +66,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_UI_HiDpi",
 ] }
