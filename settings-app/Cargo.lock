@@ -878,6 +878,7 @@ dependencies = [
 name = "heng-settings"
 version = "0.1.0"
 dependencies = [
+ "gtk",
  "heng-dict",
  "objc2",
  "objc2-app-kit",
@@ -887,6 +888,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tao",
+ "webkit2gtk",
  "wry",
 ]
 

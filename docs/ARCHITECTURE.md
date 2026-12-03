@@ -225,10 +225,50 @@ override-redirect，合成器不给它键盘焦点，X 侧 grab 也收不到物�
 渐变不用 Slint 的 `@linear-gradient` —— 本项目的软件渲染路径下它画不出来（实测整块透明），
 改为把彩虹 / 白→透明 / 透明→黑三张很小的 PNG 贴在矩形里（`core/src/icons/grad-*.png`）。
 
+#### 截图取字（Linux）
+
+一级条的「取字」把选区按当前注释/圆角合成成图，然后：
+
+- core 把 PNG 写到临时文件，经 `heng_set_ocr_handler` 交给外壳；同时把选区图作为预览放进结果面板
+- 外壳 `dlopen` `libheng_ocr.so`（独立 workspace `ocr/`，tract 直接跑 ONNX，PP-OCRv4 det/rec），
+  模型目录按 `HENG_OCR_DIR` → `~/.local/share/heng/ocr` → `~/.local/share/fcitx5/heng/ocr` 查找，
+  识别结果以 JSON 经 `heng_ocr_result` 送回
+- 结果面板把截图覆盖窗**缩成面板大小并挪到屏幕中央**（背后露出桌面，等价 macOS 的独立 NSPanel），
+  带标题栏「文字提取」（可拖动）+ 关闭钮；左侧预览图，右侧文字区可滚动（Flickable，对应 NSScrollView），
+  左下 复制 / 保存 / 重新识别 / 关闭；Esc 也能关（覆盖窗的键盘捕获窗仍接管着键盘）
+- 复制走 `heng_set_text_handler`（action 20）由外壳写剪贴板，保存写到桌面「衡取字-<时间>.png」
+- 模型空闲 90 秒自动卸载（对齐 macOS HengOCR），有新的识别请求就顺延
+- 模型与 macOS 共用 `platforms/macos/data/ocr`，`dev-install.sh` 会同步到用户目录
+
 图标是编译进 core 的 2x PNG（`core/src/icons/`）：箭头 / 画笔 / 撤销由 macOS 补丁里的
 1024 坐标系 NSBezierPath 用 cairo 抗锯齿渲染，形状、A、马赛克、红叉、下载箭头、绿勾按同样
 的坐标与线宽绘制 —— 1x 屏上不再是锯齿矢量。注释放笔时把当前二级参数（颜色、线宽、形状
 种类、填充、块大小、涂抹/框选、模糊）一起记进 `ShotAnn`，确认时按这些参数合成到裁剪图。
+
+#### 设置助手（Linux）
+
+「设置 / 关于」优先拉起独立助手 `heng-settings`（settings-app，wry + 内嵌 HTML，与 macOS 同一套页面）：
+外壳按 `HENG_SETTINGS_APP` → `~/.local/bin/heng-settings` → `PATH` 查找，带
+`--user <user_dir> --shared <shared_dir> [--page about]` 拉起，找不到才回落到 core 的 Slint 设置窗。
+助手与输入法进程通过 `user/.heng/cmd`（option/theme/service/sync）、`sync_login`/`sync_login_result` 通信；
+单实例靠 `user/.heng/settings.sock`：第二次启动把 `show` / `page:<id>` 写进去，已有实例显示并切页后退出。
+
+Linux/WebKitGTK 上要把这套页面跑起来，踩了下面这一串（都已落在 `settings-app` 里）：
+
+1. `GDK_BACKEND=x11` + 清 `WAYLAND_DISPLAY`：Wayland 下 wry 抛 `UnsupportedWindowHandle`
+2. `WEBKIT_DISABLE_COMPOSITING_MODE=1` / `WEBKIT_DISABLE_DMABUF_RENDERER=1`：XWayland 没有 DRI3，加速合成失败会整页白底
+3. WebView 要挂到 tao 的 `default_vbox`（`build_gtk`），`build(&window)` 在这套环境里挂不上去
+4. `load_html` 加载不出内容（整页 about:blank），改成把 HTML + 内联脚本写进临时文件用 `file://` 加载；
+   脚本必须插在 `</body>` 之前并等 `DOMContentLoaded` 再跑，否则 `getElementById` 拿到 null
+5. **wry 0.58 的 GTK IPC 在 WebKitGTK 2.52 上收不到消息**：JS 侧 `window.ipc.postMessage` 不报错，
+   Rust 侧 handler 从不触发（原生 WebKitGTK 的同名接口是好的，问题在 wry 的注册路径）。
+   改为自己在 WebView 的 `UserContentManager` 上 `register_script_message_handler("hengipc")` +
+   `connect_script_message_received`，并用初始化脚本把 `window.ipc` 指到这条通道；
+   回包仍走 wry 的 `evaluate_script`（`window.__reply(id, payload)`，这条是通的）
+
+两个 Linux 特有的坑：WebKitGTK 在 Wayland 下走 wry 会抛 `UnsupportedWindowHandle`，所以启动时强制
+`GDK_BACKEND=x11`、清掉 `WAYLAND_DISPLAY`（本项目其余 UI 本来就在 X11 上）；另外 fcitx5 不处理 SIGCHLD，
+`posix_spawn` 出来的助手/剪贴板进程退出后会留 `<defunct>`，`spawn_detached` 给每个子进程配一个 `waitpid` 线程回收。
 
 #### Windows 外壳
 

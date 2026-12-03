@@ -16,7 +16,6 @@
 #include <fcitx/inputmethodentry.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
-#include <fcitx/menu.h>
 #include <fcitx/statusarea.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterfacemanager.h>
@@ -32,12 +31,19 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 #include <filesystem>
 #include <functional>
 #include <thread>
@@ -273,9 +279,26 @@ UinputKeyboard &uinputKeyboard() {
 }
 
 // 外部命令拉起：posix_spawn 在 fork+exec 间不碰堆，多线程进程里最稳。
+// 每个子进程配一个 waitpid 线程回收：fcitx5 不处理 SIGCHLD，否则退出的
+// 助手/剪贴板进程会一直挂在 <defunct>。
 void spawn_detached(char *const argv[]) {
     pid_t pid = 0;
-    posix_spawnp(&pid, argv[0], nullptr, nullptr, argv, environ);
+    if (posix_spawnp(&pid, argv[0], nullptr, nullptr, argv, environ) == 0 && pid > 0) {
+        std::thread([pid] {
+            int st = 0;
+            ::waitpid(pid, &st, 0);
+        }).detach();
+    }
+}
+
+void spawn_detached_env(char *const argv[], char *const envp[]) {
+    pid_t pid = 0;
+    if (posix_spawnp(&pid, argv[0], nullptr, nullptr, argv, envp) == 0 && pid > 0) {
+        std::thread([pid] {
+            int st = 0;
+            ::waitpid(pid, &st, 0);
+        }).detach();
+    }
 }
 
 // 系统截图：走 xdg-desktop-portal 的交互式截图（GNOME 拉起自带截图 UI）。
@@ -489,6 +512,211 @@ void open_system_screenshot() {
     }).detach();
 }
 
+// ===== 截图取字（OCR）=====
+//
+// 推理层是独立 workspace（ocr/，tract 跑 ONNX，与 core 的 half 版本冲突所以
+// 不能直接链进 core），产物 libheng_ocr.so 由外壳按需 dlopen；模型目录见
+// HENG_OCR_DIR，dev-install 会把模型同步到 ~/.local/share/heng/ocr。
+struct OcrLib {
+    void *handle = nullptr;
+    int (*load)(const char *, const char *, const char *) = nullptr;
+    int (*ready)() = nullptr;
+    char *(*recognize)(const uint8_t *, size_t) = nullptr;
+    void (*free_str)(char *) = nullptr;
+    void (*unload)() = nullptr;
+    bool tried = false;
+};
+
+OcrLib &ocrLib() {
+    static OcrLib lib;
+    return lib;
+}
+
+std::string envOr(const char *name) {
+    const char *v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+// 插件自身目录（dladdr），用于找同目录的 libheng_ocr.so
+std::string selfDir() {
+    Dl_info info {};
+    if (::dladdr(reinterpret_cast<void *>(&ocrLib), &info) && info.dli_fname) {
+        return std::filesystem::path(info.dli_fname).parent_path().string();
+    }
+    return {};
+}
+
+std::string firstExisting(const std::vector<std::string> &cands) {
+    for (const auto &p : cands) {
+        if (!p.empty() && ::access(p.c_str(), R_OK) == 0) {
+            return p;
+        }
+    }
+    return {};
+}
+
+std::string ocrLibPath() {
+    std::string env = envOr("HENG_OCR_LIB");
+    std::string home = envOr("HOME");
+    std::string dir = selfDir();
+    return firstExisting({env, dir.empty() ? "" : dir + "/libheng_ocr.so",
+                          home + "/.local/lib/fcitx5-dev/libheng_ocr.so",
+                          home + "/.local/lib/fcitx5/libheng_ocr.so"});
+}
+
+std::string ocrModelDir() {
+    std::string env = envOr("HENG_OCR_DIR");
+    std::string home = envOr("HOME");
+    std::string dir = firstExisting({env, home + "/.local/share/heng/ocr",
+                                     home + "/.local/share/fcitx5/heng/ocr"});
+    if (dir.empty()) {
+        return {};
+    }
+    if (::access((dir + "/det.onnx").c_str(), R_OK) != 0) {
+        return {};
+    }
+    return dir;
+}
+
+bool ocrEnsureLoaded() {
+    OcrLib &lib = ocrLib();
+    if (lib.ready && lib.ready() == 1) {
+        return true;
+    }
+    if (lib.tried) {
+        return false;
+    }
+    lib.tried = true;
+    std::string libPath = ocrLibPath();
+    std::string dir = ocrModelDir();
+    if (libPath.empty() || dir.empty()) {
+        std::fprintf(stderr, "[heng] 取字：未找到 libheng_ocr.so 或模型（HENG_OCR_DIR）\n");
+        return false;
+    }
+    lib.handle = ::dlopen(libPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!lib.handle) {
+        std::fprintf(stderr, "[heng] 取字：dlopen 失败: %s\n", ::dlerror());
+        return false;
+    }
+    lib.load = reinterpret_cast<int (*)(const char *, const char *, const char *)>(
+        ::dlsym(lib.handle, "heng_ocr_load"));
+    lib.ready = reinterpret_cast<int (*)()>(::dlsym(lib.handle, "heng_ocr_ready"));
+    lib.recognize = reinterpret_cast<char *(*)(const uint8_t *, size_t)>(
+        ::dlsym(lib.handle, "heng_ocr_recognize"));
+    lib.free_str = reinterpret_cast<void (*)(char *)>(
+        ::dlsym(lib.handle, "heng_ocr_free"));
+    lib.unload = reinterpret_cast<void (*)()>(::dlsym(lib.handle, "heng_ocr_unload"));
+    if (!lib.load || !lib.ready || !lib.recognize || !lib.free_str) {
+        std::fprintf(stderr, "[heng] 取字：符号缺失\n");
+        return false;
+    }
+    std::string det = dir + "/det.onnx";
+    std::string rec = dir + "/rec.onnx";
+    std::string keys = dir + "/keys.txt";
+    int rc = lib.load(det.c_str(), rec.c_str(), keys.c_str());
+    if (rc != 0) {
+        std::fprintf(stderr, "[heng] 取字：模型加载失败 rc=%d\n", rc);
+        return false;
+    }
+    std::fprintf(stderr, "[heng] 取字：模型就绪 %s\n", dir.c_str());
+    return true;
+}
+
+// 复制纯文本到剪贴板（优先 wl-copy，缺失退回 Gtk X11 常驻助手）
+void copy_text_to_clipboard(const std::string &text) {
+    static const char *kScript =
+        "import os;os.environ['GDK_BACKEND']='x11';"
+        "import sys,gi;"
+        "gi.require_version('Gtk','3.0');"
+        "from gi.repository import Gtk,Gdk,GLib;"
+        "Gtk.init([]);"
+        "t=open(sys.argv[1],encoding='utf-8').read();"
+        "c=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD);"
+        "c.set_text(t,-1);c.store();"
+        "l=GLib.MainLoop();GLib.timeout_add_seconds(120,l.quit);l.run()";
+    char tmpl[] = "/tmp/heng-copy-XXXXXX";
+    int fd = ::mkstemp(tmpl);
+    if (fd < 0) {
+        return;
+    }
+    ssize_t off = 0;
+    while (off < static_cast<ssize_t>(text.size())) {
+        ssize_t n = ::write(fd, text.data() + off, text.size() - off);
+        if (n <= 0) {
+            break;
+        }
+        off += n;
+    }
+    ::close(fd);
+    std::string cmd =
+        "PATH=\"$HOME/.local/bin:$PATH\"; "
+        "if command -v wl-copy >/dev/null 2>&1; then wl-copy --type text/plain < '" +
+        std::string(tmpl) + "'; else python3 -c \"" + std::string(kScript) +
+        "\" '" + std::string(tmpl) + "'; fi; rm -f '" + std::string(tmpl) + "'";
+    char *const argv[] = {const_cast<char *>("sh"), const_cast<char *>("-c"),
+                          const_cast<char *>(cmd.c_str()), nullptr};
+    spawn_detached(argv);
+}
+
+void on_text_action(void *, int action, const char *text) {
+    if (action == 20 && text) {
+        copy_text_to_clipboard(text);
+    }
+}
+
+// 取字请求：读临时 PNG → 推理 → 把 JSON（或错误）送回 core
+// 模型常驻会占几十 MB：对齐 macOS，空闲 90s 卸载（有请求就顺延）
+std::mutex g_ocr_mu;
+std::atomic<uint64_t> g_ocr_seq{0};
+
+void ocr_idle_unload(uint64_t seq) {
+    std::thread([seq] {
+        std::this_thread::sleep_for(std::chrono::seconds(90));
+        std::lock_guard<std::mutex> lk(g_ocr_mu);
+        if (g_ocr_seq.load() != seq) {
+            return;  // 期间又有识别请求，继续常驻
+        }
+        if (ocrLib().unload) {
+            ocrLib().unload();
+            std::fprintf(stderr, "[heng] 取字：空闲 90s，模型已卸载\n");
+        }
+    }).detach();
+}
+
+void on_ocr_request(void *, const char *png_path) {
+    std::string path = png_path ? png_path : "";
+    std::thread([path] {
+        if (path.empty()) {
+            heng_ocr_result(nullptr, "取字：输入为空");
+            return;
+        }
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)),
+                                  std::istreambuf_iterator<char>());
+        ::unlink(path.c_str());
+        if (data.empty()) {
+            heng_ocr_result(nullptr, "取字：读取图片失败");
+            return;
+        }
+        uint64_t seq;
+        {
+            std::lock_guard<std::mutex> lk(g_ocr_mu);
+            seq = ++g_ocr_seq;
+            if (!ocrEnsureLoaded()) {
+                heng_ocr_result(nullptr, "取字引擎未就绪");
+                return;
+            }
+            char *out = ocrLib().recognize(data.data(), data.size());
+            if (out) {
+                heng_ocr_result(out, nullptr);
+                ocrLib().free_str(out);
+            } else {
+                heng_ocr_result(nullptr, "识别失败");
+            }
+        }
+        ocr_idle_unload(seq);
+    }).detach();
+}
 // 截图完成：临时 PNG → 桌面/衡截图-时间.png，同时放剪贴板并通知。
 // 剪贴板在 Linux 上需要一个常驻进程持有选择区（没有 wl-copy/xclip 时用
 // python3-gi + Gtk 剪贴板，持有 120 秒）。
@@ -606,10 +834,39 @@ void on_service(void *, int action) {
         case 4:  // SERVICE_OPEN_INSTALL
             open_install_dir();
             break;
+        case 5: {  // SERVICE_PICK_DICT：Slint 设置窗的「导入词库」
+            // core 没有 GUI 能力，选文件只能由外壳做；选完逐个交给 core 转换+部署。
+            // 放后台线程：zenity 是模态的，不能卡住输入法主线程。
+            std::thread([] {
+                FILE *p = ::popen(
+                    "sh -c \"command -v zenity >/dev/null 2>&1 || exit 0; "
+                    "zenity --file-selection --multiple --separator='\\n' "
+                    "--title='导入细胞词库' "
+                    "--file-filter='细胞词库 | *.scel *.qcel' 2>/dev/null\"",
+                    "r");
+                if (!p) {
+                    return;
+                }
+                char line[4096];
+                while (std::fgets(line, sizeof line, p)) {
+                    std::string path(line);
+                    while (!path.empty() &&
+                           (path.back() == '\n' || path.back() == '\r')) {
+                        path.pop_back();
+                    }
+                    if (!path.empty()) {
+                        heng_dict_import(path.c_str());
+                    }
+                }
+                ::pclose(p);
+            }).detach();
+            break;
+        }
         default:
             break;
     }
 }
+
 
 void open_url(const char *url) {
     char *const argv[] = {const_cast<char *>("xdg-open"),
@@ -672,6 +929,12 @@ static bool launch_settings_helper(const char *page) {
         ::setsid();
         pid_t inner = ::fork();
         if (inner > 0) ::_exit(0);
+        // WebKitGTK：Wayland 下 wry 0.58 抛 UnsupportedWindowHandle；没有 DRI3 的
+        // XWayland 上加速合成会失败（整窗只剩底色）。都强制走 X11 + 关合成。
+        ::setenv("GDK_BACKEND", "x11", 1);
+        ::unsetenv("WAYLAND_DISPLAY");
+        ::setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
+        ::setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 1);
         if (page) {
             ::execl(exe.c_str(), exe.c_str(), "--user", HENG_USER_DIR, "--shared",
                     HENG_SHARED_DIR, "--page", page, static_cast<char *>(nullptr));
@@ -721,8 +984,9 @@ private:
     // 状态栏（托盘图标）菜单：Linux 上唯一稳定的功能入口。候选条 ☰ 依赖
     // 自绘窗口可见，XWayland 下可能完全点不到；这里把入口挂到 fcitx5 的
     // 状态区，托盘菜单始终可用。
-    Menu statusMenu_;
-    SimpleAction statusAction_;   // 菜单根（短文本「衡」，点开是子菜单）
+    //
+    // 全部直接挂在一级：fcitx5 的托盘菜单只渲染 statusArea 里的 action，
+    // 以前只挂一个带子菜单的「衡」，每次都要多开一层。
     MenuItemAction settingsAction_;
     MenuItemAction vkbdAction_;
     MenuItemAction emojiAction_;
@@ -762,19 +1026,9 @@ HengEngine::HengEngine(Instance *instance)
     aboutAction_.setIcon("help-about");
     updateAction_.setShortText("检查更新");
     updateAction_.setIcon("system-software-update");
-    // 顺序与 macOS 菜单一致：设置 / 表情 / 符号 / 软键盘 / 截图 / 关于 / 检查更新
-    statusMenu_.addAction(&settingsAction_);
-    statusMenu_.addAction(&emojiAction_);
-    statusMenu_.addAction(&symbolsAction_);
-    statusMenu_.addAction(&vkbdAction_);
-    statusMenu_.addAction(&screenshotAction_);
-    statusMenu_.addAction(&aboutAction_);
-    statusMenu_.addAction(&updateAction_);
-    statusAction_.setShortText("衡");
-    statusAction_.setIcon("fcitx");
-    statusAction_.setMenu(&statusMenu_);
+    // 顺序与 macOS 菜单一致：设置 / 表情 / 符号 / 软键盘 / 截图 / 关于 / 检查更新。
+    // 这些 action 本身就要注册（托盘菜单点击时按 id 反查），但不放进子菜单。
     auto &uiManager = instance_->userInterfaceManager();
-    uiManager.registerAction("heng-status", &statusAction_);
     uiManager.registerAction("heng-settings", &settingsAction_);
     uiManager.registerAction("heng-vkbd", &vkbdAction_);
     uiManager.registerAction("heng-emoji", &emojiAction_);
@@ -792,6 +1046,9 @@ HengEngine::HengEngine(Instance *instance)
     // processKey + updateUI 链路，否则内联预编辑与候选窗定位会失联。
     heng_set_shot_handler(on_shot_done, nullptr);
     heng_set_service_handler(on_service, nullptr);
+    // 截图取字：core 请求识别 → 这边 dlopen libheng_ocr.so；识别完回填结果
+    heng_set_ocr_handler(on_ocr_request, nullptr);
+    heng_set_text_handler(on_text_action, nullptr);
     heng_set_key_handler(
         [](void *ctx, heng_session_t session, int keysym, int mask) {
             static_cast<HengEngine *>(ctx)->handleSoftKey(session, keysym, mask);
@@ -858,9 +1115,16 @@ void HengEngine::endSession(InputContext *ic) {
 }
 
 void HengEngine::activate(const InputMethodEntry &, InputContextEvent &event) {
-    // 状态栏菜单项挂到当前输入上下文（托盘菜单据此渲染）
-    event.inputContext()->statusArea().addAction(StatusGroup::InputMethod,
-                                                 &statusAction_);
+    // 状态栏菜单项挂到当前输入上下文（托盘菜单据此渲染）。
+    // 全部放一级，顺序与 macOS 菜单一致；不再套「衡」子菜单。
+    auto &statusArea = event.inputContext()->statusArea();
+    statusArea.addAction(StatusGroup::InputMethod, &settingsAction_);
+    statusArea.addAction(StatusGroup::InputMethod, &emojiAction_);
+    statusArea.addAction(StatusGroup::InputMethod, &symbolsAction_);
+    statusArea.addAction(StatusGroup::InputMethod, &vkbdAction_);
+    statusArea.addAction(StatusGroup::InputMethod, &screenshotAction_);
+    statusArea.addAction(StatusGroup::InputMethod, &aboutAction_);
+    statusArea.addAction(StatusGroup::InputMethod, &updateAction_);
     // 拿焦点时提前建会话，首个按键零开销
     heng_session_t session = sessionFor(event.inputContext());
     // 工具窗（表情/符号/软键盘）上屏投给焦点会话，否则会落到上一个应用
@@ -869,6 +1133,10 @@ void HengEngine::activate(const InputMethodEntry &, InputContextEvent &event) {
 
 void HengEngine::deactivate(const InputMethodEntry &, InputContextEvent &event) {
     auto *ic = event.inputContext();
+    // 注意：这里绝不能 removeAction。点托盘图标会让应用失焦 → fcitx 先走
+    // InputContextFocusOut → deactivate，然后才构建托盘菜单；撤掉的话菜单
+    // 就是空的（实测「菜单全没了」）。StatusGroup::InputMethod 会在下一次
+    // activate 前由 fcitx 自动清空，留着不会串到别的输入法。
     if (auto it = sessions_.find(icKey(ic->uuid())); it != sessions_.end()) {
         heng_clear(it->second);
     }

@@ -28,6 +28,46 @@ enum UserEvent {
     Eval(String),
     ImportPicked(Vec<PathBuf>),
     Show,
+    /// 已有实例：切到指定页再显示（关于/服务等）
+    ShowPage(String),
+}
+
+/// Linux：wry 0.58 的 GTK IPC 在这套 WebKitGTK(2.52) 上收不到消息（JS 侧
+/// postMessage 不报错，但 Rust 的 handler 从不触发）。这里自己在
+/// UserContentManager 上注册一条 `hengipc` 通道；页面里的 `window.ipc` 由
+/// 初始化脚本指向它，回包仍走 wry 的 evaluate_script（这条是通的）。
+#[cfg(target_os = "linux")]
+fn install_ipc_bridge(
+    webview: &wry::WebView,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    user: std::path::PathBuf,
+    shared: Option<std::path::PathBuf>,
+) {
+    use webkit2gtk::UserContentManagerExt;
+    use webkit2gtk::WebViewExt;
+    use wry::WebViewExtUnix;
+
+    let Some(ucm) = webview.webview().user_content_manager() else {
+        eprintln!("[settings] 没有 UserContentManager，IPC 不可用");
+        return;
+    };
+    ucm.register_script_message_handler("hengipc");
+    ucm.connect_script_message_received(None, move |_m, res| {
+        let Some(v) = res.js_value() else { return };
+        let body = v.to_string();
+        handle_ipc(&body, &user, shared.as_deref(), &proxy);
+    });
+}
+
+/// Linux/GTK：wry 的自动铺满在这套环境里没生效（webview 停在 1×1），
+/// 显式把视口设成窗口大小；窗口大小变化时也要重设。
+#[cfg(target_os = "linux")]
+fn set_webview_bounds(webview: &wry::WebView, window: &tao::window::Window) {
+    let sz = window.inner_size();
+    let _ = webview.set_bounds(wry::Rect {
+        position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
+        size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(sz.width, sz.height)),
+    });
 }
 
 fn main() -> wry::Result<()> {
@@ -62,7 +102,7 @@ fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    if notify_existing(&user) {
+    if notify_existing(&user, start_page.as_deref()) {
         return Ok(());
     }
     spawn_show_listener(&user, proxy.clone());
@@ -95,30 +135,109 @@ fn main() -> wry::Result<()> {
     let ipc_user = user.clone();
     let ipc_shared = shared.clone();
 
-    let mut app_js = format!("try{{\n{APP_JS}\n}}catch(e){{console.error(e);}}");
+    // Linux：脚本内联进 HTML，等 DOM 就绪再跑（否则 getElementById 可能拿到 null）；
+    // 出错时把原因直接画在页面上，方便没有 devtools 时定位。
+    #[cfg(target_os = "linux")]
+    let mut app_body = format!("try{{{APP_JS}}}catch(e){{document.body.textContent='ERR: '+e;}}");
+    #[cfg(not(target_os = "linux"))]
+    let mut app_body = format!("try{{\n{APP_JS}\n}}catch(e){{console.error(e);}}");
     if let Some(p) = &start_page {
-        // 菜单可直接落到某一页（--page look / dict / service …）
-        app_js.push_str(&format!("\nwindow.__setPage && window.__setPage(\"{p}\");"));
+        // 菜单可直接落到某一页（--page look / dict / service …）。
+        // 必须和 app.js 处在同一个 DOMContentLoaded 回调里、排在它后面：
+        // 放到 listener 外面时 __setPage 还没定义，条件判断直接短路，等于没切页。
+        app_body.push_str(&format!("\nwindow.__setPage && window.__setPage(\"{p}\");"));
     }
+    #[cfg(target_os = "linux")]
+    let app_js = format!(
+        "document.addEventListener('DOMContentLoaded',function(){{{app_body}}});"
+    );
+    #[cfg(not(target_os = "linux"))]
+    let app_js = app_body;
     let load_proxy = proxy.clone();
-    let webview = WebViewBuilder::new()
-        .with_html(HTML)
+    // Linux/WebKitGTK：load_html 在这套环境里加载不出内容（整页 about:blank），
+    // 且 PageLoadEvent::Finished 也不触发，注入的 app.js 从未执行 —— 两个现象
+    // 合起来就是「设置页打开空白」。改成把 HTML+脚本落成临时文件用 file:// 加载，
+    // 其余平台仍走 with_html + 页面加载后注入。
+    #[cfg(target_os = "linux")]
+    let mut html = String::from(HTML);
+    #[cfg(target_os = "linux")]
+    {
+        // 必须插在 </body> 之前：拼到 </html> 之后时脚本先于部分节点执行，
+        // app.js 里 getElementById 拿到 null（实测 c-cancel）
+        let tag = format!("<script>\n{app_js}\n</script>\n</body>");
+        html = html.replacen("</body>", &tag, 1);
+    }
+    #[cfg(target_os = "linux")]
+    let url = {
+        // 清掉上次被强杀的进程留下的页面（文件名带 pid，正常退出会自己删）
+        if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
+            for e in rd.flatten() {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                if n.starts_with("heng-settings-") && n.ends_with(".html") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let mut p = std::env::temp_dir();
+        p.push(format!("heng-settings-{}.html", std::process::id()));
+        std::fs::write(&p, &html).ok();
+        format!("file://{}", p.display())
+    };
+    #[cfg(target_os = "linux")]
+    // 页面里的 window.ipc 由我们自己注入：wry 的 GTK 路径在这套 WebKitGTK
+    // (2.52) 上注册的 script message handler 收不到消息，换成 hengipc 通道。
+    let builder = WebViewBuilder::new().with_initialization_script(
+        "window.ipc = { postMessage: function (s) { try { window.webkit.messageHandlers.hengipc.postMessage(String(s)); } catch (e) {} } };",
+    );
+    #[cfg(not(target_os = "linux"))]
+    let builder = WebViewBuilder::new().with_html(HTML);
+    // Linux/GTK：窗口必须先 realize（有 GdkWindow）再建 WebView，否则
+    // webview 挂不上去、页面永远不加载（表现就是空白）。
+    #[cfg(target_os = "linux")]
+    window.set_visible(true);
+    let builder = builder
         .with_on_page_load_handler(move |event, _url| {
             if matches!(event, wry::PageLoadEvent::Finished) {
-                let _ = load_proxy.send_event(UserEvent::Eval(app_js.clone()));
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = load_proxy.send_event(UserEvent::Eval(app_js.clone()));
+                }
+                let _ = &load_proxy;
             }
-        })
-        .with_ipc_handler(move |req| {
-            let body = req.body().to_string();
-            handle_ipc(&body, &ipc_user, ipc_shared.as_deref(), &ipc_proxy);
-        })
-        .build(&window)?;
-
+        });
+    // macOS 用 wry 自带 IPC；Linux 的 wry IPC 在这套 WebKitGTK 上不通，
+    // 见下面的 install_ipc_bridge（自有 hengipc 通道）
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.with_ipc_handler(move |req| {
+        let body = req.body().to_string();
+        handle_ipc(&body, &ipc_user, ipc_shared.as_deref(), &ipc_proxy);
+    });
+    #[cfg(target_os = "linux")]
+    let _ = (&ipc_proxy, &ipc_user, &ipc_shared);
+    #[cfg(target_os = "linux")]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window.default_vbox().expect("窗口没有 default_vbox");
+        let wv = builder.build_gtk(vbox)?;
+        // 先注册消息通道，再加载页面（否则首屏的 state.load 会丢）
+        install_ipc_bridge(&wv, ipc_proxy.clone(), ipc_user.clone(), ipc_shared.clone());
+        {
+            use webkit2gtk::WebViewExt;
+            use wry::WebViewExtUnix;
+            wv.webview().load_uri(&url);
+        }
+        wv
+    };
+    #[cfg(not(target_os = "linux"))]
+    let webview = builder.build(&window)?;
     let keepalive: u64 = std::env::var("HENG_SETTINGS_KEEPALIVE")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(60);
     let mut deadline: Option<Instant> = None;
+
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = match deadline {
@@ -127,10 +246,29 @@ fn main() -> wry::Result<()> {
         };
         match event {
             // AppKit 启动完成后才能稳定设图标（早于 Init 会被 LaunchServices 覆盖）
-            Event::NewEvents(StartCause::Init) => set_dock_icon(),
+            Event::NewEvents(StartCause::Init) => {
+                set_dock_icon();
+                // Linux/GTK：wry 自动铺满依赖 gtk size-allocate，实测 webview 停在
+                // 1×1（整窗只剩白底）。显式设一次 bounds，并跟着 Resized 更新。
+                #[cfg(target_os = "linux")]
+                set_webview_bounds(&webview, &window);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                #[cfg(target_os = "linux")]
+                set_webview_bounds(&webview, &window);
+            }
+            // 窗口在 Init 时还没 realize，bounds 会被丢弃：每轮都补一次，
+            // 尺寸没变时 wry 内部会短路，开销可忽略。
+            Event::MainEventsCleared => {
+                #[cfg(target_os = "linux")]
+                    set_webview_bounds(&webview, &window);
+            }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
-                    remove_socket(&user);
+                    cleanup(&user);
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -139,7 +277,7 @@ fn main() -> wry::Result<()> {
                 ..
             } => {
                 if keepalive == 0 {
-                    remove_socket(&user);
+                    cleanup(&user);
                     *control_flow = ControlFlow::Exit;
                 } else {
                     // 关窗只是隐藏，进程还保活一段：定时任务跟着页面走，不在这里销毁，
@@ -159,6 +297,14 @@ fn main() -> wry::Result<()> {
                 window.set_visible(true);
                 window.set_focus();
                 let _ = webview.evaluate_script("window.__reload && window.__reload()");
+            }
+            Event::UserEvent(UserEvent::ShowPage(p)) => {
+                deadline = None;
+                window.set_visible(true);
+                window.set_focus();
+                let _ = webview.evaluate_script(&format!(
+                    "window.__setPage && window.__setPage(\"{p}\"); window.__reload && window.__reload()"
+                ));
             }
             Event::UserEvent(UserEvent::Eval(js)) => {
                 let _ = webview.evaluate_script(&js);
@@ -297,8 +443,8 @@ fn dispatch(
         "appearance.color" => {
             let key = args.get("key").and_then(|x| x.as_str()).unwrap_or("");
             let hex = args.get("hex").and_then(|x| x.as_str()).unwrap_or("");
-            // 「不填充」只允许用在选中背景（与 core 的 TRANSPARENT_MARK 约定一致）
-            let transparent_ok = hex == "transparent" && key == "hilite_back";
+            // 四项都允许「不填充」（与 core 的 COLOR_ALLOW_TRANSPARENT 一致）
+            let transparent_ok = hex == "transparent";
             if !config::COLOR_KEYS.contains(&key) || !(hex.starts_with('#') || transparent_ok) {
                 return Err(format!("非法颜色项：{key} {hex}"));
             }
@@ -457,24 +603,42 @@ fn open_dir(dir: &Path) {
     let _ = Command::new("xdg-open").arg(dir).spawn();
 }
 
+#[cfg(target_os = "linux")]
+fn cleanup(user: &Path) {
+    remove_socket(user);
+    let mut p = std::env::temp_dir();
+    p.push(format!("heng-settings-{}.html", std::process::id()));
+    let _ = std::fs::remove_file(p);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cleanup(user: &Path) {
+    remove_socket(user);
+}
+
 fn remove_socket(user: &Path) {
     let _ = std::fs::remove_file(user.join(".heng/settings.sock"));
 }
 
 #[cfg(unix)]
-fn notify_existing(user: &Path) -> bool {
+fn notify_existing(user: &Path, page: Option<&str>) -> bool {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     let path = user.join(".heng/settings.sock");
     if let Ok(mut s) = UnixStream::connect(&path) {
-        let _ = s.write_all(b"show\n");
+        // 带页名时让已有实例切页（菜单「关于」走这条）
+        let msg = match page {
+            Some(p) => format!("page:{p}\n"),
+            None => "show\n".to_string(),
+        };
+        let _ = s.write_all(msg.as_bytes());
         return true;
     }
     false
 }
 
 #[cfg(not(unix))]
-fn notify_existing(_user: &Path) -> bool {
+fn notify_existing(_user: &Path, _page: Option<&str>) -> bool {
     false
 }
 
@@ -489,10 +653,16 @@ fn spawn_show_listener(user: &Path, proxy: EventLoopProxy<UserEvent>) {
     let Ok(listener) = UnixListener::bind(&path) else { return };
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let mut buf = [0u8; 32];
+            let mut buf = [0u8; 64];
             let mut c = conn;
-            let _ = c.read(&mut buf);
-            let _ = proxy.send_event(UserEvent::Show);
+            let n = c.read(&mut buf).unwrap_or(0);
+            let msg = String::from_utf8_lossy(&buf[..n]);
+            let msg = msg.trim();
+            let ev = match msg.strip_prefix("page:") {
+                Some(p) if !p.is_empty() => UserEvent::ShowPage(p.to_string()),
+                _ => UserEvent::Show,
+            };
+            let _ = proxy.send_event(ev);
         }
     });
 }

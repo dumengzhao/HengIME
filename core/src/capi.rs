@@ -316,6 +316,84 @@ pub extern "C" fn heng_describe() -> *const c_char {
 
 // ---- 会话 ----
 
+/// 截图文字工具：喂一个按键给独立会话，返回这一轮的结果。
+/// 与 heng_process_key_ex 同一套语义（UI 导航、上屏文本、候选快照）。
+pub(crate) struct ShotTextSnap {
+    pub commit: Option<String>,
+    pub preedit: String,
+    pub cands: Vec<String>,
+    pub hl: i32,
+}
+
+pub(crate) fn shot_text_feed(session: HengSession, keysym: c_int, mask: c_int) -> ShotTextSnap {
+    let mut commit_ptr: *mut c_char = ptr::null_mut();
+    let mut ctx = HengContext::zeroed();
+    ctx.data_size = std::mem::size_of::<HengContext>() as c_int;
+    let _ = heng_process_key_ex(session, keysym, mask, &mut commit_ptr, &mut ctx);
+
+    let commit = if commit_ptr.is_null() {
+        None
+    } else {
+        let s = unsafe { CStr::from_ptr(commit_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        heng_free_string(commit_ptr);
+        Some(s)
+    };
+    let preedit = if ctx.preedit.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(ctx.preedit) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut cands = Vec::new();
+    if !ctx.candidates.is_null() {
+        for i in 0..ctx.candidate_count.max(0) as usize {
+            let p = unsafe { *ctx.candidates.add(i) };
+            if p.is_null() {
+                continue;
+            }
+            cands.push(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+        }
+    }
+    let snap = ShotTextSnap {
+        commit,
+        preedit,
+        cands,
+        hl: ctx.highlighted,
+    };
+    heng_free_context(&mut ctx);
+    snap
+}
+
+/// 截图文字工具：新建一个专用会话（与宿主会话隔离）。
+/// 必须和 watcher 线程的 get_option / 会话遍历串行，否则 librime 会崩
+/// （实测直接调 heng_start_session 时 UI 线程与 watcher 竞争 → SIGSEGV）。
+pub(crate) fn shot_text_start() -> HengSession {
+    let Ok(engine) = engine() else { return 0 };
+    let _gate = crate::sync::SESSION_GATE.lock().unwrap();
+    let _op = crate::global::OP_LOCK.lock().unwrap();
+    let Ok(session) = engine.create_session() else {
+        return 0;
+    };
+    let rime_id = session.into_raw();
+    let app = "heng-shot-text".to_string();
+    let handle = SESSIONS.insert(rime_id, Some(app.clone()));
+    crate::global::apply_session_initial_state(engine, rime_id, Some(&app));
+    handle
+}
+
+/// 结束截图文字工具用过的会话（同样要持锁，避免与 watcher 竞争）
+pub(crate) fn shot_text_end(session: HengSession) {
+    if session == 0 {
+        return;
+    }
+    let Ok(engine) = engine() else { return };
+    let _op = crate::global::OP_LOCK.lock().unwrap();
+    SESSIONS.remove(engine, session);
+}
+
 /// 打开会话。app_id 仅用于登记（M0 不做按应用配置），成功返回会话句柄，0 失败。
 ///
 /// v11：全程持 `sync::SESSION_GATE`。librime 的 sync 会 `CleanupAllSessions`
@@ -1174,6 +1252,77 @@ pub extern "C" fn heng_shot_editor_active() -> c_int {
 pub extern "C" fn heng_shot_editor_key(code: c_int) -> c_int {
     ffi_guard!(HENG_FALSE, {
         crate::ui::ui_shot_editor_key(code);
+        HENG_TRUE
+    })
+}
+
+/// 取字请求（core → 外壳）：参数 = 选区 PNG 临时文件路径（外壳识别完调 heng_ocr_result）。
+pub type OcrHandler = extern "C" fn(ctx: *mut core::ffi::c_void, png_path: *const c_char);
+static OCR_HANDLER: std::sync::Mutex<Option<(OcrHandler, usize)>> =
+    std::sync::Mutex::new(None);
+
+/// 通用文本动作（core → 外壳）：action 20 = 复制文本到剪贴板。
+pub type TextHandler =
+    extern "C" fn(ctx: *mut core::ffi::c_void, action: c_int, text: *const c_char);
+static TEXT_HANDLER: std::sync::Mutex<Option<(TextHandler, usize)>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn fire_ocr_request(path: &str) {
+    let cb = match OCR_HANDLER.lock() {
+        Ok(g) => *g,
+        Err(_) => None,
+    };
+    if let Some((f, ctx)) = cb {
+        if let Ok(c) = CString::new(path) {
+            f(ctx as *mut core::ffi::c_void, c.as_ptr());
+        }
+    }
+}
+
+pub(crate) fn fire_copy_text(text: &str) {
+    let cb = match TEXT_HANDLER.lock() {
+        Ok(g) => *g,
+        Err(_) => None,
+    };
+    if let Some((f, ctx)) = cb {
+        if let Ok(c) = CString::new(text) {
+            f(ctx as *mut core::ffi::c_void, 20, c.as_ptr());
+        }
+    }
+}
+
+/// 注册取字请求回调（v16）。传 NULL 注销。
+#[no_mangle]
+pub extern "C" fn heng_set_ocr_handler(cb: Option<OcrHandler>, ctx: *mut core::ffi::c_void) {
+    if let Ok(mut g) = OCR_HANDLER.lock() {
+        *g = cb.map(|f| (f, ctx as usize));
+    }
+}
+
+/// 注册文本动作回调（v16）：action 20 = 复制文本。
+#[no_mangle]
+pub extern "C" fn heng_set_text_handler(cb: Option<TextHandler>, ctx: *mut core::ffi::c_void) {
+    if let Ok(mut g) = TEXT_HANDLER.lock() {
+        *g = cb.map(|f| (f, ctx as usize));
+    }
+}
+
+/// 取字结果回填（v16，外壳 → core）：json 或 err 二选一，另一个传 NULL。
+#[no_mangle]
+pub extern "C" fn heng_ocr_result(json: *const c_char, err: *const c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        let read = |p: *const c_char| -> Option<String> {
+            if p.is_null() {
+                return None;
+            }
+            unsafe { CStr::from_ptr(p) }
+                .to_str()
+                .ok()
+                .map(|s| s.to_string())
+        };
+        let j = read(json);
+        let e = read(err);
+        crate::ui::ui_ocr_result(j, e);
         HENG_TRUE
     })
 }
@@ -2300,6 +2449,22 @@ unsafe fn cstr_to_string(p: *const c_char) -> Option<String> {
 /// mask 的 keyup 检查由调用方负责：ibus RELEASE_MASK（weasel 的 bit14 经
 /// expand_ibus_modifier 映到 bit30，fcitx5 原生 bit30）下必须放行，否则
 /// 一次按键 = keydown+keyup 两次导航（跳两格）/ 两次选中。
+/// 在拼音串里把光标左右挪一格（rime-ice 把 has_menu 下的 ←/→ 绑成了 Up/Down，
+/// 交给 librime 只会动高亮/翻页，永远移不到光标，所以自己调 caret API）。
+/// 返回 true 表示这次按键被这里消费。
+fn nav_caret(engine: &crate::engine::Engine, rime_id: crate::engine::RimeSessionId, delta: i32) -> bool {
+    let Ok(snapshot) = engine.get_context(rime_id) else {
+        return false;
+    };
+    let end = snapshot.preedit.len();
+    let pos = engine.get_caret_pos(rime_id).unwrap_or(0);
+    let next = (pos as i32 + delta).clamp(0, end as i32) as usize;
+    if next != pos {
+        let _ = engine.set_caret_pos(rime_id, next);
+    }
+    true
+}
+
 fn ui_nav_key(
     engine: &crate::engine::Engine,
     rime_id: crate::engine::RimeSessionId,
@@ -2401,8 +2566,12 @@ fn ui_nav_key(
                     }
                     XK_RIGHT => {
                         if caret_mid {
-                            // 拼音光标还没回到末尾：先让它回末尾，不消费，
-                            // 交给 librime 的 editor 移光标
+                            // 光标停在音节中间：自己往右挪一格。
+                            // 不能「不消费、交给 librime」——rime-ice 把 has_menu 下的
+                            // Right 绑成了 Down（default.yaml），放行只会移高亮/翻页，
+                            // 光标永远回不到末尾。
+                            nav_caret(&engine, rime_id, 1);
+                            ui_nav = true;
                         } else if hl >= bar_last {
                             // 末词再 → = 直接展开面板（不经过图标焦点）
                             crate::ui::ui_toggle();
@@ -2416,8 +2585,13 @@ fn ui_nav_key(
                         if hl > 0 {
                             crate::ui::ui_move_hl(-1);
                             ui_nav = true;
+                        } else {
+                            // 首词再 ←：回到拼音串里移光标（同样不能放行给 librime，
+                            // rime-ice 把它绑成了 Up）。光标已在最前就吞掉，
+                            // 免得翻走候选。
+                            nav_caret(&engine, rime_id, -1);
+                            ui_nav = true;
                         }
-                        // 首词再 ←：不消费，交给 librime 把拼音光标左移
                     }
                     0x20 | XK_RETURN => {
                         // 内联同步选词（横条锚定菜单第一页，高亮序号
@@ -2443,6 +2617,13 @@ fn ui_nav_key(
                     }
                     _ => {}
                 }
+            }
+        } else if has_menu {
+            // 没有横条（CLI/HTTP/测试）：←/→ 仍然是在拼音串里移光标
+            match keysym {
+                XK_LEFT => ui_nav = nav_caret(&engine, rime_id, -1),
+                XK_RIGHT => ui_nav = nav_caret(&engine, rime_id, 1),
+                _ => {}
             }
         }
     }

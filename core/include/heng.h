@@ -378,6 +378,17 @@ HENG_API int heng_shot_editor_key(int code);
 typedef void (*heng_shot_handler_fn)(void* ctx, const char* png_path, int action);
 HENG_API void heng_set_shot_handler(heng_shot_handler_fn cb, void* ctx);
 
+/* 截图取字（v16）。core 把选区 PNG 临时文件交给外壳识别（外壳 dlopen
+ * libheng_ocr.so，模型见 HENG_OCR_DIR），识别完用 heng_ocr_result 送回。 */
+typedef void (*heng_ocr_handler_fn)(void* ctx, const char* png_path);
+HENG_API void heng_set_ocr_handler(heng_ocr_handler_fn cb, void* ctx);
+/* json = {"lines":[{"text":...}]}；err = 失败原因；另一个传 NULL。 */
+HENG_API int heng_ocr_result(const char* json, const char* err);
+
+/* 文本动作（v16，core → 外壳）：action 20 = 复制到剪贴板。 */
+typedef void (*heng_text_handler_fn)(void* ctx, int action, const char* text);
+HENG_API void heng_set_text_handler(heng_text_handler_fn cb, void* ctx);
+
 /* 关闭设置窗口（v9）。 */
 HENG_API int heng_settings_hide(void);
 

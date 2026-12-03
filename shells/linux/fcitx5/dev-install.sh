@@ -24,6 +24,25 @@ cp build-dev/libhengdev.so ~/.local/lib/fcitx5-dev/
 cp conf-dev/addon.conf ~/.local/share/fcitx5/addon/hengdev.conf
 cp conf-dev/im.conf ~/.local/share/fcitx5/inputmethod/hengdev.conf
 
+# 截图取字：推理库（独立 workspace）+ 模型。模型与 macOS 共用同一份
+# （platforms/macos/data/ocr），装到 ~/.local/share/heng/ocr 供外壳 dlopen 后加载。
+echo "构建取字引擎（ocr/，首次较慢）..."
+(cd "$REPO_ROOT/ocr" && cargo build --release >/dev/null)
+cp "$REPO_ROOT/ocr/target/release/libheng_ocr.so" ~/.local/lib/fcitx5-dev/
+mkdir -p ~/.local/share/heng/ocr
+cp "$REPO_ROOT"/platforms/macos/data/ocr/det.onnx \
+   "$REPO_ROOT"/platforms/macos/data/ocr/rec.onnx \
+   "$REPO_ROOT"/platforms/macos/data/ocr/keys.txt \
+   ~/.local/share/heng/ocr/
+
+# HTML 设置助手（独立 workspace，wry + 内嵌 HTML）；插件按 ~/.local/bin 查找
+echo "构建设置助手（settings-app/，首次较慢）..."
+(cd "$REPO_ROOT/settings-app" && cargo build --release >/dev/null)
+mkdir -p ~/.local/bin
+# 正在运行的助手会占住文件（ETXTBSY），先写临时名再原子替换
+cp "$REPO_ROOT/settings-app/target/release/heng-settings" ~/.local/bin/heng-settings.new
+mv -f ~/.local/bin/heng-settings.new ~/.local/bin/heng-settings
+
 pkill -x fcitx5 2>/dev/null || true
 sleep 2
 if [ -x ./start-fcitx5.sh ]; then ./start-fcitx5.sh; else fcitx5 -d 2>/tmp/fcitx5-heng.log; fi

@@ -31,8 +31,20 @@ fcitx5 -r -d
 4. 若窗口没出现而弹出了旧式设置窗：说明助手没找到，检查
    `ls -l ~/.local/bin/heng-settings`，或显式设 `HENG_SETTINGS_APP`。
 
-## 尚未验证的点
+## 本机验证（Ubuntu 24.04，GNOME Wayland + XWayland，WebKitGTK 2.52）
 
-- X11 下助手是普通 GTK 窗、core 候选窗是 override-redirect 自绘窗：
-  层级/焦点、`--page` 定位、与输入法的焦点抢占都还没在真机跑过。
-- Wayland 会话下同上（tao 走 Wayland 后端，位置/置顶行为可能不同）。
+- 托盘「设置」→ 弹出独立窗口（约 988×702，居中），默认停在「个人中心」，
+  账号/同步状态、词库数量都来自 `.heng/state.json` 的真实数据
+- 侧栏切页、`--page about` 落到「关于」（已有实例时走 socket 的 `page:about`，不新开进程）
+- 设置项写回：切「半角标点模式」后 `user/.heng/cmd` → core 应用 → `state.json` 的
+  `ascii_punct` 变 true，页面同时提示「已切到半角标点」
+
+## Linux 特有的适配（都已在代码里）
+
+启动时强制 `GDK_BACKEND=x11`、清 `WAYLAND_DISPLAY`，并关掉 WebKit 的合成/DMABUF 渲染；
+WebView 挂 tao 的 `default_vbox`；页面落成临时文件用 `file://` 加载（`load_html` 在这套环境里加载不出来），
+脚本插在 `</body>` 前等 `DOMContentLoaded` 再跑。
+
+wry 0.58 的 GTK IPC 在 WebKitGTK 2.52 上收不到消息（JS 侧 postMessage 不报错，Rust 侧不触发），
+所以助手自己在 `UserContentManager` 上注册 `hengipc` 通道，并用初始化脚本把 `window.ipc` 指向它；
+回包仍用 wry 的 `evaluate_script` 调 `window.__reply(id, payload)`。

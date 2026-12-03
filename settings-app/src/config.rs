@@ -8,9 +8,24 @@ use serde_yaml::{Mapping, Value};
 pub const PATCH_DEFAULT: &str = "default.custom.yaml";
 pub const PATCH_WEASEL: &str = "weasel.custom.yaml";
 
-/// 配色四项，与 core 的 COLOR_KEYS 对应
-pub const COLOR_KEYS: [&str; 4] = ["back", "hilite_back", "hilite_text", "text"];
-pub const COLOR_LABELS: [&str; 4] = ["候选背景", "选中背景", "选中文字", "候选文字"];
+/// 配色四项，必须与 core 的 COLOR_KEYS 完全一致（core/src/ui.rs）。
+/// 键名是写进 weasel.custom.yaml 的 style/heng_<key>，写错就两边各说各话：
+/// 设置页显示不出当前颜色，改色也不生效（曾经就是 back/text 对不上）。
+pub const COLOR_KEYS: [&str; 4] = ["container_back", "hilite_back", "hilite_text", "cand_text"];
+pub const COLOR_LABELS: [&str; 4] = [
+    "主预览容器背景色",
+    "选中区域背景色",
+    "选中区域字体色",
+    "候选词字体色",
+];
+/// 未自定义时的实际生效色（与 core 的 COLOR_DEFAULTS 同值）
+pub const COLOR_DEFAULTS: [&str; 4] = ["#f7f8fa", "#2164f1", "#ffffff", "#1f2328"];
+
+/// "#rgb" / "#rrggbb" 且都是十六进制
+fn is_hex_color(s: &str) -> bool {
+    let b = s.strip_prefix('#').unwrap_or("");
+    matches!(b.len(), 3 | 6) && b.chars().all(|c| c.is_ascii_hexdigit())
+}
 
 // 快捷键预设与 bindings 组装放在 heng-dict，core 与这里共用（以前各写一份，漂移过）
 pub use heng_dict::key_bindings::{
@@ -33,8 +48,11 @@ pub struct SchemaRow {
 pub struct AppearanceRow {
     pub inline: bool,
     pub font: i64,
+    /// 四项的实际生效色（"#rrggbb" 或 "transparent"）
     pub colors: Vec<String>,
     pub labels: Vec<String>,
+    /// 四项的配置键名（前端回写时原样带回，避免再硬编码一份）
+    pub keys: Vec<String>,
     /// 默认文字粗细 / 选中文字粗细（400 常规、500 中黑、600 半粗、700 加粗）
     pub weight_text: i64,
     pub weight_hilite: i64,
@@ -231,21 +249,29 @@ impl Config {
     // ---------- 外观 ----------
 
     pub fn appearance(&self) -> AppearanceRow {
+        // 默认值要和 core 的实际默认一致：Linux 版 core 读不到就按「内嵌关」处理
+        // （字母区由候选窗自己画），macOS 默认开。默认值写反会让开关显示「已开启」
+        // 而实际是关的。
+        let inline_default = cfg!(target_os = "macos");
         let inline = self
             .get_path(PATCH_WEASEL, "style/inline_preedit")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(inline_default);
         let font = self
             .get_path(PATCH_WEASEL, "style/font_point_size")
             .and_then(|v| v.as_i64())
             .unwrap_or(16)
             .clamp(14, 20);
+        // 返回「实际生效色」：有合法自定义值就用，否则回落到默认色。
+        // 这样色块画出来的就是候选窗正在用的颜色，而不是一片灰。
         let colors = COLOR_KEYS
             .iter()
-            .map(|k| {
+            .zip(COLOR_DEFAULTS.iter())
+            .map(|(k, def)| {
                 self.get_path(PATCH_WEASEL, &format!("style/heng_{k}"))
-                    .and_then(|v| v.as_str().map(|s| s.to_string()))
-                    .unwrap_or_default()
+                    .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|v| v == "transparent" || is_hex_color(v))
+                    .unwrap_or_else(|| (*def).to_string())
             })
             .collect();
         let weight = |key: &str, def: i64| -> i64 {
@@ -259,6 +285,7 @@ impl Config {
             font,
             colors,
             labels: COLOR_LABELS.iter().map(|s| s.to_string()).collect(),
+            keys: COLOR_KEYS.iter().map(|s| s.to_string()).collect(),
             weight_text: weight("weight", 400),
             weight_hilite: weight("hilite_weight", 600),
         }
@@ -285,9 +312,9 @@ impl Config {
         if !COLOR_KEYS.contains(&key) {
             return Err(format!("未知颜色项：{key}"));
         }
-        // 允许字面量 transparent（仅选中背景），其余必须是 #rrggbb
-        let transparent_ok = hex == "transparent" && key == "hilite_back";
-        if !hex.starts_with('#') && !transparent_ok {
+        // 与 core 的 COLOR_ALLOW_TRANSPARENT 一致：四项都允许「不填充」
+        let transparent_ok = hex == "transparent";
+        if !is_hex_color(hex) && !transparent_ok {
             return Err(format!("非法颜色：{hex}"));
         }
         self.set_path(PATCH_WEASEL, &format!("style/heng_{key}"), Value::from(hex))
@@ -295,8 +322,18 @@ impl Config {
 
     // ---------- 标点 ----------
 
+    /// 半角标点是否开启：以输入法进程回写的运行时状态为准（每秒刷新），
+    /// 它没在跑时回落到 core 的持久化记忆 heng_options.yaml。
+    /// 以前读的是 default.custom.yaml 根上的 ascii_punct —— 没有任何一处会写那个键。
     pub fn ascii_punct(&self) -> bool {
-        self.get_path(PATCH_DEFAULT, "ascii_punct")
+        if let Ok(t) = std::fs::read_to_string(self.user.join(".heng/state.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                if let Some(b) = v.get("ascii_punct").and_then(|x| x.as_bool()) {
+                    return b;
+                }
+            }
+        }
+        self.get_path("heng_options.yaml", "options/ascii_punct")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     }
@@ -358,24 +395,54 @@ mod tests {
     }
 
     #[test]
-    fn color_accepts_transparent_only_for_hilite_back() {
+    fn color_keys_match_core_and_show_effective_colors() {
         let user = tmp("color");
         let cfg = Config::new(&user, None);
 
+        // 键名必须和 core/src/ui.rs 的 COLOR_KEYS 一致，否则改了不生效、
+        // 页面也读不到当前颜色（曾经写成 back / text）。
+        assert_eq!(COLOR_KEYS, ["container_back", "hilite_back", "hilite_text", "cand_text"]);
+
+        // 什么都没配时，页面要显示 core 实际在用的默认色，而不是空
+        let a = cfg.appearance();
+        assert_eq!(a.colors, COLOR_DEFAULTS.to_vec());
+        assert_eq!(a.keys, COLOR_KEYS.map(|k| k.to_string()).to_vec());
+
+        // 自定义值生效并被读回；四项都允许「不填充」
         assert!(cfg.set_color("hilite_back", "transparent").is_ok());
-        assert_eq!(
-            cfg.appearance().colors[1], "transparent",
-            "选中背景应保存为 transparent"
-        );
+        assert!(cfg.set_color("cand_text", "#123456").is_ok());
+        assert!(cfg.set_color("container_back", "transparent").is_ok());
+        let a = cfg.appearance();
+        assert_eq!(a.colors[0], "transparent");
+        assert_eq!(a.colors[1], "transparent");
+        assert_eq!(a.colors[3], "#123456");
 
-        assert!(cfg.set_color("hilite_back", "#112233").is_ok());
-        assert_eq!(cfg.appearance().colors[1], "#112233");
+        // 落盘用的是 style/heng_<key>（core 的读法）
+        let raw = std::fs::read_to_string(user.join(PATCH_WEASEL)).unwrap();
+        assert!(raw.contains("heng_cand_text"), "写错键名：\n{raw}");
+        assert!(raw.contains("#123456"), "颜色没写进去：\n{raw}");
 
-        // 其它项不允许 transparent，非法值一律拒绝
-        assert!(cfg.set_color("back", "transparent").is_err());
-        assert!(cfg.set_color("back", "red").is_err());
+        // 非法值 / 未知键一律拒绝
+        assert!(cfg.set_color("cand_text", "red").is_err());
+        assert!(cfg.set_color("back", "#ffffff").is_err());
         assert!(cfg.set_color("unknown", "#ffffff").is_err());
     }
+    #[test]
+    fn ascii_punct_follows_runtime_then_persisted_options() {
+        let user = tmp("punct");
+        let cfg = Config::new(&user, None);
+        assert!(!cfg.ascii_punct(), "默认应是全角标点");
+
+        // core 没在跑时：读它的持久化记忆
+        std::fs::write(user.join("heng_options.yaml"), "# x\noptions:\n  ascii_punct: true\n").unwrap();
+        assert!(cfg.ascii_punct(), "应跟随 heng_options.yaml");
+
+        // 运行时状态优先（每秒回写，含会话内切换）
+        std::fs::create_dir_all(user.join(".heng")).unwrap();
+        std::fs::write(user.join(".heng/state.json"), "{\"ascii_punct\":false}").unwrap();
+        assert!(!cfg.ascii_punct(), "运行时状态应覆盖持久化值");
+    }
+
     #[test]
     fn writes_patch_root_and_reads_legacy_without_it() {
         let user = tmp("patchroot");

@@ -565,6 +565,9 @@ fn run_cmds(eng: &Engine) {
                     let _guard = OP_LOCK.lock().unwrap();
                     let _ = eng.set_option(id, name, on);
                 }
+                // 记进 heng_options.yaml：设置页改的选项要和快捷键路径（heng_set_option）
+                // 一样跨重启保留；没有活跃会话时也要记，新会话建起来才会按它初始化。
+                record_option_change(eng, name, on);
             }
             // 助手改完 weasel.custom.yaml 的配色/粗细 → 让 UI 重读
             "theme" => crate::ui::ui_theme_reload(),
@@ -580,9 +583,13 @@ fn run_cmds(eng: &Engine) {
                 }
                 "backup" => backup_userdb(eng.user_data_dir()),
                 "open-install" => {
-                    if let Ok(exe) = std::env::current_exe() {
-                        if let Some(dir) = exe.parent() {
-                            open_path(dir);
+                    // 外壳知道「程序目录」是哪（Linux 是插件所在目录，dladdr 求得）；
+                    // 直接开 current_exe 只会打开 /usr/bin。没注册外壳时再退回可执行文件同级。
+                    if !crate::ui::fire_service(crate::ui::SERVICE_OPEN_INSTALL) {
+                        if let Ok(exe) = std::env::current_exe() {
+                            if let Some(dir) = exe.parent() {
+                                open_path(dir);
+                            }
                         }
                     }
                 }
@@ -670,7 +677,18 @@ fn write_state(eng: &Engine) {
                 eng.get_option(id, "full_shape").unwrap_or(false),
                 eng.get_option(id, "ascii_mode").unwrap_or(false),
             ),
-            None => (false, false, false, false),
+            // 没有活跃会话时（比如刚开机、还没点进任何输入框）用持久化记忆，
+            // 否则设置页会显示成「全角」而实际新会话会按半角起来。
+            None => {
+                let store = PERSISTED_OPTIONS.lock().unwrap();
+                let get = |k: &str| store.get(k).copied().unwrap_or(false);
+                (
+                    get("ascii_punct"),
+                    get("traditionalization") || get("simplification"),
+                    get("full_shape"),
+                    get("ascii_mode"),
+                )
+            }
         }
     };
 

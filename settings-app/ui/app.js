@@ -726,7 +726,8 @@ function pkRefresh() {
 function openPicker(i) {
   const a = S.appearance;
   PK.index = i;
-  PK.key = ["back", "hilite_back", "hilite_text", "text"][i];
+  // 键名由后端给（core 的 COLOR_KEYS），前端不再自己写一份
+  PK.key = (a.keys || ["container_back", "hilite_back", "hilite_text", "cand_text"])[i];
   const cur = a.colors[i];
   PK.transparent = cur === "transparent";
   let rgb = parseHex(cur || "#ffffff") || [255, 255, 255];
@@ -738,8 +739,8 @@ function openPicker(i) {
   document.getElementById("pk-title").textContent = (a.labels[i] || PK.key);
   const wrap = document.getElementById("pk-nofill-wrap");
   const box = document.getElementById("pk-nofill");
-  // 仅「选中背景」允许不填充（与 Slint 版一致）
-  const allow = i === 1;
+  // 四项都允许「不填充」（与 core 的 COLOR_ALLOW_TRANSPARENT 一致）
+  const allow = true;
   wrap.classList.toggle("hidden", !allow);
   box.checked = PK.transparent;
   document.getElementById("picker").classList.add("show");
