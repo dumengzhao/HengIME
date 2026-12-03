@@ -311,11 +311,15 @@ if [ -n "$DEV_PDF_BG" ]; then
   fi
   PDF_TMP="$ASIDE/rime-dev.$$.pdf"
   if [ -x "$PDF_GEN" ]; then
-    "$PDF_GEN" "$PDF_TMP" "$DEV_PDF_BG"
+    "$PDF_GEN" "$PDF_TMP" "$DEV_PDF_BG" \
+      && put_in_bundle "$PDF_TMP" "$STAGING/Contents/Resources/rime.pdf" \
+      && echo "  rime.pdf ok ($DEV_PDF_BG)"
   else
-    HENG_BG="$DEV_PDF_BG" "$PY" "$(dirname "$0")/gen-rime-pdf.py" "$PDF_TMP"
+    # 绝不能退回 gen-rime-pdf.py：它生成的是不带镂空的实心色块，
+    # 菜单栏 template 渲染后就是「白方块」（2026-12-03 踩过）。
+    # 宁可保留包里的旧图标，也不要用坏图标覆盖。
+    echo "  ❌ 缺 tools/gen-rime-pdf.m 或编译失败：保留现有 rime.pdf（不要退回 .py）"
   fi
-  put_in_bundle "$PDF_TMP" "$STAGING/Contents/Resources/rime.pdf" && echo "  rime.pdf ok ($DEV_PDF_BG)"
 fi
 
 # 重签必须带 entitlements：Xcode 原产物含 disable-library-validation，

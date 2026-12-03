@@ -150,7 +150,20 @@ def main():
     print("== 6. 让会话重新加载输入源列表 ==")
     sh("killall cfprefsd")
     sh("killall TextInputMenuAgent")
+
+    # 再让输入法自己注册/启用一次：TIS 的会话内视图在登录时建立，
+    # killall 只重启了 plist 的守护进程，不一定重建 TIS 的列表。
+    app = os.path.join(
+        HOME, "Library/Input Methods/SquirrelDev.app/Contents/MacOS/Squirrel")
+    if os.path.exists(app):
+        sh(f'"{app}" --register-input-source')
+        sh(f'"{app}" --enable-input-source Hans')
+        print("  已重新注册/启用 Hans")
+
     print("done. 现在去 系统设置 → 键盘 → 输入法，应能看到「衡Dev」")
+    print("     若菜单栏仍不显示：注销或重启系统。")
+    print("     会话内的输入源列表是登录时建立的，写回 plist + 重启 cfprefsd 不够；")
+    print("     （2026-12-03 实测：脚本写回后 TIS 已 enabled，但菜单一直没有，重启才好）")
     return 0
 
 

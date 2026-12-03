@@ -31,6 +31,9 @@ final class TextResultController {
   private let btnSave = NSButton(title: "保存", target: nil, action: nil)
   private let btnRetry = NSButton(title: "重新识别", target: nil, action: nil)
   private let btnClose = NSButton(title: "关闭", target: nil, action: nil)
+  /// 识别中的转圈 + 文案（与 Linux 版同一节奏）
+  private let spinner = DotSpinnerView(frame: .zero)
+  private let waitLabel = NSTextField(labelWithString: "识别中…")
 
   private let pad: CGFloat = 12
   private let toolbarH: CGFloat = 34
@@ -100,6 +103,12 @@ final class TextResultController {
     statusLabel.textColor = NSColor(white: 0.62, alpha: 1)
     statusLabel.alignment = .center
     content.addSubview(statusLabel)
+
+    waitLabel.font = NSFont.systemFont(ofSize: 12)
+    waitLabel.textColor = NSColor(white: 0.62, alpha: 1)
+    waitLabel.alignment = .left
+    content.addSubview(spinner)
+    content.addSubview(waitLabel)
   }
 
   // MARK: 布局
@@ -127,6 +136,14 @@ final class TextResultController {
     scroll.frame = textFrame
     textView.frame.size.width = scroll.contentSize.width
     statusLabel.frame = textFrame
+
+    // 等待态：转圈 + 文案作为一组在文字区居中（与 Linux 版布局一致）
+    let groupW: CGFloat = 88
+    let groupH: CGFloat = 20
+    let gx = textFrame.midX - groupW / 2
+    let gy = textFrame.midY - groupH / 2
+    spinner.frame = NSRect(x: gx, y: gy, width: groupH, height: groupH)
+    waitLabel.frame = NSRect(x: gx + 26, y: gy, width: groupW - 26, height: groupH)
   }
 
   /// 等比缩放并在预览区内居中：最长的那条边填满
@@ -159,8 +176,8 @@ final class TextResultController {
     imageView.image = image
     textView.string = ""
     scroll.isHidden = true
-    statusLabel.stringValue = "识别中…"
-    statusLabel.isHidden = false
+    statusLabel.isHidden = true
+    startWaiting()
     btnCopy.isEnabled = false
     btnRetry.isEnabled = true
     applyLayout()
@@ -180,14 +197,28 @@ final class TextResultController {
     guard let data = pngData else { return }
     textView.string = ""
     scroll.isHidden = true
-    statusLabel.stringValue = "识别中…"
-    statusLabel.isHidden = false
+    statusLabel.isHidden = true
+    startWaiting()
     btnCopy.isEnabled = false
     btnRetry.isEnabled = false
     recognize(data)
   }
 
+  private func startWaiting() {
+    spinner.isHidden = false
+    waitLabel.isHidden = false
+    spinner.start()
+  }
+
+  private func stopWaiting() {
+    spinner.stop()
+    spinner.isHidden = true
+    waitLabel.isHidden = true
+  }
+
   private func apply(lines: [OCRLine]?) {
+    // 先停转圈：面板可能在识别期间已被关掉（下面的 guard 会直接 return）
+    stopWaiting()
     guard panel.isVisible else { return }
     let text = (lines ?? []).map { $0.text }.joined(separator: "\n")
     if text.isEmpty {
@@ -244,6 +275,74 @@ final class TextResultController {
   }
 
   @objc func close() {
+    stopWaiting()
     panel.orderOut(nil)
   }
 }
+
+/// 8 点转圈：节奏与 Linux 版（Slint）一致——90ms 走一格、顺时针逐点变暗。
+/// 用 CALayer 而不是 NSProgressIndicator，保证两端口径相同（20×20、4px 圆点）。
+final class DotSpinnerView: NSView {
+  private var dotLayers: [CALayer] = []
+  private var timer: Timer?
+  private var phase = 0
+
+  /// 与 Linux 版同一组坐标（按左上角记，2px 半径）
+  private static let positions: [(CGFloat, CGFloat)] = [
+    (8, 1), (13, 3), (15, 8), (13, 13), (8, 15), (3, 13), (1, 8), (3, 3),
+  ]
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    for _ in 0..<8 {
+      let d = CALayer()
+      d.backgroundColor = NSColor(white: 0.9, alpha: 1).cgColor
+      d.cornerRadius = 2
+      d.frame = CGRect(x: 0, y: 0, width: 4, height: 4)
+      layer?.addSublayer(d)
+      dotLayers.append(d)
+    }
+    isHidden = true
+    layoutDots()
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) 未使用") }
+
+  override func layout() {
+    super.layout()
+    layoutDots()
+  }
+
+  private func layoutDots() {
+    for (i, d) in dotLayers.enumerated() {
+      let (x, y) = Self.positions[i]
+      // CALayer 原点在左下，Linux 那组坐标按左上算 → 翻一下 y
+      d.frame = CGRect(x: x, y: bounds.height - y - 4, width: 4, height: 4)
+    }
+  }
+
+  func start() {
+    guard timer == nil else { return }
+    phase = 0
+    update()
+    timer = Timer.scheduledTimer(withTimeInterval: 0.09, repeats: true) { [weak self] _ in
+      guard let self else { return }
+      self.phase = (self.phase + 1) % 8
+      self.update()
+    }
+  }
+
+  func stop() {
+    timer?.invalidate()
+    timer = nil
+  }
+
+  private func update() {
+    for (i, d) in dotLayers.enumerated() {
+      let k = (phase - i + 8) % 8
+      d.opacity = Float(1.0 - Double(k) * 0.12)
+    }
+  }
+}
+
