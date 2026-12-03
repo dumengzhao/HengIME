@@ -2969,6 +2969,42 @@ index e826d06..4cc6cfc 100644
  
   public:
    ServerImpl();
+diff --git a/WeaselServer/WeaselServer.cpp b/WeaselServer/WeaselServer.cpp
+index b4cf8b2..3e3b6ab 100644
+--- a/WeaselServer/WeaselServer.cpp
++++ b/WeaselServer/WeaselServer.cpp
+@@ -14,6 +14,7 @@
+ #include <ShellScalingApi.h>
+ #include <WinUser.h>
+ #include <memory>
++#include <string>
+ #include <atlstr.h>
+ #pragma comment(lib, "Shcore.lib")
+ CAppModule _Module;
+@@ -35,8 +36,8 @@ int WINAPI _tWinMain(HINSTANCE hInstance,
+   }
+   SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+ 
+-  // 防止服务进程开启输入法
+-  ImmDisableIME(-1);
++  // 服务进程不再整进程禁用 IME：区域截图的文字注释框要能用输入法打字。
++  // 覆盖窗之外的窗口（消息窗、托盘菜单）没有输入焦点，候选窗不会平白弹出。
+ 
+   WCHAR user_name[20] = {0};
+   DWORD size = _countof(user_name);
+@@ -62,6 +63,12 @@ int WINAPI _tWinMain(HINSTANCE hInstance,
+   hRes = _Module.Init(NULL, hInstance);
+   ATLASSERT(SUCCEEDED(hRes));
+ 
++  // 服务进程整进程禁用输入法：本进程是输入法服务端（librime 在这里），TSF 一旦
++  // 被注入进来，宿主的取词请求会阻塞在「向自己进程要候选」的管道请求上，主线程
++  // 回不到消息泵，整个进程停摆。截图文字注释因此不经 TSF，由覆盖窗直接驱动
++  // core 会话（见 WeaselServerApp.cpp 的文字编辑一节）。
++  ImmDisableIME(-1);
++
+   if (!wcscmp(L"/userdir", lpstrCmdLine)) {
+     CreateDirectory(WeaselUserDataPath().c_str(), NULL);
+     WeaselServerApp::explore(WeaselUserDataPath());
 diff --git a/WeaselServer/WeaselServer.rc b/WeaselServer/WeaselServer.rc
 index 53fcadd..02e2dc3 100644
 --- a/WeaselServer/WeaselServer.rc
@@ -3806,14 +3842,16 @@ index 8b6b571..0c962ee 100644
        <GenerateDebugInformation>false</GenerateDebugInformation>
        <SubSystem>Windows</SubSystem>
 diff --git a/WeaselServer/WeaselServerApp.cpp b/WeaselServer/WeaselServerApp.cpp
-index 6696b98..b951292 100644
+index 6696b98..b80a7b3 100644
 --- a/WeaselServer/WeaselServerApp.cpp
 +++ b/WeaselServer/WeaselServerApp.cpp
-@@ -1,6 +1,23 @@
- #include "stdafx.h"
+@@ -1,6 +1,27 @@
+-#include "stdafx.h"
++﻿#include "stdafx.h"
  #include "WeaselServerApp.h"
 +#include <atomic>
  #include <filesystem>
++#include <mutex>
 +#include <string>
 +#include <thread>
 +#include <vector>
@@ -3822,7 +3860,10 @@ index 6696b98..b951292 100644
 +// 区域截图用：GDI+ 只用来编码 PNG（剪贴板走 CF_DIB），msimg32 提供 AlphaBlend。
 +#include <cstdio>
 +#include <windowsx.h>  // GET_X_LPARAM
++#include <imm.h>       // 组合串宽度：IME 组字期间也要把框撑开
++#include <shlobj.h>    // SHGetSpecialFolderPathW：桌面可能被重定向到 OneDrive
 +#include <gdiplus.h>
++#include <math.h>
 +#pragma comment(lib, "gdiplus.lib")
 +#pragma comment(lib, "msimg32.lib")
 +
@@ -3833,7 +3874,7 @@ index 6696b98..b951292 100644
  
  WeaselServerApp::WeaselServerApp()
      : m_handler(std::make_unique<RimeWithWeaselHandler>(&m_ui)),
-@@ -10,6 +27,109 @@ WeaselServerApp::WeaselServerApp()
+@@ -10,6 +31,109 @@ WeaselServerApp::WeaselServerApp()
    SetupMenuHandlers();
  }
  
@@ -3943,7 +3984,7 @@ index 6696b98..b951292 100644
  WeaselServerApp::~WeaselServerApp() {}
  
  int WeaselServerApp::Run() {
-@@ -36,8 +156,26 @@ int WeaselServerApp::Run() {
+@@ -36,8 +160,26 @@ int WeaselServerApp::Run() {
    m_server.SetTrayRefreshCallback([this]() { tray_icon.ApplyRefresh(); });
    tray_icon.RequestRefresh();
  
@@ -3970,55 +4011,249 @@ index 6696b98..b951292 100644
    tray_icon.DisableRefresh();
    m_handler->Finalize();
    m_ui.Destroy();
-@@ -47,32 +185,581 @@ int WeaselServerApp::Run() {
+@@ -47,32 +189,4389 @@ int WeaselServerApp::Run() {
    return ret;
  }
  
 +// ---------------------------------------------------------------------------
 +// 区域截图
 +//
-+// 与 macOS 外壳的 ScreenshotOverlay 对应：先冻结整屏，再盖一层覆盖窗，拖选后
-+// 松开即完成，图像同时进剪贴板与桌面（衡截图-<年月日-时分秒>.png）。
++// 与 macOS 外壳的 ScreenshotOverlay 对应：先冻结整屏，再盖一层覆盖窗，拖出选区
++// 后可继续调整（8 个把手缩放 / 整体平移），回车或双击确认，Esc / 右键 / ✕ 取消，
++// 3 分钟看门狗兜底。图像同时进剪贴板与桌面（衡截图-<年月日-时分秒>.png）。
 +// 由外壳持有而不进 core：交互工具与输入引擎无关，mac 侧同样在外壳实现。
 +// 托盘图标与语言栏状态项两份菜单都把命令投回本进程，故只有这一份实现。
 +// ---------------------------------------------------------------------------
 +namespace shot {
 +
-+/// 一次截图从开始到关闭期间的全部资源。整屏位图按物理像素分配，覆盖窗摆在
-+/// 虚拟屏幕矩形上，多屏（含负坐标）一次覆盖。
-+struct Overlay {
-+  HWND hwnd = nullptr;
-+  int vx = 0, vy = 0, vw = 0, vh = 0;
-+  HDC src_dc = nullptr;      // 冻结的桌面
-+  HBITMAP src_bmp = nullptr;
-+  HDC dim_dc = nullptr;      // 压暗版整屏：每帧先铺它，选区再叠原图
-+  HBITMAP dim_bmp = nullptr;
-+  HDC work_dc = nullptr;     // 合成缓冲，避免逐帧重建位图
-+  HBITMAP work_bmp = nullptr;
-+  HFONT font = nullptr;
-+  HBRUSH accent = nullptr;
-+  POINT from{};
-+  POINT to{};
-+  bool dragging = false;
-+  bool has_sel = false;
-+  bool dim_ok = false;   // 压暗层建不出来时直接把原图铺底（功能不受影响）
-+  bool work_ok = false;  // 合成缓冲建不出来时直接画到窗口 DC
-+};
++// ---------------------------------------------------------------------------
++// 基础层：常量、几何工具、状态结构、抓屏 / 编码 / 剪贴板
++//
++// 与 macOS 外壳 ScreenshotOverlay 对应：先冻结整屏，再盖一层覆盖窗。选区可
++// 调整，注释与工具条都在覆盖窗上自绘；输出经合成后进剪贴板与 PNG。
++// 由外壳持有而不进 core：交互工具与输入引擎无关，mac 侧同样在外壳实现。
++// ---------------------------------------------------------------------------
 +
-+static Overlay* g_ov = nullptr;
++struct Overlay;
++/// 收掉文字编辑子进程（沿用 release 里调用，故提前声明）。
++static void text_close(Overlay& ov, HWND parent);
++
 +static const wchar_t* const kClass = L"heng_shot_win";
-+/// GDI+ 的启动令牌，进程存活期内不回收。
++static const UINT_PTR kWatchdog = 1;
++static const DWORD kWatchdogMs = 180000;
++/// GDI+ 启动令牌，进程存活期内不回收。
 +static ULONG_PTR g_gdiplus = 0;
 +/// 主线程上的常驻窗口：覆盖窗必须由有消息循环的线程创建。
 +static HWND g_host = nullptr;
 +static UINT g_msg_open = 0;
++static Overlay* g_ov = nullptr;
++
++static void warn_capture_failed();
 +
 +static int imin(int a, int b) { return a < b ? a : b; }
 +static int imax(int a, int b) { return a > b ? a : b; }
++static int iabs(int v) { return v < 0 ? -v : v; }
++static double dfabs(double x) { return x < 0 ? -x : x; }
++static double dclamp(double v, double lo, double hi) {
++  return v < lo ? lo : (v > hi ? hi : v);
++}
++static int iclamp(int v, int lo, int hi) {
++  return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static bool hit(const RECT& r, const POINT& p) {
++  return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
++}
++static RECT mkrect(int x, int y, int w, int h) {
++  return RECT{x, y, x + w, y + h};
++}
++static RECT inflate(const RECT& r, int d) {
++  return RECT{r.left - d, r.top - d, r.right + d, r.bottom + d};
++}
++static bool empty_rect(const RECT& r) {
++  return r.right <= r.left || r.bottom <= r.top;
++}
++
++/// 窗口所在显示器的 DPI。进程是 PER_MONITOR_DPI_AWARE，GetDpiForWindow 才能
++/// 逐屏给出真实值；老系统上取不到就按 96 处理。
++static int window_dpi(HWND hwnd) {
++  using Fn = UINT(WINAPI*)(HWND);
++  HMODULE u = GetModuleHandleW(L"user32.dll");
++  auto fn = reinterpret_cast<Fn>(u ? GetProcAddress(u, "GetDpiForWindow") : nullptr);
++  UINT dpi = fn ? fn(hwnd) : 96;
++  return (int)(dpi < 96 ? 96 : dpi);
++}
++static int scaled(int px, int dpi) { return MulDiv(px, dpi, 96); }
++
++/// 覆盖窗所属显示器的 DPI。begin() 建窗后写入，layout() 与绘制共用：
++/// layout() 按 96dpi 设计稿算逻辑矩形，返回前统一放大；绘制里的圆角、
++/// 线宽、字号、图标偏移都走 U()/Uf()，两者同一套比例。
++static int g_shot_dpi = 96;
++static int U(int px) { return MulDiv(px, g_shot_dpi, 96); }
++static float Uf(float px) { return px * (float)g_shot_dpi / 96.0f; }
++static int unscale(int px) { return MulDiv(px, 96, g_shot_dpi); }
++static RECT unscale_rect(const RECT& r) {
++  return RECT{unscale(r.left), unscale(r.top), unscale(r.right),
++              unscale(r.bottom)};
++}
++
++/// COLORREF(0x00BBGGRR) → GDI+ Color(ARGB)
++static Gdiplus::Color gdic(COLORREF c, BYTE a = 255) {
++  return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
++}
++static COLORREF hsv_to_rgb(double h, double s, double v) {
++  while (h >= 360.0) h -= 360.0;
++  while (h < 0) h += 360.0;
++  s = dclamp(s, 0, 1);
++  v = dclamp(v, 0, 1);
++  double c = v * s;
++  double hp = h / 60.0;
++  double t = hp - (int)hp;
++  double x = c * (1 - dfabs(t * 2 - 1));
++  double r = 0, g = 0, b = 0;
++  if (hp < 1) { r = c; g = x; }
++  else if (hp < 2) { r = x; g = c; }
++  else if (hp < 3) { g = c; b = x; }
++  else if (hp < 4) { g = x; b = c; }
++  else if (hp < 5) { r = x; b = c; }
++  else { r = c; b = x; }
++  double m = v - c;
++  return RGB((int)((r + m) * 255 + 0.5), (int)((g + m) * 255 + 0.5),
++             (int)((b + m) * 255 + 0.5));
++}
++
++// 11 个预设色，与 mac 侧 presets 一致。
++static const COLORREF kPresets[11] = {
++    RGB(255, 69, 59),  RGB(255, 148, 51), RGB(255, 214, 51),
++    RGB(77, 217, 115), RGB(51, 184, 242), RGB(74, 115, 255),
++    RGB(166, 102, 242), RGB(255, 102, 179), RGB(255, 255, 255),
++    RGB(140, 140, 140), RGB(26, 26, 26),
++};
++static const COLORREF kDefaultColor = RGB(255, 69, 59);
++static const COLORREF kNoFill = 0xFFFFFFFF;
++static const wchar_t* const kToolTips[5] = {L"形状", L"箭头", L"画笔", L"文字", L"马赛克"};
++
++enum class ShotTool : int {
++  Pen = 0, Arrow, Rect, Ellipse, Line, MosaicBrush, MosaicRect, Text
++};
++enum class Primary : int { None = -1, Shape = 0, Arrow = 1, Pen = 2, Text = 3, Mosaic = 4 };
++enum class PaletteTarget : int { Shape = 0, Text = 1, Fill = 2 };
++
++/// 一条注释：几何 + 样式。points 对自由笔是轨迹，其余为 [起点, 终点]。
++struct Annotation {
++  ShotTool tool = ShotTool::Pen;
++  std::vector<POINT> pts;
++  COLORREF color = kDefaultColor;
++  int width = 4;
++  bool filled = false;
++  bool outline = true;
++  int block = 5;
++  bool blur = false;
++  std::wstring text;
++  int font_size = 50;
++  COLORREF fill_color = kNoFill;
++};
++
++struct Overlay {
++  HWND hwnd = nullptr;
++  int vx = 0, vy = 0, vw = 0, vh = 0;
++  int ui = 16;                 // DPI 缩放后的 UI 基准尺寸
++  HDC src_dc = nullptr;        // 冻结的桌面
++  HBITMAP src_bmp = nullptr;
++  HDC dim_dc = nullptr;        // 压暗版整屏
++  HBITMAP dim_bmp = nullptr;
++  HDC work_dc = nullptr;       // 合成缓冲
++  HBITMAP work_bmp = nullptr;
++  HFONT font = nullptr;
++  HFONT font_small = nullptr;
++  HBRUSH white = nullptr;
++
++  // 选区：from/to 为拖动对角点，sel_rect() 规范化后使用。
++  POINT from{}, to{};
++  bool has_sel = false;
++  int mode = 0;                // 0 空闲 / 1 新建拖选 / 2 把手缩放 / 3 平移 / 4 画注释 / 5 拖注释 / 6 滑杆 / 7 取色 / 8 圆角滑杆
++  int handle = -1;
++  POINT drag_start{};
++  RECT origin{};
++  RECT sel_before{};
++  POINT press_at{};
++  bool dragging = false, moved = false;
++
++  // 注释与撤销。快照是整个数组，上限 40（mac 侧同）。
++  std::vector<Annotation> anns;
++  std::vector<std::vector<Annotation>> undo_stack, redo_stack;
++  Annotation draft;
++  bool has_draft = false;
++  int selected_index = -1;
++  int ann_drag_index = -1;
++  POINT ann_drag_start{};
++  std::vector<POINT> ann_drag_origins;
++  bool ann_drag_moved = false;
++
++  // 文字注释的「连点两次进二次编辑」自己判：第一次点击会 SetCapture 起拖动，
++  // 捕获状态下的第二次按下不一定收到系统双击消息，不能只靠 WM_LBUTTONDBLCLK。
++  bool text_click_valid = false;
++  DWORD text_click_ms = 0;
++  POINT text_click{};         // 上一击的位置
++  POINT text_click_anchor{};  // 上一击命中的那条文字注释的左上角
++
++  // 工具与样式状态
++  Primary primary = Primary::None;
++  ShotTool tool = ShotTool::Pen;
++  ShotTool shape_kind = ShotTool::Rect;
++  COLORREF color = kDefaultColor;
++  COLORREF text_color = kDefaultColor;
++  COLORREF fill_color = kNoFill;
++  int line_width = 4;
++  int font_size = 50;
++  int corner_radius = 0;
++  int mosaic_block = 5;
++  int brush_size = 20;
++  bool shape_filled = false;
++  bool mosaic_blur = false;
++  bool mosaic_brush_mode = true;
++  PaletteTarget palette_target = PaletteTarget::Shape;
++  RECT palette_anchor{};
++
++  // 弹层
++  bool show_palette = false;
++  bool show_custom = false;
++  bool show_brush_menu = false;
++  int custom_drag = 0;         // 0 无 / 1 SV / 2 色相
++  double hue = 0, sat = 1, bright = 1;
++
++  // 输入模式：0 无 / 1 宽高面板 / 2 文字注释
++  int input_mode = 0;
++  // 宽高输入自绘：文字由 draw_text 垂直水平居中，键盘由父窗口统一处理。
++  std::wstring size_buf[2];
++  int size_focus = 0;             // 0 宽 / 1 高
++  // 文字注释在覆盖窗里就地编辑，按键走 core 自己的会话（不经过 TSF）。
++  // 详见下方「文字注释：覆盖窗内就地编辑」一节的注释。
++  heng_session_t text_sess = 0;   // 专用会话，0 = 未在编辑
++  std::wstring text_buf;          // 已上屏的文本
++  std::wstring text_comp;         // 组字串（preedit）
++  size_t text_caret = 0;          // 光标在 text_buf 里的字符下标
++  RECT text_edit_rect{};          // 编辑框当前矩形（物理像素）
++  POINT text_anchor{};
++  int editing_index = -1;
++  bool text_shift_down = false;   // Shift 按下未松开
++  bool text_shift_used = false;   // Shift 期间按过别的键（那就不是「点一下切中英」）
++
++  // 鼠标悬停工具按钮时的名字提示（mac setTip / updateTip）。
++  std::wstring tip;
++  RECT tip_anchor{};
++
++  // 窗口级截图：悬停探测到的顶层窗口
++  RECT hover_rect{};
++  bool hover_valid = false;
++  HWND window_id = nullptr;
++
++  // 原生的 EDIT 子类化要用的全局变量在文件后部定义
++  bool dim_ok = false;
++  bool work_ok = false;
++};
 +
 +/// 截图链路的日志（%TEMP%\heng-shot.log，UTF-8）。
-+/// 覆盖窗是全屏置顶窗，出问题时没有任何界面可看，只能落文件；正常路径每次
-+/// 只写两行（开始/结果），不做轮转。与 core 的 heng-ui.log 同一套排查习惯。
 +static void log(const std::wstring& s) {
 +  wchar_t tmp[MAX_PATH] = L"";
 +  if (GetTempPathW(MAX_PATH, tmp) == 0) return;
@@ -4037,7 +4272,6 @@ index 6696b98..b951292 100644
 +  WriteFile(h, utf8.data(), (DWORD)utf8.size(), &wrote, nullptr);
 +  CloseHandle(h);
 +}
-+
 +static void logf(const wchar_t* fmt, ...) {
 +  wchar_t buf[512];
 +  va_list ap;
@@ -4047,7 +4281,6 @@ index 6696b98..b951292 100644
 +  log(buf);
 +}
 +
-+/// GDI+ 只为 PNG 编码启动一次，进程存活期内不关闭（服务本身长驻）。
 +static bool gdiplus_ready() {
 +  static bool started = false;
 +  static bool ok = false;
@@ -4058,7 +4291,6 @@ index 6696b98..b951292 100644
 +  }
 +  return ok;
 +}
-+
 +static bool png_encoder(CLSID* clsid) {
 +  UINT count = 0, bytes = 0;
 +  if (Gdiplus::GetImageEncodersSize(&count, &bytes) != Gdiplus::Ok || bytes == 0)
@@ -4075,7 +4307,6 @@ index 6696b98..b951292 100644
 +  return false;
 +}
 +
-+/// 选区矩形（客户区坐标，已夹进窗口）。起点终点顺序由拖动方向决定。
 +static RECT sel_rect(const Overlay& ov) {
 +  RECT r;
 +  r.left = imax(0, imin(ov.from.x, ov.to.x));
@@ -4086,22 +4317,57 @@ index 6696b98..b951292 100644
 +  if (r.bottom < r.top) r.bottom = r.top;
 +  return r;
 +}
++static POINT handle_center(const RECT& s, int i) {
++  POINT p{};
++  p.x = (i == 0 || i == 3 || i == 5) ? s.left
++      : (i == 2 || i == 4 || i == 7) ? s.right
++                                     : (s.left + s.right) / 2;
++  p.y = (i == 0 || i == 1 || i == 2) ? s.top
++      : (i == 5 || i == 6 || i == 7) ? s.bottom
++                                     : (s.top + s.bottom) / 2;
++  return p;
++}
++static RECT handle_rect(const RECT& s, int i, int half) {
++  POINT c = handle_center(s, i);
++  return RECT{c.x - half, c.y - half, c.x + half, c.y + half};
++}
++static int hit_selection(const Overlay& ov, const POINT& p) {
++  if (!ov.has_sel) return -1;
++  RECT s = sel_rect(ov);
++  if (s.right - s.left < 4 || s.bottom - s.top < 4) return -1;
++  const int half = imax(U(3), ov.ui / 2);
++  for (int i = 0; i < 8; ++i)
++    if (hit(handle_rect(s, i, half), p)) return i;
++  return hit(s, p) ? 8 : -1;
++}
++static RECT close_box(const Overlay& ov) {
++  const int side = ov.ui * 5 / 2;
++  const int margin = ov.ui;
++  return RECT{ov.vw - side - margin, margin, ov.vw - margin, margin + side};
++}
++static bool sel_locked(const Overlay& ov) { return !ov.anns.empty(); }
 +
-+static std::wstring shot_path() {
-+  wchar_t home[MAX_PATH] = L"";
-+  if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH) == 0) home[0] = 0;
-+  std::wstring dir = std::wstring(home);
-+  std::wstring desktop = dir + L"\\Desktop";
-+  if (GetFileAttributesW(desktop.c_str()) != INVALID_FILE_ATTRIBUTES) dir = desktop;
++static std::wstring stamp() {
 +  SYSTEMTIME st{};
 +  GetLocalTime(&st);
-+  wchar_t name[64];
-+  swprintf_s(name, L"\\衡截图-%04d%02d%02d-%02d%02d%02d.png", st.wYear, st.wMonth,
-+             st.wDay, st.wHour, st.wMinute, st.wSecond);
-+  return dir + name;
++  wchar_t b[64];
++  swprintf_s(b, L"%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay,
++             st.wHour, st.wMinute, st.wSecond);
++  return b;
 +}
-+
-+/// 存 PNG。失败只影响文件，不影响剪贴板里已经拿到的图。
++static std::wstring shot_path() {
++  wchar_t desktop[MAX_PATH] = L"";
++  std::wstring dir;
++  if (SHGetSpecialFolderPathW(nullptr, desktop, CSIDL_DESKTOPDIRECTORY, FALSE) &&
++      desktop[0] != 0) {
++    dir = desktop;
++  } else {
++    wchar_t home[MAX_PATH] = L"";
++    if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH) == 0) home[0] = 0;
++    dir = std::wstring(home) + L"\\Desktop";
++  }
++  return dir + L"\\衡截图-" + stamp() + L".png";
++}
 +static bool save_png(HBITMAP bmp, const std::wstring& path) {
 +  if (!gdiplus_ready()) return false;
 +  CLSID clsid{};
@@ -4110,9 +4376,20 @@ index 6696b98..b951292 100644
 +  if (img.GetLastStatus() != Gdiplus::Ok) return false;
 +  return img.Save(path.c_str(), &clsid, nullptr) == Gdiplus::Ok;
 +}
++/// 从 32bpp DIB section 的像素直接构造 GDI+ Bitmap，保留 alpha（FromHBITMAP 会丢）。
++static bool save_png_argb(int w, int h, const BYTE* bits, int stride,
++                          const std::wstring& path) {
++  if (!gdiplus_ready()) return false;
++  CLSID clsid{};
++  if (!png_encoder(&clsid)) return false;
++  Gdiplus::Bitmap img(w, h, stride, PixelFormat32bppARGB,
++                      const_cast<BYTE*>(bits));
++  if (img.GetLastStatus() != Gdiplus::Ok) return false;
++  return img.Save(path.c_str(), &clsid, nullptr) == Gdiplus::Ok;
++}
 +
-+/// 剪贴板放 CF_DIB（24 位、自上而下）。不用 32 位：CF_DIB 的 alpha 通道
-+/// 多数接收方按“预乘且不透明”理解，留着全 0 的 alpha 会被当成透明图。
++/// 剪贴板放 CF_DIB（24 位、自上而下）。CF_DIB 的 alpha 多数接收方按
++/// “预乘且不透明”理解，故用 24 位；带 alpha 的版本另放 CF_DIBV5 与 PNG。
 +static bool copy_dib(HWND owner, HDC dc, HBITMAP bmp, int w, int h) {
 +  BITMAPINFO bi{};
 +  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -4126,28 +4403,19 @@ index 6696b98..b951292 100644
 +  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + pixels);
 +  if (!mem) return false;
 +  void* p = GlobalLock(mem);
-+  if (!p) {
-+    GlobalFree(mem);
-+    return false;
-+  }
++  if (!p) { GlobalFree(mem); return false; }
 +  memcpy(p, &bi.bmiHeader, sizeof(BITMAPINFOHEADER));
 +  const int lines = GetDIBits(dc, bmp, 0, h, (BYTE*)p + sizeof(BITMAPINFOHEADER), &bi,
 +                              DIB_RGB_COLORS);
 +  GlobalUnlock(mem);
-+  if (lines != h) {
-+    GlobalFree(mem);
-+    return false;
-+  }
-+  // 剪贴板可能正被别的程序占着，重试几次再放弃。
++  if (lines != h) { GlobalFree(mem); return false; }
 +  for (int i = 0; i < 5; ++i) {
 +    if (OpenClipboard(owner)) {
 +      EmptyClipboard();
 +      if (!SetClipboardData(CF_DIB, mem)) {
-+        CloseClipboard();
-+        GlobalFree(mem);
-+        return false;
++        CloseClipboard(); GlobalFree(mem); return false;
 +      }
-+      CloseClipboard();  // 所有权已交给系统
++      CloseClipboard();
 +      return true;
 +    }
 +    Sleep(20);
@@ -4155,12 +4423,47 @@ index 6696b98..b951292 100644
 +  GlobalFree(mem);
 +  return false;
 +}
++/// 额外放 32 位带 alpha 的 CF_DIBV5，圆角外才能是透明的。
++static bool copy_dibv5(HWND owner, int w, int h, const BYTE* bits, int stride) {
++  BITMAPV5HEADER bh{};
++  bh.bV5Size = sizeof(BITMAPV5HEADER);
++  bh.bV5Width = w;
++  bh.bV5Height = -h;
++  bh.bV5Planes = 1;
++  bh.bV5BitCount = 32;
++  bh.bV5Compression = BI_BITFIELDS;
++  bh.bV5RedMask = 0x00FF0000;
++  bh.bV5GreenMask = 0x0000FF00;
++  bh.bV5BlueMask = 0x000000FF;
++  bh.bV5AlphaMask = 0xFF000000;
++  bh.bV5CSType = LCS_sRGB;
++  const SIZE_T bytes = (SIZE_T)stride * h;
++  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + bytes);
++  if (!mem) return false;
++  void* p = GlobalLock(mem);
++  if (!p) { GlobalFree(mem); return false; }
++  memcpy(p, &bh, sizeof(BITMAPV5HEADER));
++  memcpy((BYTE*)p + sizeof(BITMAPV5HEADER), bits, bytes);
++  GlobalUnlock(mem);
++  bool ok = false;
++  for (int i = 0; i < 5; ++i) {
++    if (OpenClipboard(owner)) {
++      ok = SetClipboardData(CF_DIBV5, mem) != nullptr;
++      CloseClipboard();
++      break;
++    }
++    Sleep(20);
++  }
++  if (!ok) GlobalFree(mem);
++  return ok;
++}
 +
 +static void release(Overlay* ov) {
 +  if (!ov) return;
++  text_close(*ov, nullptr);
 +  if (ov->font) DeleteObject(ov->font);
-+  if (ov->accent) DeleteObject(ov->accent);
-+  // 先删 DC 再删位图：位图仍被 DC 选中时 DeleteObject 会失败，直接漏掉。
++  if (ov->font_small) DeleteObject(ov->font_small);
++  if (ov->white) DeleteObject(ov->white);
 +  if (ov->work_dc) DeleteDC(ov->work_dc);
 +  if (ov->work_bmp) DeleteObject(ov->work_bmp);
 +  if (ov->dim_dc) DeleteDC(ov->dim_dc);
@@ -4170,46 +4473,2088 @@ index 6696b98..b951292 100644
 +  delete ov;
 +}
 +
-+/// 提示条：深底白字，居中贴顶。位置在客户区里算，多屏也落在主覆盖窗顶上。
-+static void draw_hint(HDC dc, const Overlay& ov) {
-+  const wchar_t* text = L"拖动选择区域，右键或 Esc 取消";
-+  RECT box;
-+  box.left = (ov.vw - 420) / 2;
-+  box.top = 16;
-+  box.right = box.left + 420;
-+  box.bottom = 16 + 28;
-+  HBRUSH bg = CreateSolidBrush(RGB(28, 28, 30));
-+  FillRect(dc, &box, bg);
-+  DeleteObject(bg);
-+  SetBkMode(dc, TRANSPARENT);
-+  SetTextColor(dc, RGB(235, 235, 238));
-+  HGDIOBJ old = SelectObject(dc, ov.font);
-+  DrawTextW(dc, text, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-+  SelectObject(dc, old);
++/// 从一块屏幕 DC 复制一帧到目标 DC。CAPTUREBLT 能把分层窗口一起拍进来，
++/// 部分桌面状态会拒绝，退回 SRCCOPY。
++static bool grab(HDC dst, HDC screen, int w, int h, int vx, int vy,
++                 const wchar_t* tag) {
++  SetLastError(0);
++  BOOL r = BitBlt(dst, 0, 0, w, h, screen, vx, vy, SRCCOPY | CAPTUREBLT);
++  DWORD e = GetLastError();
++  if (!r) {
++    SetLastError(0);
++    r = BitBlt(dst, 0, 0, w, h, screen, vx, vy, SRCCOPY);
++    e = GetLastError();
++  }
++  logf(L"capture: %s ok=%d err=%lu", tag, r ? 1 : 0, e);
++  return r != FALSE;
 +}
 +
-+/// 尺寸标签：贴在选区左上角外侧，放不下就挪到选区内。
-+static void draw_size(HDC dc, const Overlay& ov, const RECT& sel) {
-+  wchar_t label[64];
-+  swprintf_s(label, L"%d × %d", sel.right - sel.left, sel.bottom - sel.top);
-+  RECT box;
-+  box.left = sel.left;
-+  box.top = sel.top >= 26 ? sel.top - 24 : sel.top + 4;
-+  box.right = box.left + 96;
-+  box.bottom = box.top + 22;
-+  if (box.right > ov.vw) box.right = ov.vw;
-+  if (box.right - box.left < 48) {
-+    box.left = imax(0, ov.vw - 96);
-+    box.right = ov.vw;
++/// 抓屏失败时给一个会自己消失的提示。菜单点了完全没反应，和「这项没做出来」
++/// 从界面上分不出来，所以这条失败路径必须可见；4 秒超时避免卡住服务主线程。
++static void warn_capture_failed() {
++  const wchar_t* text =
++      L"当前会话无法获取屏幕内容，截图已取消。\n"
++      L"远程桌面断开、屏幕关闭或锁屏时会出现这种情况。";
++  const UINT flags = MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST;
++  using MsgBoxTimeout = int(WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD);
++  HMODULE user32 = GetModuleHandleW(L"user32.dll");
++  auto fn = reinterpret_cast<MsgBoxTimeout>(
++      user32 ? GetProcAddress(user32, "MessageBoxTimeoutW") : nullptr);
++  if (fn) fn(nullptr, text, L"衡 · 截图", flags, 0, 4000);
++  else MessageBoxW(nullptr, text, L"衡 · 截图", flags);
++}
++
++// ---------------------------------------------------------------------------
++// 图像层：32bpp DIB、马赛克 / 模糊滤镜、注释绘制、圆角合成
++// ---------------------------------------------------------------------------
++
++/// 一块 32bpp top-down DIB section，直接拿像素指针，供滤镜与输出共用。
++struct Dib {
++  HDC dc = nullptr;
++  HBITMAP bmp = nullptr;
++  HGDIOBJ old = nullptr;
++  BYTE* bits = nullptr;
++  int w = 0, h = 0, stride = 0;
++  bool make(HDC ref, int W, int H) {
++    if (W <= 0 || H <= 0) return false;
++    BITMAPINFO bi{};
++    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++    bi.bmiHeader.biWidth = W;
++    bi.bmiHeader.biHeight = -H;
++    bi.bmiHeader.biPlanes = 1;
++    bi.bmiHeader.biBitCount = 32;
++    bi.bmiHeader.biCompression = BI_RGB;
++    void* p = nullptr;
++    bmp = CreateDIBSection(ref, &bi, DIB_RGB_COLORS, &p, nullptr, 0);
++    if (!bmp || !p) { if (bmp) DeleteObject(bmp); bmp = nullptr; return false; }
++    dc = CreateCompatibleDC(ref);
++    if (!dc) { DeleteObject(bmp); bmp = nullptr; return false; }
++    old = SelectObject(dc, bmp);
++    bits = (BYTE*)p;
++    w = W; h = H; stride = W * 4;
++    return true;
 +  }
-+  HBRUSH bg = CreateSolidBrush(RGB(28, 28, 30));
-+  FillRect(dc, &box, bg);
-+  DeleteObject(bg);
-+  SetBkMode(dc, TRANSPARENT);
-+  SetTextColor(dc, RGB(235, 235, 238));
-+  HGDIOBJ old = SelectObject(dc, ov.font);
-+  DrawTextW(dc, label, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
++  void opaque() {
++    for (int y = 0; y < h; ++y) {
++      BYTE* row = bits + (size_t)y * stride;
++      for (int x = 0; x < w; ++x) row[x * 4 + 3] = 255;
++    }
++  }
++  void free() {
++    if (dc) { if (old) SelectObject(dc, old); DeleteDC(dc); }
++    if (bmp) DeleteObject(bmp);
++    dc = nullptr; bmp = nullptr; old = nullptr; bits = nullptr;
++    w = h = stride = 0;
++  }
++};
++
++/// 像素化：每 block×block 取块平均色填回。与 CIPixellate 的观感一致。
++static void pixelate(BYTE* p, int w, int h, int stride, int block) {
++  block = iclamp(block, 1, 64);
++  for (int by = 0; by < h; by += block) {
++    for (int bx = 0; bx < w; bx += block) {
++      const int bw = imin(block, w - bx), bh = imin(block, h - by);
++      long s0 = 0, s1 = 0, s2 = 0;
++      int n = 0;
++      for (int y = by; y < by + bh; ++y) {
++        BYTE* row = p + (size_t)y * stride;
++        for (int x = bx; x < bx + bw; ++x) {
++          s0 += row[x * 4]; s1 += row[x * 4 + 1]; s2 += row[x * 4 + 2]; ++n;
++        }
++      }
++      if (n == 0) continue;
++      const BYTE r0 = (BYTE)(s0 / n), g0 = (BYTE)(s1 / n), b0 = (BYTE)(s2 / n);
++      for (int y = by; y < by + bh; ++y) {
++        BYTE* row = p + (size_t)y * stride;
++        for (int x = bx; x < bx + bw; ++x) {
++          row[x * 4] = r0; row[x * 4 + 1] = g0; row[x * 4 + 2] = b0;
++          row[x * 4 + 3] = 255;
++        }
++      }
++    }
++  }
++}
++/// 三次可分离盒式模糊近似高斯。半径按马赛克块取值，上限 8 控制耗时。
++static void box_blur(BYTE* p, int w, int h, int stride, int r) {
++  r = iclamp(r, 1, 8);
++  std::vector<BYTE> tmp((size_t)stride * h);
++  for (int pass = 0; pass < 3; ++pass) {
++    for (int y = 0; y < h; ++y) {
++      BYTE* row = p + (size_t)y * stride;
++      BYTE* out = tmp.data() + (size_t)y * stride;
++      for (int x = 0; x < w; ++x) {
++        int s0 = 0, s1 = 0, s2 = 0, n = 0;
++        for (int k = -r; k <= r; ++k) {
++          const BYTE* q = row + iclamp(x + k, 0, w - 1) * 4;
++          s0 += q[0]; s1 += q[1]; s2 += q[2]; ++n;
++        }
++        out[x * 4] = (BYTE)(s0 / n); out[x * 4 + 1] = (BYTE)(s1 / n);
++        out[x * 4 + 2] = (BYTE)(s2 / n); out[x * 4 + 3] = 255;
++      }
++    }
++    for (int y = 0; y < h; ++y) {
++      BYTE* row = p + (size_t)y * stride;
++      for (int x = 0; x < w; ++x) {
++        int s0 = 0, s1 = 0, s2 = 0, n = 0;
++        for (int k = -r; k <= r; ++k) {
++          const BYTE* q = tmp.data() + (size_t)iclamp(y + k, 0, h - 1) * stride + x * 4;
++          s0 += q[0]; s1 += q[1]; s2 += q[2]; ++n;
++        }
++        row[x * 4] = (BYTE)(s0 / n); row[x * 4 + 1] = (BYTE)(s1 / n);
++        row[x * 4 + 2] = (BYTE)(s2 / n); row[x * 4 + 3] = 255;
++      }
++    }
++  }
++}
++
++static RECT intersect(const RECT& a, const RECT& b) {
++  RECT r{imax(a.left, b.left), imax(a.top, b.top),
++         imin(a.right, b.right), imin(a.bottom, b.bottom)};
++  if (r.right < r.left) r.right = r.left;
++  if (r.bottom < r.top) r.bottom = r.top;
++  return r;
++}
++static RECT mosaic_bounds(const Annotation& a) {
++  if (a.tool == ShotTool::MosaicBrush) {
++    if (a.pts.empty()) return RECT{};
++    int x0 = a.pts[0].x, x1 = a.pts[0].x, y0 = a.pts[0].y, y1 = a.pts[0].y;
++    for (const auto& p : a.pts) {
++      x0 = imin(x0, p.x); x1 = imax(x1, p.x);
++      y0 = imin(y0, p.y); y1 = imax(y1, p.y);
++    }
++    const int d = a.width / 2;
++    return RECT{x0 - d, y0 - d, x1 + d, y1 + d};
++  }
++  if (a.pts.size() < 2) return RECT{};
++  return RECT{imin(a.pts[0].x, a.pts[1].x), imin(a.pts[0].y, a.pts[1].y),
++              imax(a.pts[0].x, a.pts[1].x), imax(a.pts[0].y, a.pts[1].y)};
++}
++/// 点到线段的距离（mac distanceToSegment）。
++static double dist_to_segment(POINT p, POINT a, POINT b) {
++  const double dx = b.x - a.x, dy = b.y - a.y;
++  const double len2 = dx * dx + dy * dy;
++  if (len2 < 0.0001)
++    return sqrt((double)(p.x - a.x) * (p.x - a.x) +
++                (double)(p.y - a.y) * (p.y - a.y));
++  const double t = dclamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0, 1);
++  const double qx = a.x + t * dx, qy = a.y + t * dy;
++  return sqrt((double)(p.x - qx) * (p.x - qx) +
++              (double)(p.y - qy) * (p.y - qy));
++}
++/// 注释包围盒：描边与箭头头部会溢出，外扩一点更好点中（mac annotationBounds）。
++// 文字注释的包围盒要按实际文字度量（定义在下面的文字编辑一节）。
++static int text_width_px(const std::wstring& s, int font_size);
++static int text_line_px(int font_size);
++static int text_pad();
++
++static RECT annotation_bounds(const Annotation& a) {
++  if (a.tool == ShotTool::Text) {
++    // 宽度按文字实测，不能用 font_size 的倍数估——中文一个字几乎等于字号，
++    // 估出来的盒子只盖住前两个字，后半段的点击会落到空白处。
++    // 左上角与尺寸都和编辑框同口径（pts[0] 是文字左上角，向外扩 pad），
++    // 这样命中盒、填充块、编辑框三者在同一个矩形上。
++    const int p = text_pad();
++    return mkrect(a.pts[0].x - p, a.pts[0].y - p,
++                  imax(40, text_width_px(a.text, a.font_size) + p * 2),
++                  imax(20, text_line_px(a.font_size) + p * 2));
++  }
++  const int pad = imax(a.width, 3) / 2 + U(3);
++  return inflate(mosaic_bounds(a), pad);
++}
++/// 命中一条已提交的注释（后画的优先，自由笔不参与选中，与 mac 侧一致）。
++static int annotation_hit(const Overlay& ov, POINT p) {
++  for (int i = (int)ov.anns.size() - 1; i >= 0; --i) {
++    const Annotation& a = ov.anns[i];
++    const ShotTool t = a.tool;
++    if (t == ShotTool::Pen || t == ShotTool::MosaicBrush) continue;
++    if (t == ShotTool::Line || t == ShotTool::Arrow) {
++      if (a.pts.size() >= 2 &&
++          dist_to_segment(p, a.pts[0], a.pts[1]) <= imax(U(6), a.width))
++        return i;
++    } else if (hit(annotation_bounds(a), p)) {
++      return i;
++    }
++  }
++  return -1;
++}
++
++static bool is_mosaic(ShotTool t) {
++  return t == ShotTool::MosaicBrush || t == ShotTool::MosaicRect;
++}
++
++/// 把一条马赛克注释作用到 target 上。dx/dy 是输出图相对客户区的偏移。
++/// 区域过大时预览跳过（输出阶段仍会处理），避免拖动时卡住。
++static void paint_one_mosaic(HDC target, Overlay& ov, const Annotation& a,
++                             int dx, int dy, bool allow_skip) {
++  RECT area = intersect(mosaic_bounds(a), sel_rect(ov));
++  const int w = area.right - area.left, h = area.bottom - area.top;
++  if (w < 1 || h < 1) return;
++  if (allow_skip && (long long)w * h > 1200000) return;
++  Dib d;
++  if (!d.make(ov.src_dc, w, h)) return;
++  BitBlt(d.dc, 0, 0, w, h, ov.src_dc, area.left, area.top, SRCCOPY);
++  d.opaque();
++  if (a.blur) box_blur(d.bits, w, h, d.stride, a.block);
++  else pixelate(d.bits, w, h, d.stride, a.block);
++
++  HRGN rgn = nullptr;
++  if (a.tool == ShotTool::MosaicRect) {
++    rgn = CreateRectRgn(area.left + dx, area.top + dy,
++                        area.right + dx, area.bottom + dy);
++  } else {
++    rgn = CreateRectRgn(0, 0, 0, 0);
++    const int d2 = imax(4, a.width);
++    for (size_t i = 0; i + 1 < a.pts.size(); ++i) {
++      const POINT s = a.pts[i], e = a.pts[i + 1];
++      const int steps = imax(1, (imax(iabs(e.x - s.x), iabs(e.y - s.y)) + d2 / 2) / (d2 / 2));
++      for (int k = 0; k <= steps; ++k) {
++        const int x = s.x + (e.x - s.x) * k / steps;
++        const int y = s.y + (e.y - s.y) * k / steps;
++        HRGN one = CreateRoundRectRgn(x - d2 / 2 + dx, y - d2 / 2 + dy,
++                                      x + d2 / 2 + dx, y + d2 / 2 + dy, d2, d2);
++        CombineRgn(rgn, rgn, one, RGN_OR);
++        DeleteObject(one);
++      }
++    }
++    if (a.pts.size() == 1) {
++      HRGN one = CreateRoundRectRgn(a.pts[0].x - d2 / 2 + dx,
++                                    a.pts[0].y - d2 / 2 + dy,
++                                    a.pts[0].x + d2 / 2 + dx,
++                                    a.pts[0].y + d2 / 2 + dy, d2, d2);
++      CombineRgn(rgn, rgn, one, RGN_OR);
++      DeleteObject(one);
++    }
++  }
++  {
++    Gdiplus::Graphics g(target);
++    Gdiplus::Region gr(rgn);
++    g.SetClip(&gr);
++    Gdiplus::Bitmap img(w, h, d.stride, PixelFormat32bppARGB, d.bits);
++    g.DrawImage(&img, (Gdiplus::REAL)(area.left + dx),
++                (Gdiplus::REAL)(area.top + dy));
++  }
++  DeleteObject(rgn);
++  d.free();
++}
++
++static void paint_mosaics(HDC target, Overlay& ov, int dx, int dy, bool preview) {
++  for (const auto& a : ov.anns)
++    if (is_mosaic(a.tool)) paint_one_mosaic(target, ov, a, dx, dy, preview);
++  if (ov.has_draft && is_mosaic(ov.draft.tool))
++    paint_one_mosaic(target, ov, ov.draft, dx, dy, preview);
++}
++
++/// 画一条注释。dx/dy 把客户区坐标平移到输出图坐标。
++static void draw_annotation(Gdiplus::Graphics& g, const Annotation& a, int dx, int dy) {
++  using namespace Gdiplus;
++  const Color col = gdic(a.color);
++  Pen pen(col, (REAL)imax(1, a.width));
++  pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
++  pen.SetLineJoin(LineJoinRound);
++  SolidBrush brush(col);
++  auto P = [&](size_t i) {
++    return PointF((REAL)(a.pts[i].x + dx), (REAL)(a.pts[i].y + dy));
++  };
++  if (a.pts.size() < 2) return;
++  switch (a.tool) {
++    case ShotTool::Pen: {
++      std::vector<PointF> ps;
++      for (const auto& q : a.pts)
++        ps.push_back(PointF((REAL)(q.x + dx), (REAL)(q.y + dy)));
++      g.DrawLines(&pen, ps.data(), (INT)ps.size());
++      break;
++    }
++    case ShotTool::Line:
++      g.DrawLine(&pen, P(0), P(1));
++      break;
++    case ShotTool::Arrow: {
++      const PointF s = P(0), e = P(1);
++      const double vx = e.X - s.X, vy = e.Y - s.Y;
++      const double len = sqrt(vx * vx + vy * vy);
++      if (len < 1) break;
++      const double ux = vx / len, uy = vy / len;
++      const double head = imax(10.0, a.width * 4.0);
++      const double shaft = head * 0.55;
++      g.DrawLine(&pen, s.X, s.Y, (Gdiplus::REAL)(e.X - ux * shaft), (Gdiplus::REAL)(e.Y - uy * shaft));
++      const double spread = 3.14159265358979 / 7.0;
++      const double ca = cos(spread), sa = sin(spread);
++      const double tx = e.X + ux * a.width * 0.5, ty = e.Y + uy * a.width * 0.5;
++      GraphicsPath path;
++      path.AddLine((REAL)tx, (REAL)ty,
++                   (REAL)(tx - head * (ux * ca - uy * sa)),
++                   (REAL)(ty - head * (uy * ca + ux * sa)));
++      path.AddLine((REAL)(tx - head * (ux * ca - uy * sa)),
++                   (REAL)(ty - head * (uy * ca + ux * sa)),
++                   (REAL)(tx - head * (ux * ca + uy * sa)),
++                   (REAL)(ty - head * (uy * ca - ux * sa)));
++      path.CloseFigure();
++      g.FillPath(&brush, &path);
++      break;
++    }
++    case ShotTool::Rect:
++    case ShotTool::Ellipse: {
++      const REAL x = (REAL)(imin(a.pts[0].x, a.pts[1].x) + dx);
++      const REAL y = (REAL)(imin(a.pts[0].y, a.pts[1].y) + dy);
++      const REAL w = (REAL)abs(a.pts[1].x - a.pts[0].x);
++      const REAL h = (REAL)abs(a.pts[1].y - a.pts[0].y);
++      if (w <= 1 || h <= 1) break;
++      if (a.filled) {
++        SolidBrush fb(col);
++        if (a.tool == ShotTool::Rect) g.FillRectangle(&fb, x, y, w, h);
++        else g.FillEllipse(&fb, x, y, w, h);
++      }
++      if (a.outline) {
++        if (a.tool == ShotTool::Rect) g.DrawRectangle(&pen, x, y, w, h);
++        else g.DrawEllipse(&pen, x, y, w, h);
++      }
++      break;
++    }
++    case ShotTool::Text: {
++      if (a.text.empty()) break;
++      Font ft(L"Microsoft YaHei UI", (REAL)imax(12, a.font_size),
++              FontStyleRegular, UnitPixel);
++      SolidBrush tb(col);
++      // pts[0] 是文字左上角，用 PointF 起点保持这个语义（RectF 重载会在
++      // 框内再叠一层行距，落点比 pts[0] 低几像素，与编辑态对不上）。
++      const PointF o((REAL)(a.pts[0].x + dx), (REAL)(a.pts[0].y + dy));
++      const REAL p = (REAL)text_pad();
++      if (a.fill_color != kNoFill) {
++        SolidBrush fb(gdic(a.fill_color));
++        g.FillRectangle(&fb, o.X - p, o.Y - p,
++                        (REAL)text_width_px(a.text, a.font_size) + p * 2,
++                        (REAL)text_line_px(a.font_size) + p * 2);
++      }
++      g.DrawString(a.text.c_str(), (INT)a.text.size(), &ft, o, &tb);
++      break;
++    }
++    default:
++      break;
++  }
++}
++
++static void draw_annotations(Gdiplus::Graphics& g, Overlay& ov, int dx, int dy) {
++  for (size_t i = 0; i < ov.anns.size(); ++i) {
++    // 正在编辑的那条由 draw_text_editor 单独画：注释里的文本还是旧内容、
++    // 落点按 pts[0]，编辑态按编辑框内缩，两处同画就是一份旧一份新的重影。
++    if (ov.input_mode == 2 && (int)i == ov.editing_index) continue;
++    const Annotation& a = ov.anns[i];
++    if (is_mosaic(a.tool)) continue;
++    draw_annotation(g, a, dx, dy);
++  }
++  if (ov.has_draft && !is_mosaic(ov.draft.tool))
++    draw_annotation(g, ov.draft, dx, dy);
++}
++
++/// 圆角外擦成透明，同时把 RGB 置白 —— 24 位 CF_DIB 没有 alpha，白底比黑底好。
++static void apply_corner(BYTE* p, int w, int h, int stride, int r) {
++  if (r < 1) return;
++  r = imin(r, imin(w, h) / 2);
++  for (int y = 0; y < h; ++y) {
++    for (int x = 0; x < w; ++x) {
++      int qx = 0, qy = 0;
++      if (x < r) qx = r - x;
++      else if (x >= w - r) qx = x - (w - r - 1);
++      if (y < r) qy = r - y;
++      else if (y >= h - r) qy = y - (h - r - 1);
++      if (qx > 0 && qy > 0 && qx * qx + qy * qy > r * r) {
++        BYTE* q = p + (size_t)y * stride + x * 4;
++        q[0] = 255; q[1] = 255; q[2] = 255; q[3] = 0;
++      }
++    }
++  }
++}
++
++/// 合成最终输出图：底图裁剪 → 马赛克 → 注释 → 圆角。返回 32bpp DIB。
++static bool composite(Overlay& ov, const RECT& sel, Dib& out) {
++  const int w = sel.right - sel.left, h = sel.bottom - sel.top;
++  if (w < 1 || h < 1 || !out.make(ov.src_dc, w, h)) return false;
++  BitBlt(out.dc, 0, 0, w, h, ov.src_dc, sel.left, sel.top, SRCCOPY);
++  out.opaque();
++  paint_mosaics(out.dc, ov, -sel.left, -sel.top, false);
++  {
++    Gdiplus::Graphics g(out.dc);
++    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
++    draw_annotations(g, ov, -sel.left, -sel.top);
++  }
++  if (ov.corner_radius > 0)
++    apply_corner(out.bits, w, h, out.stride, ov.corner_radius);
++  return true;
++}
++
++/// 把 32bpp 输出图转成 24bpp 兼容位图，供 CF_DIB 剪贴板使用。
++static HBITMAP flatten_for_clipboard(Overlay& ov, const Dib& out) {
++  HDC dc = CreateCompatibleDC(ov.src_dc);
++  HBITMAP bmp = dc ? CreateCompatibleBitmap(ov.src_dc, out.w, out.h) : nullptr;
++  if (!dc || !bmp) { if (bmp) DeleteObject(bmp); if (dc) DeleteDC(dc); return nullptr; }
++  HGDIOBJ old = SelectObject(dc, bmp);
++  HBRUSH wh = CreateSolidBrush(RGB(255, 255, 255));
++  RECT r{0, 0, out.w, out.h};
++  FillRect(dc, &r, wh);
++  DeleteObject(wh);
++  BitBlt(dc, 0, 0, out.w, out.h, out.dc, 0, 0, SRCCOPY);
 +  SelectObject(dc, old);
++  DeleteDC(dc);
++  return bmp;
++}
++
++// ---------------------------------------------------------------------------
++// UI 层：布局计算与自绘。所有矩形集中在一处算，命中与绘制共用同一份结果。
++// ---------------------------------------------------------------------------
++
++enum class SbKind : int {
++  None = 0, ShapeRect, ShapeEllipse, ShapeLine, Outline, Filled,
++  TextColor, TextFill, SegMosaic, SegBlur, SegBrush, SegFrame,
++  Slider, Value, Swatch, Arrow, FontSlider, MosaicSlider,
++};
++
++struct UiLayout {
++  RECT pb{}, sb{}, palette{}, custom{}, brush{}, info{}, size_editor{},
++       size_confirm{}, hint{};
++  RECT sv{}, hue_bar{}, chip{};
++  RECT info_size{}, info_slider{}, info_value{};
++  RECT sb_value{};
++  RECT size_w{}, size_h{};
++  RECT tools[5]{}, actions[4]{};
++  RECT items[10]{};
++  SbKind kinds[10]{};
++  int item_count = 0;
++  RECT cells[14]{};
++  int cell_count = 0;
++  RECT brush_dots[3]{};
++  bool has_pb = false, has_sb = false, has_palette = false,
++       has_custom = false, has_brush = false, has_info = false,
++       has_size = false;
++};
++
++static void build_round(Gdiplus::GraphicsPath& p, Gdiplus::REAL x,
++                        Gdiplus::REAL y, Gdiplus::REAL w, Gdiplus::REAL h,
++                        Gdiplus::REAL r) {
++  const Gdiplus::REAL d = r * 2;
++  p.AddArc(x, y, d, d, 180, 90);
++  p.AddArc(x + w - d, y, d, d, 270, 90);
++  p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
++  p.AddArc(x, y + h - d, d, d, 90, 90);
++  p.CloseFigure();
++}
++static void fill_round(Gdiplus::Graphics& g, const RECT& r, int radius,
++                       Gdiplus::Color fill, Gdiplus::Color border) {
++  Gdiplus::GraphicsPath p;
++  build_round(p, (Gdiplus::REAL)r.left, (Gdiplus::REAL)r.top,
++              (Gdiplus::REAL)(r.right - r.left),
++              (Gdiplus::REAL)(r.bottom - r.top), (Gdiplus::REAL)U(radius));
++  Gdiplus::SolidBrush b(fill);
++  g.FillPath(&b, &p);
++  if (border.GetValue() != 0) {
++    Gdiplus::Pen pen(border, Uf(1));
++    g.DrawPath(&pen, &p);
++  }
++}
++static void draw_text(Gdiplus::Graphics& g, const wchar_t* s, const RECT& r,
++                      int size, COLORREF c, bool center = true) {
++  Gdiplus::Font ft(L"Microsoft YaHei UI", (Gdiplus::REAL)U(size),
++                   Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
++  Gdiplus::SolidBrush br(gdic(c));
++  Gdiplus::RectF box((Gdiplus::REAL)r.left, (Gdiplus::REAL)r.top,
++                     (Gdiplus::REAL)(r.right - r.left),
++                     (Gdiplus::REAL)(r.bottom - r.top));
++  Gdiplus::StringFormat sf;
++  sf.SetAlignment(center ? Gdiplus::StringAlignmentCenter
++                         : Gdiplus::StringAlignmentNear);
++  sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
++  g.DrawString(s, -1, &ft, box, &sf, &br);
++}
++static void draw_slider(Gdiplus::Graphics& g, const RECT& r, double ratio,
++                        const RECT* value_rect, int value, bool decimal) {
++  const int cy = (r.top + r.bottom) / 2;
++  Gdiplus::SolidBrush track(Gdiplus::Color(180, 255, 255, 255));
++  g.FillRectangle(&track, (Gdiplus::REAL)r.left, (Gdiplus::REAL)(cy - U(1)),
++                  (Gdiplus::REAL)(r.right - r.left), Uf(2.0f));
++  Gdiplus::SolidBrush knob(Gdiplus::Color(255, 255, 255, 255));
++  const double t = dclamp(ratio, 0, 1);
++  const Gdiplus::REAL cx =
++      (Gdiplus::REAL)(r.left + U(5) + t * (r.right - r.left - U(10)));
++  const int kr = U(5);
++  g.FillEllipse(&knob, (Gdiplus::REAL)(cx - kr), (Gdiplus::REAL)(cy - kr),
++                Uf(10.0f), Uf(10.0f));
++  if (value_rect) {
++    wchar_t b[32];
++    if (decimal) swprintf_s(b, L"%.1f", (double)value / 10.0);
++    else swprintf_s(b, L"%d", value);
++    draw_text(g, b, *value_rect, 11, RGB(235, 235, 238));
++  }
++}
++static void draw_toggle(Gdiplus::Graphics& g, const RECT& r, bool on,
++                        bool filled) {
++  const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
++  Gdiplus::RectF b((Gdiplus::REAL)(cx - U(6)), (Gdiplus::REAL)(cy - U(6)),
++                   Uf(12.0f), Uf(12.0f));
++  if (on) {
++    Gdiplus::SolidBrush sel(Gdiplus::Color(90, 255, 255, 255));
++    Gdiplus::GraphicsPath p;
++    build_round(p, (Gdiplus::REAL)r.left, (Gdiplus::REAL)(r.top + U(1)),
++                (Gdiplus::REAL)(r.right - r.left),
++                (Gdiplus::REAL)(r.bottom - r.top - U(2)), U(5));
++    g.FillPath(&sel, &p);
++  }
++  Gdiplus::Pen pen(Gdiplus::Color(235, 235, 235, 238), Uf(1.4f));
++  if (filled) {
++    Gdiplus::SolidBrush br(Gdiplus::Color(235, 235, 235, 238));
++    g.FillRectangle(&br, b);
++  } else {
++    g.DrawRectangle(&pen, b);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// 图标：mac 侧由 1024×1024 SVG 路径直接转换，Windows 侧复用同一份路径数据，
++// 在 Gdiplus::GraphicsPath 上等比映射填充；两端坐标系同为 y 轴向下。
++// ---------------------------------------------------------------------------
++struct GlyphSeg {
++  char op;              // M / L / C / Z
++  float v[6];           // M,L: x,y；C: cp1x,cp1y,cp2x,cp2y,x,y
++};
++
++static const GlyphSeg kArrowGlyph[] = {
++  {'M', {768, 256, 0, 0, 0, 0}},
++  {'L', {353.984f, 256, 0, 0, 0, 0}},
++  {'C', {345.397f, 256.317f, 337.061f, 253.075f, 330.944f, 247.04f}},
++  {'C', {324.909f, 240.923f, 321.667f, 232.587f, 321.984f, 224}},
++  {'C', {321.984f, 214.656f, 324.992f, 206.976f, 330.944f, 200.96f}},
++  {'C', {337.061f, 194.925f, 345.397f, 191.683f, 353.984f, 192}},
++  {'L', {800, 192, 0, 0, 0, 0}},
++  {'C', {809.344f, 192, 817.024f, 195.008f, 823.04f, 200.96f}},
++  {'C', {828.992f, 206.976f, 832, 214.656f, 832, 224}},
++  {'L', {832, 672, 0, 0, 0, 0}},
++  {'C', {832.317f, 680.587f, 829.075f, 688.923f, 823.04f, 695.04f}},
++  {'C', {816.923f, 701.075f, 808.587f, 704.317f, 800, 704}},
++  {'C', {791.413f, 704.317f, 783.077f, 701.075f, 776.96f, 695.04f}},
++  {'C', {770.925f, 688.923f, 767.683f, 680.587f, 768, 672}},
++  {'L', {768, 256, 0, 0, 0, 0}},
++  {'Z', {0, 0, 0, 0, 0, 0}},
++  {'M', {776.96f, 200.96f, 0, 0, 0, 0}},
++  {'C', {783.212f, 195.137f, 791.457f, 191.931f, 800, 192}},
++  {'C', {808.474f, 191.924f, 816.603f, 195.351f, 822.464f, 201.472f}},
++  {'C', {828.624f, 207.337f, 832.077f, 215.494f, 832, 224}},
++  {'C', {832.069f, 232.543f, 828.863f, 240.788f, 823.04f, 247.04f}},
++  {'L', {279.04f, 791.04f, 0, 0, 0, 0}},
++  {'C', {272.788f, 796.863f, 264.543f, 800.069f, 256, 800}},
++  {'C', {247.494f, 800.077f, 239.337f, 796.624f, 233.472f, 790.464f}},
++  {'C', {227.351f, 784.603f, 223.924f, 776.474f, 224, 768}},
++  {'C', {224, 759.36f, 227.008f, 751.68f, 232.96f, 744.96f}},
++  {'L', {776.96f, 200.96f, 0, 0, 0, 0}},
++  {'Z', {0, 0, 0, 0, 0, 0}},
++};
++
++static const GlyphSeg kPenGlyph[] = {
++  {'M', {951.021f, 210.291f, 0, 0, 0, 0}},
++  {'L', {763.818f, 20.5923f, 0, 0, 0, 0}},
++  {'C', {736.362f, -6.86411f, 691.433f, -6.86411f, 663.977f, 20.5923f}},
++  {'L', {531.687f, 155.378f, 0, 0, 0, 0}},
++  {'C', {529.191f, 157.874f, 529.191f, 157.874f, 529.191f, 160.371f}},
++  {'L', {172.257f, 522.296f, 0, 0, 0, 0}},
++  {'C', {169.761f, 524.792f, 164.769f, 529.784f, 164.769f, 534.776f}},
++  {'L', {52.4473f, 884.222f, 0, 0, 0, 0}},
++  {'C', {49.9512f, 896.702f, 52.4473f, 909.182f, 59.9354f, 916.67f}},
++  {'C', {67.4235f, 924.158f, 79.9037f, 929.151f, 92.3839f, 924.158f}},
++  {'L', {446.821f, 816.829f, 0, 0, 0, 0}},
++  {'L', {461.798f, 809.341f, 0, 0, 0, 0}},
++  {'L', {821.227f, 442.423f, 0, 0, 0, 0}},
++  {'C', {823.723f, 439.927f, 823.723f, 439.927f, 823.723f, 437.431f}},
++  {'L', {953.517f, 307.637f, 0, 0, 0, 0}},
++  {'C', {965.998f, 295.157f, 973.486f, 277.684f, 973.486f, 257.716f}},
++  {'C', {973.486f, 240.244f, 965.998f, 222.771f, 951.021f, 210.291f}},
++  {'Z', {0, 0, 0, 0, 0, 0}},
++  {'M', {297.059f, 714.491f, 0, 0, 0, 0}},
++  {'L', {379.428f, 714.491f, 0, 0, 0, 0}},
++  {'L', {394.405f, 769.404f, 0, 0, 0, 0}},
++  {'L', {132.321f, 846.781f, 0, 0, 0, 0}},
++  {'L', {217.186f, 584.697f, 0, 0, 0, 0}},
++  {'L', {264.611f, 594.681f, 0, 0, 0, 0}},
++  {'L', {264.611f, 679.547f, 0, 0, 0, 0}},
++  {'C', {264.611f, 687.035f, 267.107f, 697.019f, 274.595f, 702.011f}},
++  {'C', {279.587f, 709.499f, 287.075f, 714.491f, 297.059f, 714.491f}},
++  {'Z', {0, 0, 0, 0, 0, 0}},
++  {'M', {259.618f, 527.288f, 0, 0, 0, 0}},
++  {'L', {559.143f, 225.268f, 0, 0, 0, 0}},
++  {'L', {753.834f, 422.455f, 0, 0, 0, 0}},
++  {'L', {451.813f, 729.467f, 0, 0, 0, 0}},
++  {'L', {429.349f, 649.594f, 0, 0, 0, 0}},
++  {'L', {329.508f, 649.594f, 0, 0, 0, 0}},
++  {'L', {329.508f, 547.257f, 0, 0, 0, 0}},
++  {'L', {259.618f, 527.288f, 0, 0, 0, 0}},
++  {'Z', {0, 0, 0, 0, 0, 0}},
++  {'M', {908.589f, 260.212f, 0, 0, 0, 0}},
++  {'C', {908.589f, 262.708f, 908.589f, 262.708f, 906.093f, 265.204f}},
++  {'L', {796.267f, 375.03f, 0, 0, 0, 0}},
++  {'L', {601.576f, 177.843f, 0, 0, 0, 0}},
++  {'L', {711.402f, 65.521f, 0, 0, 0, 0}},
++  {'C', {713.898f, 63.025f, 716.394f, 63.025f, 718.89f, 65.521f}},
++  {'L', {906.093f, 255.22f, 0, 0, 0, 0}},
++  {'C', {906.093f, 257.716f, 908.589f, 257.716f, 908.589f, 260.212f}},
++  {'Z', {0, 0, 0, 0, 0, 0}},
++  {'M', {49.9512f, 949.119f, 0, 0, 0, 0}},
++  {'L', {973.486f, 949.119f, 0, 0, 0, 0}},
++  {'L', {973.486f, 1024, 0, 0, 0, 0}},
++  {'L', {49.9512f, 1024, 0, 0, 0, 0}},
++  {'L', {49.9512f, 949.119f, 0, 0, 0, 0}},
++  {'Z', {0, 0, 0, 0, 0, 0}},
++};
++
++static const GlyphSeg kUndoGlyph[] = {
++  {'M', {352.65f, 354, 0, 0, 0, 0}},
++  {'L', {473.99f, 475.34f, 0, 0, 0, 0}},
++  {'C', {485.706f, 487.056f, 485.706f, 506.05f, 473.99f, 517.767f}},
++  {'C', {462.274f, 529.482f, 443.28f, 529.482f, 431.563f, 517.767f}},
++  {'L', {256.201f, 342.404f, 0, 0, 0, 0}},
++  {'C', {243.704f, 329.907f, 243.704f, 309.646f, 256.201f, 297.149f}},
++  {'L', {431.563f, 121.787f, 0, 0, 0, 0}},
++  {'C', {443.279f, 110.071f, 462.274f, 110.071f, 473.99f, 121.787f}},
++  {'C', {485.706f, 133.503f, 485.706f, 152.497f, 473.99f, 164.213f}},
++  {'L', {344.203f, 294, 0, 0, 0, 0}},
++  {'L', {687, 294, 0, 0, 0, 0}},
++  {'C', {826.176f, 294, 939, 406.824f, 939, 546}},
++  {'C', {939, 685.176f, 826.176f, 798, 687, 798}},
++  {'L', {115, 798, 0, 0, 0, 0}},
++  {'C', {98.431f, 798, 85, 784.569f, 85, 768}},
++  {'C', {85, 751.431f, 98.431f, 738, 115, 738}},
++  {'L', {687, 738, 0, 0, 0, 0}},
++  {'C', {793.039f, 738, 879, 652.039f, 879, 546}},
++  {'C', {879, 439.961f, 793.039f, 354, 687, 354}},
++  {'L', {352.65f, 354, 0, 0, 0, 0}},
++  {'Z', {0, 0, 0, 0, 0, 0}},
++};
++
++#define GLYPH_N(a) (sizeof(a) / sizeof((a)[0]))
++
++/// 路径的近似包围盒（含曲线控制点，与 NSBezierPath.bounds 足够接近）。
++static void glyph_bounds(const GlyphSeg* seg, size_t n, Gdiplus::RectF& b) {
++  float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
++  auto acc = [&](float x, float y) {
++    if (x < x0) x0 = x;
++    if (y < y0) y0 = y;
++    if (x > x1) x1 = x;
++    if (y > y1) y1 = y;
++  };
++  for (size_t i = 0; i < n; ++i) {
++    const GlyphSeg& s = seg[i];
++    if (s.op == 'Z') continue;
++    acc(s.v[0], s.v[1]);
++    if (s.op == 'C') { acc(s.v[2], s.v[3]); acc(s.v[4], s.v[5]); }
++  }
++  b = Gdiplus::RectF(x0, y0, x1 - x0, y1 - y0);
++}
++
++/// 把 1024 坐标系下的路径等比放进 rect 并填充，与 mac fillGlyph() 一致。
++static void fill_glyph(Gdiplus::Graphics& g, const GlyphSeg* seg, size_t n,
++                       const RECT& r, Gdiplus::Color color) {
++  Gdiplus::RectF b;
++  glyph_bounds(seg, n, b);
++  if (b.Width <= 0 || b.Height <= 0) return;
++  const float rw = (float)(r.right - r.left), rh = (float)(r.bottom - r.top);
++  const float s = (rw / b.Width < rh / b.Height) ? rw / b.Width : rh / b.Height;
++  const float ox = (float)(r.left + r.right) / 2 - s * (b.X + b.Width / 2);
++  const float oy = (float)(r.top + r.bottom) / 2 - s * (b.Y + b.Height / 2);
++  auto X = [&](float v) { return ox + s * v; };
++  auto Y = [&](float v) { return oy + s * v; };
++  Gdiplus::GraphicsPath p(Gdiplus::FillModeWinding);
++  Gdiplus::PointF cur(0, 0);
++  for (size_t i = 0; i < n; ++i) {
++    const GlyphSeg& q = seg[i];
++    if (q.op == 'M') {
++      p.StartFigure();
++      cur = Gdiplus::PointF(X(q.v[0]), Y(q.v[1]));
++    } else if (q.op == 'L') {
++      Gdiplus::PointF e(X(q.v[0]), Y(q.v[1]));
++      p.AddLine(cur, e); cur = e;
++    } else if (q.op == 'C') {
++      Gdiplus::PointF e(X(q.v[4]), Y(q.v[5]));
++      p.AddBezier(cur, Gdiplus::PointF(X(q.v[0]), Y(q.v[1])),
++                  Gdiplus::PointF(X(q.v[2]), Y(q.v[3])), e);
++      cur = e;
++    } else if (q.op == 'Z') {
++      p.CloseFigure();
++    }
++  }
++  Gdiplus::SolidBrush br(color);
++  g.FillPath(&br, &p);
++}
++
++static RECT inset(const RECT& r, int dx, int dy) {
++  return RECT{r.left + dx, r.top + dy, r.right - dx, r.bottom - dy};
++}
++static void round_cap(Gdiplus::Pen& pen) {
++  pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound,
++                 Gdiplus::DashCapRound);
++}
++
++/// 一级工具条 5 个工具图标。
++static void draw_tool_icon(Gdiplus::Graphics& g, const RECT& r, int i) {
++  const Gdiplus::Color white(240, 235, 235, 238);
++  Gdiplus::Pen pen(white, Uf(1.6f));
++  round_cap(pen);
++  Gdiplus::SolidBrush br(white);
++  const Gdiplus::REAL cx = (Gdiplus::REAL)(r.left + r.right) / 2;
++  const Gdiplus::REAL cy = (Gdiplus::REAL)(r.top + r.bottom) / 2;
++  switch (i) {
++    case 0: {  // 形状：圆角方框 + 圆
++      Gdiplus::GraphicsPath sq;
++      build_round(sq, cx - Uf(7.0f), cy - Uf(6.0f),
++                  Uf(10.0f), Uf(9.0f), Uf(1.5f));
++      g.DrawPath(&pen, &sq);
++      g.DrawEllipse(&pen, cx - Uf(1.0f), cy - Uf(1.0f),
++                    Uf(8.0f), Uf(8.0f));
++      break;
++    }
++    case 1:  // 箭头（SVG）
++      fill_glyph(g, kArrowGlyph, GLYPH_N(kArrowGlyph),
++                 inset(r, U(7), U(8)), white);
++      break;
++    case 2:  // 画笔（SVG）
++      fill_glyph(g, kPenGlyph, GLYPH_N(kPenGlyph),
++                 inset(r, U(7), U(7)), white);
++      break;
++    case 3: {  // 文字：A 形线稿（mac 用左下原点，这里的 y 相对中心取反）
++      pen.SetLineJoin(Gdiplus::LineJoinRound);
++      g.DrawLine(&pen, cx - Uf(6.0f), cy + Uf(6.5f), cx, cy - Uf(6.5f));
++      g.DrawLine(&pen, cx, cy - Uf(6.5f), cx + Uf(6.0f), cy + Uf(6.5f));
++      g.DrawLine(&pen, cx - Uf(3.1f), cy + Uf(1.0f),
++                 cx + Uf(3.1f), cy + Uf(1.0f));
++      break;
++    }
++    default: {  // 马赛克：3×3 棋盘
++      for (int yy = 0; yy < 3; ++yy)
++        for (int xx = 0; xx < 3; ++xx)
++          if ((xx + yy) % 2 == 0)
++            g.FillRectangle(&br, cx - Uf(6.0f) + xx * Uf(4.0f),
++                            cy - Uf(6.0f) + yy * Uf(4.0f),
++                            Uf(4.0f), Uf(4.0f));
++      break;
++    }
++  }
++}
++static void draw_action_icon(Gdiplus::Graphics& g, const RECT& r, int i) {
++  const Gdiplus::Color white(240, 235, 235, 238);
++  const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
++  // 图标里有半个像素的偏移（6.5、1.5 之类），统一按 REAL 算，避免
++  // DrawLine 在 INT / REAL 两套重载之间隐式转换产生二义。
++  const Gdiplus::REAL fx = (Gdiplus::REAL)cx, fy = (Gdiplus::REAL)cy;
++  switch (i) {
++    case 0:  // 撤销（SVG）
++      fill_glyph(g, kUndoGlyph, GLYPH_N(kUndoGlyph),
++                 inset(r, U(6), U(6)), white);
++      break;
++    case 1: {  // 取字：放大镜 + 横线（mac acts[1] 同参数，y 相对中心取反）
++      const Gdiplus::REAL ex = (Gdiplus::REAL)cx, ey = (Gdiplus::REAL)cy;
++      Gdiplus::Pen lens(white, Uf(1.8f));
++      g.DrawEllipse(&lens, ex - Uf(6.5f), ey - Uf(5.0f), Uf(10.0f), Uf(10.0f));
++      Gdiplus::Pen handle(white, Uf(2.0f));
++      round_cap(handle);
++      g.DrawLine(&handle, ex + Uf(2.6f), ey + Uf(3.4f), ex + Uf(7.2f),
++                 ey + Uf(8.0f));
++      Gdiplus::Pen bar(white, Uf(1.4f));
++      round_cap(bar);
++      g.DrawLine(&bar, ex - Uf(3.4f), ey, ex + Uf(0.4f), ey);
++      break;
++    }
++    case 2: {  // ✕：红色
++      Gdiplus::Pen red(Gdiplus::Color(255, 255, 90, 85), Uf(2.4f));
++      round_cap(red);
++      g.DrawLine(&red, cx - U(5), cy - U(5), cx + U(5), cy + U(5));
++      g.DrawLine(&red, cx - U(5), cy + U(5), cx + U(5), cy - U(5));
++      break;
++    }
++    case 3: {  // ⤓：下载箭头 + 底杠（线稿）
++      Gdiplus::Pen dl(white, Uf(2.2f));
++      round_cap(dl);
++      g.DrawLine(&dl, cx, cy - U(7), cx, cy + U(3));
++      g.DrawLine(&dl, cx - U(4), cy - U(1), cx, cy + U(3));
++      g.DrawLine(&dl, cx, cy + U(3), cx + U(4), cy - U(1));
++      g.DrawLine(&dl, fx - Uf(6.5f), fy + Uf(7.0f), fx + Uf(6.5f),
++                 fy + Uf(7.0f));
++      break;
++    }
++    default: {  // ✓：绿色（mac 用左下原点，这里的 y 相对中心取反）
++      Gdiplus::Pen green(Gdiplus::Color(255, 80, 220, 120), Uf(2.6f));
++      round_cap(green);
++      green.SetLineJoin(Gdiplus::LineJoinRound);
++      g.DrawLine(&green, fx - Uf(6.0f), fy, fx - Uf(1.5f), fy + Uf(5.0f));
++      g.DrawLine(&green, fx - Uf(1.5f), fy + Uf(5.0f), fx + Uf(6.5f),
++                 fy - Uf(5.0f));
++      break;
++    }
++  }
++}
++
++static int palette_count(const Overlay& ov) {
++  return ov.palette_target == PaletteTarget::Fill ? 13 : 12;
++}
++static COLORREF active_color(const Overlay& ov) {
++  switch (ov.palette_target) {
++    case PaletteTarget::Text: return ov.text_color;
++    case PaletteTarget::Fill:
++      return ov.fill_color == kNoFill ? ov.color : ov.fill_color;
++    default: return ov.color;
++  }
++}
++static void set_active_color(Overlay& ov, COLORREF c) {
++  switch (ov.palette_target) {
++    case PaletteTarget::Text: ov.text_color = c; break;
++    case PaletteTarget::Fill: ov.fill_color = c; break;
++    default: ov.color = c; break;
++  }
++}
++/// 打开自定义取色时把 HSV 同步到当前色，避免面板一开颜色就跳。
++static void sync_custom(Overlay& ov) {
++  const COLORREF c = active_color(ov);
++  const double r = GetRValue(c) / 255.0, g = GetGValue(c) / 255.0,
++               b = GetBValue(c) / 255.0;
++  const double mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
++  const double mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
++  const double d = mx - mn;
++  ov.bright = mx;
++  ov.sat = mx <= 0 ? 0 : d / mx;
++  double h = 0;
++  if (d > 0) {
++    if (mx == r) h = 60 * ((g - b) / d - (int)((g - b) / d / 6) * 6);
++    else if (mx == g) h = 60 * ((b - r) / d + 2);
++    else h = 60 * ((r - g) / d + 4);
++  }
++  ov.hue = h;
++}
++
++/// 把逻辑矩形整体放大到物理像素。layout() 内按 96dpi 设计稿计算，
++/// 命中检测、EDIT 控件位置与取色比例都直接消费物理值。
++static void scale_rect(RECT& r) {
++  if (g_shot_dpi == 96) return;
++  r.left = scaled(r.left, g_shot_dpi);
++  r.top = scaled(r.top, g_shot_dpi);
++  r.right = scaled(r.right, g_shot_dpi);
++  r.bottom = scaled(r.bottom, g_shot_dpi);
++}
++static UiLayout scale_layout(UiLayout L) {
++  if (g_shot_dpi == 96) return L;
++  scale_rect(L.pb); scale_rect(L.sb); scale_rect(L.palette);
++  scale_rect(L.custom); scale_rect(L.brush); scale_rect(L.info);
++  scale_rect(L.size_editor); scale_rect(L.size_confirm); scale_rect(L.hint);
++  scale_rect(L.sv); scale_rect(L.hue_bar); scale_rect(L.chip);
++  scale_rect(L.info_size); scale_rect(L.info_slider); scale_rect(L.info_value);
++  scale_rect(L.sb_value); scale_rect(L.size_w); scale_rect(L.size_h);
++  for (auto& r : L.tools) scale_rect(r);
++  for (auto& r : L.actions) scale_rect(r);
++  for (auto& r : L.items) scale_rect(r);
++  for (auto& r : L.cells) scale_rect(r);
++  for (auto& r : L.brush_dots) scale_rect(r);
++  return L;
++}
++
++static UiLayout layout(const Overlay& ov) {
++  UiLayout L;
++  // 选区与虚拟屏是物理像素；布局在 96dpi 逻辑坐标里算完再统一放大。
++  const RECT sel = unscale_rect(sel_rect(ov));
++  const int vw = unscale(ov.vw), vh = unscale(ov.vh);
++  const int sw = sel.right - sel.left, sh = sel.bottom - sel.top;
++  const bool valid = ov.has_sel && sw > 4 && sh > 4;
++
++  // 提示条：顶部居中（mac 侧 bounds.maxY - 44 对应屏幕上方）
++  L.hint = mkrect((vw - 16 * 30) / 2, imax(8, 44 - 16),
++                  16 * 30, 16 * 2);
++  if (!valid) return scale_layout(L);
++
++  // 一级工具条：356×36（5 个工具 + 5 个动作），右对齐贴在选区右下角外侧。
++  // 下方剩余空间不足时移入选区内部贴底边，与 mac 侧 primaryBar() 一致。
++  const int pw = 356, ph = 36;
++  int px = sel.right - pw;
++  int py = sel.bottom + 10;
++  if (py + ph > vh - 8) py = sel.bottom - 8 - ph;
++  py = iclamp(py, 8, imax(8, vh - ph - 8));
++  px = iclamp(px, 8, imax(8, vw - pw - 8));
++  L.pb = mkrect(px, py, pw, ph);
++  L.has_pb = true;
++  for (int i = 0; i < 5; ++i)
++    L.tools[i] = mkrect(px + 7 + i * 34, py + 4, 28, 28);
++  for (int j = 0; j < 5; ++j)
++    L.actions[j] = mkrect(px + 185 + j * 34, py + 4, 28, 28);
++
++  // 二级工具条：按一级工具分类
++  if (ov.primary != Primary::None) {
++    int w = 176;
++    if (ov.primary == Primary::Shape || ov.primary == Primary::Mosaic) w = 340;
++    else if (ov.primary == Primary::Text) w = 190;
++    const int hh = 34;
++    // 默认在一级条下方，下方放不下才翻到上方（mac secondaryBar()）。
++    int sy = L.pb.bottom + 6;
++    if (sy + hh > vh - 8) sy = L.pb.top - hh - 6;
++    sy = iclamp(sy, 8, imax(8, vh - hh - 8));
++    int sx = iclamp(sel.right - w, 8, imax(8, vw - w - 8));
++    L.sb = mkrect(sx, sy, w, hh);
++    L.has_sb = true;
++    int cx = sx + 7;
++    const int iy = sy + 4;
++    auto add = [&](int iw, SbKind k) {
++      if (L.item_count >= 10) return;
++      L.items[L.item_count] = mkrect(cx, iy, iw, 26);
++      L.kinds[L.item_count] = k;
++      ++L.item_count;
++      cx += iw + 6;
++    };
++    switch (ov.primary) {
++      case Primary::Shape:
++        add(26, SbKind::ShapeRect); add(26, SbKind::ShapeEllipse);
++        add(26, SbKind::ShapeLine);
++        cx += 3;
++        add(28, SbKind::Outline);
++        L.items[L.item_count] = mkrect(cx, sy + 7, 76, 20);
++        L.kinds[L.item_count++] = SbKind::Slider;
++        L.sb_value = mkrect(cx + 76 + 6, sy + 8, 26, 18);
++        cx += 76 + 6 + 26 + 6;
++        add(28, SbKind::Filled);
++        break;
++      case Primary::Mosaic: {
++        const wchar_t* names[4] = {L"马赛克", L"模糊", L"涂抹", L"框选"};
++        (void)names;
++        add(48, SbKind::SegMosaic); add(48, SbKind::SegBlur);
++        cx += 3;
++        add(48, SbKind::SegBrush); add(48, SbKind::SegFrame);
++        cx += 3;
++        L.items[L.item_count] = mkrect(cx, sy + 7, 76, 20);
++        L.kinds[L.item_count++] = SbKind::MosaicSlider;
++        L.sb_value = mkrect(cx + 76 + 6, sy + 8, 26, 18);
++        break;
++      }
++      case Primary::Text:
++        add(28, SbKind::TextColor); add(28, SbKind::TextFill);
++        L.items[L.item_count] = mkrect(cx, sy + 7, 76, 20);
++        L.kinds[L.item_count++] = SbKind::FontSlider;
++        L.sb_value = mkrect(cx + 76 + 6, sy + 8, 26, 18);
++        break;
++      default:
++        L.items[L.item_count] = mkrect(cx, sy + 7, 76, 20);
++        L.kinds[L.item_count++] = SbKind::Slider;
++        L.sb_value = mkrect(cx + 76 + 6, sy + 8, 26, 18);
++        break;
++    }
++    if (ov.primary != Primary::Mosaic && ov.primary != Primary::Text) {
++      L.items[L.item_count] = mkrect(sx + w - 7 - 16 - 4 - 24, sy + 5, 24, 24);
++      L.kinds[L.item_count++] = SbKind::Swatch;
++      L.items[L.item_count] = mkrect(sx + w - 7 - 16, sy + 5, 16, 24);
++      L.kinds[L.item_count++] = SbKind::Arrow;
++    }
++  }
++
++  // 色板：6 列 × 24 格
++  if (ov.show_palette) {
++    const int n = palette_count(ov);
++    const int rows = (n + 5) / 6;
++    const int w = 190, h = rows * 24 + (rows - 1) * 6 + 16;
++    RECT anchor = empty_rect(ov.palette_anchor)
++                      ? L.items[0] : unscale_rect(ov.palette_anchor);
++    if (empty_rect(anchor)) anchor = L.sb;
++    int x = anchor.right - w;
++    // 默认在锚点下方，下方放不下才翻到上方（mac paletteRect()）。
++    int y = anchor.bottom + 6;
++    if (y + h > vh - 8) y = anchor.top - h - 6;
++    x = imax(8, x); y = iclamp(y, 8, imax(8, vh - h - 8));
++    L.palette = mkrect(x, y, w, h);
++    L.has_palette = true;
++    L.cell_count = n;
++    for (int i = 0; i < n; ++i) {
++      const int c = i % 6, r = i / 6;
++      L.cells[i] = mkrect(x + 8 + c * 30, y + 8 + r * 30, 24, 24);
++    }
++  }
++
++  // 自定义取色：216×192，SV 196×118 + 色相条 196×14
++  if (ov.show_custom) {
++    const RECT base = L.has_palette ? L.palette : (L.has_sb ? L.sb : L.pb);
++    int x = imax(8, base.right - 216);
++    // 贴着基准面板右上角向上弹出（mac customRect()），上方放不下则落到下方。
++    int y = base.top - 6 - 192;
++    if (y < 8) y = base.bottom + 6;
++    y = iclamp(y, 8, imax(8, vh - 192 - 8));
++    L.custom = mkrect(x, y, 216, 192);
++    L.sv = mkrect(x + 10, y + 10, 196, 118);
++    L.hue_bar = mkrect(L.sv.left, L.sv.bottom + 8, 196, 14);
++    L.chip = mkrect(x + 10, y + 192 - 10 - 22, 22, 22);
++    L.has_custom = true;
++  }
++
++  // 涂抹粗细菜单：120×44
++  if (ov.show_brush_menu && L.has_sb) {
++    // 以二级条「涂抹」按钮为中心（mac brushMenuRect() 取 sb.items[2]）。
++    const int anchor_cx = L.item_count > 2
++        ? (L.items[2].left + L.items[2].right) / 2
++        : (L.sb.left + L.sb.right) / 2;
++    int x = iclamp(anchor_cx - 60, 8, imax(8, vw - 120 - 8));
++    // 默认在二级条下方，下方放不下才翻到上方。
++    int y = L.sb.bottom + 6;
++    if (y + 44 > vh - 8) y = L.sb.top - 44 - 6;
++    y = iclamp(y, 8, imax(8, vh - 44 - 8));
++    L.brush = mkrect(x, y, 120, 44);
++    L.has_brush = true;
++    for (int i = 0; i < 3; ++i)
++      L.brush_dots[i] = mkrect(x + 12 + i * 34, y + 12, 20, 20);
++  }
++
++  // 左上信息条：尺寸 + 圆角滑杆
++  {
++    const int w = 228, h = 30;
++    int x = iclamp(sel.left, 8, imax(8, vw - w - 8));
++    // 左上信息条：默认选区上方外侧，上方放不下才落回选区内部顶端
++    // （mac infoBar()）。
++    int y = sel.top - 8 - h;
++    if (y < 8) y = sel.top + 8;
++    y = iclamp(y, 8, imax(8, vh - h - 8));
++    L.info = mkrect(x, y, w, h);
++    L.has_info = true;
++    L.info_size = mkrect(x, y, 108, h);
++    L.info_slider = mkrect(x + w - 8 - 26 - 76 - 6, y + 5, 76, 20);
++    L.info_value = mkrect(x + w - 8 - 26, y + 6, 26, 18);
++  }
++
++  // 宽高精确输入面板
++  if (ov.input_mode == 1) {
++    int x = L.info.left;
++    // 优先在信息条上方，上方放不下才落到下方（mac sizeEditorRect()）。
++    int y = L.info.top - 34 - 6;
++    if (y < 8) y = L.info.bottom + 6;
++    y = iclamp(y, 8, imax(8, vh - 34 - 8));
++    x = iclamp(x, 8, imax(8, vw - 246 - 8));
++    L.size_editor = mkrect(x, y, 246, 34);
++    L.has_size = true;
++    L.size_w = mkrect(x + 30, y + 6, 50, 22);
++    L.size_h = mkrect(x + 110, y + 6, 50, 22);
++    L.size_confirm = mkrect(x + 246 - 8 - 44, y + 6, 44, 22);
++  }
++  return scale_layout(L);
++}
++
++/// SV 面板与色相条：逐像素生成一张 32bpp 图，避免 GDI+ 渐变对象的开销。
++static void draw_sv(Gdiplus::Graphics& g, const UiLayout& L, const Overlay& ov) {
++  const int w = L.sv.right - L.sv.left, h = L.sv.bottom - L.sv.top;
++  std::vector<BYTE> buf((size_t)w * h * 4);
++  for (int y = 0; y < h; ++y) {
++    for (int x = 0; x < w; ++x) {
++      const double s = x / (double)(w - 1);
++      const double v = 1 - y / (double)(h - 1);
++      const COLORREF c = hsv_to_rgb(ov.hue, s, v);
++      BYTE* q = buf.data() + ((size_t)y * w + x) * 4;
++      q[0] = GetBValue(c); q[1] = GetGValue(c); q[2] = GetRValue(c); q[3] = 255;
++    }
++  }
++  Gdiplus::Bitmap img(w, h, w * 4, PixelFormat32bppARGB, buf.data());
++  g.DrawImage(&img, (Gdiplus::REAL)L.sv.left, (Gdiplus::REAL)L.sv.top);
++  for (int x = 0; x < L.hue_bar.right - L.hue_bar.left; ++x) {
++    const COLORREF c = hsv_to_rgb(x * 360.0 / (L.hue_bar.right - L.hue_bar.left), 1, 1);
++    Gdiplus::SolidBrush b(gdic(c));
++    g.FillRectangle(&b, (Gdiplus::REAL)(L.hue_bar.left + x),
++                    (Gdiplus::REAL)L.hue_bar.top, 1.0f,
++                    (Gdiplus::REAL)(L.hue_bar.bottom - L.hue_bar.top));
++  }
++  const Gdiplus::REAL kx = (Gdiplus::REAL)(L.sv.left + ov.sat * (L.sv.right - L.sv.left));
++  const Gdiplus::REAL ky = (Gdiplus::REAL)(L.sv.top + (1 - ov.bright) * (L.sv.bottom - L.sv.top));
++  Gdiplus::Pen kp(Gdiplus::Color(255, 255, 255, 255), Uf(2));
++  g.DrawEllipse(&kp, (Gdiplus::REAL)(kx - U(6)), (Gdiplus::REAL)(ky - U(6)),
++                Uf(12.0f), Uf(12.0f));
++  const Gdiplus::REAL hx = (Gdiplus::REAL)(L.hue_bar.left + ov.hue / 360.0 *
++                                          (L.hue_bar.right - L.hue_bar.left));
++  g.DrawLine(&kp, hx, (Gdiplus::REAL)L.hue_bar.top, hx,
++             (Gdiplus::REAL)L.hue_bar.bottom);
++  Gdiplus::SolidBrush chip(gdic(active_color(ov)));
++  g.FillRectangle(&chip, (Gdiplus::REAL)L.chip.left, (Gdiplus::REAL)L.chip.top,
++                  (Gdiplus::REAL)(L.chip.right - L.chip.left),
++                  (Gdiplus::REAL)(L.chip.bottom - L.chip.top));
++  wchar_t hex[32];
++  const COLORREF c = active_color(ov);
++  swprintf_s(hex, L"#%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
++  draw_text(g, hex, mkrect(L.chip.right + U(8), L.chip.top, U(90), U(22)), 11,
++            RGB(235, 235, 238), false);
++}
++
++static void draw_ui(HDC dc, Overlay& ov, const UiLayout& L) {
++  Gdiplus::Graphics g(dc);
++  g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
++  const Gdiplus::Color panel(242, 30, 30, 32);
++  const Gdiplus::Color panel2(245, 42, 42, 45);
++  const Gdiplus::Color border(60, 255, 255, 255);
++
++  // 悬停窗口框
++  if (ov.hover_valid && !ov.has_sel) {
++    Gdiplus::Pen hp(Gdiplus::Color(255, 74, 143, 255), Uf(2));
++    g.DrawRectangle(&hp, (Gdiplus::REAL)ov.hover_rect.left,
++                    (Gdiplus::REAL)ov.hover_rect.top,
++                    (Gdiplus::REAL)(ov.hover_rect.right - ov.hover_rect.left),
++                    (Gdiplus::REAL)(ov.hover_rect.bottom - ov.hover_rect.top));
++  }
++
++  // 选区把手
++  if (ov.has_sel) {
++    const RECT s = sel_rect(ov);
++    if (s.right - s.left > 2 && s.bottom - s.top > 2) {
++      Gdiplus::Pen wp(Gdiplus::Color(255, 255, 255, 255), Uf(1));
++      g.DrawRectangle(&wp, (Gdiplus::REAL)s.left, (Gdiplus::REAL)s.top,
++                      (Gdiplus::REAL)(s.right - s.left),
++                      (Gdiplus::REAL)(s.bottom - s.top));
++      if (!sel_locked(ov)) {
++        Gdiplus::SolidBrush wh(Gdiplus::Color(255, 255, 255, 255));
++        const int half = imax(U(3), ov.ui / 2);
++        for (int i = 0; i < 8; ++i) {
++          const RECT hr = handle_rect(s, i, half);
++          g.FillRectangle(&wh, (Gdiplus::REAL)hr.left, (Gdiplus::REAL)hr.top,
++                          (Gdiplus::REAL)(hr.right - hr.left),
++                          (Gdiplus::REAL)(hr.bottom - hr.top));
++        }
++      }
++    }
++  }
++
++  // 选中注释：蓝色虚线框（mac drawSelectionIndicator）。
++  if (ov.input_mode != 2 && ov.selected_index >= 0 &&
++      ov.selected_index < (int)ov.anns.size()) {
++    const RECT b = inflate(
++        annotation_bounds(ov.anns[ov.selected_index]), U(3));
++    Gdiplus::Pen blue(Gdiplus::Color(255, 74, 143, 255), Uf(1.5f));
++    Gdiplus::REAL dash[2] = {Uf(4.0f), Uf(3.0f)};
++    blue.SetDashPattern(dash, 2);
++    g.DrawRectangle(&blue, (Gdiplus::REAL)b.left, (Gdiplus::REAL)b.top,
++                    (Gdiplus::REAL)(b.right - b.left),
++                    (Gdiplus::REAL)(b.bottom - b.top));
++  }
++
++  if (L.has_info) {
++    fill_round(g, L.info, 6, panel, border);
++    wchar_t b[64];
++    swprintf_s(b, L"%d × %d", sel_rect(ov).right - sel_rect(ov).left,
++               sel_rect(ov).bottom - sel_rect(ov).top);
++    draw_text(g, b, L.info_size, 12, RGB(235, 235, 238));
++    draw_slider(g, L.info_slider, ov.corner_radius / 100.0, &L.info_value,
++                ov.corner_radius, false);
++  }
++
++  if (L.has_pb) {
++    fill_round(g, L.pb, 8, panel, border);
++    for (int i = 0; i < 5; ++i) {
++      if ((int)ov.primary == i) {
++        Gdiplus::SolidBrush sel(Gdiplus::Color(80, 255, 255, 255));
++        const RECT hi = L.tools[i];
++        Gdiplus::GraphicsPath p;
++        build_round(p, (Gdiplus::REAL)(hi.left + U(1)),
++                    (Gdiplus::REAL)(hi.top + U(5)),
++                    (Gdiplus::REAL)(hi.right - hi.left - U(2)),
++                    (Gdiplus::REAL)(hi.bottom - hi.top - U(10)), U(5));
++        g.FillPath(&sel, &p);
++      }
++      draw_tool_icon(g, L.tools[i], i);
++    }
++    Gdiplus::Pen sep(Gdiplus::Color(120, 255, 255, 255), Uf(1));
++    const int sx = (L.tools[4].right + L.actions[0].left) / 2;
++    g.DrawLine(&sep, sx, L.pb.top + U(9), sx, L.pb.bottom - U(9));
++    for (int j = 0; j < 5; ++j) draw_action_icon(g, L.actions[j], j);
++  }
++
++  if (L.has_sb) {
++    fill_round(g, L.sb, 8, panel2, border);
++    for (int i = 0; i < L.item_count; ++i) {
++      const RECT r = L.items[i];
++      const SbKind k = L.kinds[i];
++      switch (k) {
++        case SbKind::ShapeRect: case SbKind::ShapeEllipse: case SbKind::ShapeLine: {
++          const bool on = (k == SbKind::ShapeRect && ov.shape_kind == ShotTool::Rect) ||
++                          (k == SbKind::ShapeEllipse && ov.shape_kind == ShotTool::Ellipse) ||
++                          (k == SbKind::ShapeLine && ov.shape_kind == ShotTool::Line);
++          if (on) fill_round(g, r, 5, Gdiplus::Color(90, 255, 255, 255),
++                            Gdiplus::Color(0, 0, 0, 0));
++          const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
++          Gdiplus::Pen ip(Gdiplus::Color(240, 235, 235, 238), Uf(1.6f));
++          round_cap(ip);
++          if (k == SbKind::ShapeRect) {
++            Gdiplus::GraphicsPath sq;
++            build_round(sq, (Gdiplus::REAL)(cx - U(7)),
++                        (Gdiplus::REAL)(cy - U(7)), Uf(13.0f), Uf(13.0f),
++                        Uf(2.5f));
++            g.DrawPath(&ip, &sq);
++          } else if (k == SbKind::ShapeEllipse)
++            g.DrawEllipse(&ip, (Gdiplus::REAL)(cx - U(7)),
++                          (Gdiplus::REAL)(cy - U(7)), Uf(13.0f), Uf(13.0f));
++          else
++            g.DrawLine(&ip, cx - U(7), cy + U(7), cx + U(7), cy - U(7));
++          break;
++        }
++        case SbKind::Outline:
++          draw_toggle(g, r, !ov.shape_filled, false); break;
++        case SbKind::Filled:
++          draw_toggle(g, r, ov.shape_filled, true); break;
++        case SbKind::SegMosaic: case SbKind::SegBlur:
++        case SbKind::SegBrush: case SbKind::SegFrame: {
++          const bool on = (k == SbKind::SegMosaic && !ov.mosaic_blur) ||
++                          (k == SbKind::SegBlur && ov.mosaic_blur) ||
++                          (k == SbKind::SegBrush && ov.mosaic_brush_mode) ||
++                          (k == SbKind::SegFrame && !ov.mosaic_brush_mode);
++          if (on) fill_round(g, r, 5, Gdiplus::Color(90, 255, 255, 255),
++                            Gdiplus::Color(0, 0, 0, 0));
++          const wchar_t* s = k == SbKind::SegMosaic ? L"马赛克" :
++                             k == SbKind::SegBlur ? L"模糊" :
++                             k == SbKind::SegBrush ? L"涂抹" : L"框选";
++          draw_text(g, s, r, 11, RGB(235, 235, 238));
++          break;
++        }
++        case SbKind::TextColor: case SbKind::TextFill: {
++          // 无填充不铺色：mac 在 `textFill == nil` 时只画白边 + 红斜线。此前的
++          // 写法用默认红色打底，红底叠红斜线，看上去像「选了红色但其实没生效」。
++          const bool no_fill =
++              (k == SbKind::TextFill && ov.fill_color == kNoFill);
++          const Gdiplus::REAL bx = (Gdiplus::REAL)(r.left + U(6));
++          const Gdiplus::REAL by = (Gdiplus::REAL)(r.top + U(8));
++          const Gdiplus::REAL bw = (Gdiplus::REAL)(r.right - r.left - U(12));
++          const Gdiplus::REAL bh = (Gdiplus::REAL)(r.bottom - r.top - U(16));
++          if (!no_fill) {
++            Gdiplus::SolidBrush cb(gdic(k == SbKind::TextColor ? ov.text_color
++                                                            : ov.fill_color));
++            g.FillRectangle(&cb, bx, by, bw, bh);
++          }
++          Gdiplus::Pen bd(Gdiplus::Color(140, 255, 255, 255), Uf(1));
++          g.DrawRectangle(&bd, bx, by, bw, bh);
++          if (no_fill) {
++            Gdiplus::Pen slash(Gdiplus::Color(255, 255, 90, 85), Uf(1.8f));
++            round_cap(slash);
++            g.DrawLine(&slash, bx + bw, by, bx, by + bh);
++          }
++          break;
++        }
++        case SbKind::Slider:
++          draw_slider(g, r, (ov.line_width - 1) / 11.0, &L.sb_value,
++                      ov.line_width, false);
++          break;
++        case SbKind::FontSlider:
++          draw_slider(g, r, (ov.font_size - 12) / 108.0, &L.sb_value,
++                      ov.font_size, false);
++          break;
++        case SbKind::MosaicSlider:
++          draw_slider(g, r, (ov.mosaic_block - 1) / 9.0, &L.sb_value,
++                      ov.mosaic_block, false);
++          break;
++        case SbKind::Swatch:
++          fill_round(g, r, 4, gdic(active_color(ov)),
++                     Gdiplus::Color(217, 255, 255, 255));
++          break;
++        case SbKind::Arrow: {
++          Gdiplus::Pen ch(Gdiplus::Color(230, 230, 230, 235), Uf(1.8f));
++          round_cap(ch);
++          const int ax = (r.left + r.right) / 2, ay = (r.top + r.bottom) / 2;
++          g.DrawLine(&ch, ax - U(4), ay - U(2), ax, ay + U(2));
++          g.DrawLine(&ch, ax, ay + U(2), ax + U(4), ay - U(2));
++          break;
++        }
++        default: break;
++      }
++    }
++  }
++
++  if (L.has_palette) {
++    fill_round(g, L.palette, 8, panel2, border);
++    const int n = L.cell_count;
++    const bool fill_target = ov.palette_target == PaletteTarget::Fill;
++    // 填充为「无」时选中环画在第一格（无填充），并且不给任何预设色加环 ——
++    // active_color 在无填充时回退成字色，会给红色预设加环，看着像红色被选中。
++    const bool fill_none = fill_target && ov.fill_color == kNoFill;
++    auto ring_at = [&](const RECT& c) {
++      Gdiplus::Pen rp_pen(Gdiplus::Color(255, 255, 255, 255), Uf(1.5f));
++      Gdiplus::GraphicsPath rp;
++      build_round(rp, (Gdiplus::REAL)(c.left - U(2)), (Gdiplus::REAL)(c.top - U(2)),
++                  (Gdiplus::REAL)(c.right - c.left + U(4)),
++                  (Gdiplus::REAL)(c.bottom - c.top + U(4)), Uf(5.0f));
++      g.DrawPath(&rp_pen, &rp);
++    };
++    for (int i = 0; i < n; ++i) {
++      const RECT c = L.cells[i];
++      if (i == n - 1) {
++        for (int k = 0; k < 6; ++k) {
++          Gdiplus::SolidBrush b(gdic(hsv_to_rgb(k * 60, 1, 1)));
++          g.FillRectangle(&b, (Gdiplus::REAL)(c.left + k * U(4)),
++                          (Gdiplus::REAL)c.top, Uf(4.0f),
++                          (Gdiplus::REAL)(c.bottom - c.top));
++        }
++      } else if (fill_target && i == 0) {
++        fill_round(g, c, 4, Gdiplus::Color(90, 255, 255, 255),
++                   Gdiplus::Color(140, 255, 255, 255));
++        Gdiplus::Pen slash(Gdiplus::Color(255, 255, 90, 85), Uf(2));
++        round_cap(slash);
++        g.DrawLine(&slash, (Gdiplus::REAL)(c.right - U(3)),
++                   (Gdiplus::REAL)(c.bottom - U(3)),
++                   (Gdiplus::REAL)(c.left + U(3)), (Gdiplus::REAL)(c.top + U(3)));
++        if (fill_none) ring_at(c);
++      } else {
++        const int idx = fill_target ? i - 1 : i;
++        fill_round(g, c, 4, gdic(kPresets[idx]), Gdiplus::Color(0, 0, 0, 0));
++        if (!fill_none && kPresets[idx] == active_color(ov)) ring_at(c);
++      }
++    }
++  }
++
++  if (L.has_custom) {
++    fill_round(g, L.custom, 8, panel2, border);
++    draw_sv(g, L, ov);
++  }
++
++  if (L.has_brush) {
++    fill_round(g, L.brush, 8, panel2, border);
++    const int sizes[3] = {10, 20, 32};
++    for (int i = 0; i < 3; ++i) {
++      const RECT d = L.brush_dots[i];
++      if (sizes[i] == ov.brush_size)
++        fill_round(g, d, 5, Gdiplus::Color(90, 255, 255, 255),
++                   Gdiplus::Color(0, 0, 0, 0));
++      const int r = U(2 + i * 2);
++      Gdiplus::SolidBrush wh(Gdiplus::Color(255, 255, 255, 255));
++      g.FillEllipse(&wh, (Gdiplus::REAL)((d.left + d.right) / 2 - r),
++                    (Gdiplus::REAL)((d.top + d.bottom) / 2 - r),
++                    (Gdiplus::REAL)(r * 2), (Gdiplus::REAL)(r * 2));
++    }
++  }
++
++  if (L.has_size) {
++    fill_round(g, L.size_editor, 6, panel2, border);
++    // 自绘输入框：draw_text 同时做水平与垂直居中，与 mac NSTextField 一致；
++    // 蓝色描边标出当前正在编辑的那一个。
++    const RECT fields[2] = {L.size_w, L.size_h};
++    for (int i = 0; i < 2; ++i) {
++      const RECT& fr = fields[i];
++      fill_round(g, fr, 4, Gdiplus::Color(255, 45, 45, 48),
++                 ov.size_focus == i ? Gdiplus::Color(255, 74, 143, 255)
++                                    : Gdiplus::Color(90, 255, 255, 255));
++      draw_text(g, ov.size_buf[i].c_str(), fr, 12, RGB(240, 240, 242));
++    }
++    draw_text(g, L"宽",
++              mkrect(L.size_editor.left + U(8), L.size_editor.top + U(6),
++                     U(20), U(22)),
++              12, RGB(200, 200, 205));
++    draw_text(g, L"高",
++              mkrect(L.size_editor.left + U(90), L.size_editor.top + U(6),
++                     U(20), U(22)),
++              12, RGB(200, 200, 205));
++    fill_round(g, L.size_confirm, 4, Gdiplus::Color(255, 70, 130, 210),
++               Gdiplus::Color(0, 0, 0, 0));
++    draw_text(g, L"确认", L.size_confirm, 12, RGB(255, 255, 255));
++  }
++
++  // 右上 ✕
++  {
++    const RECT b = close_box(ov);
++    Gdiplus::SolidBrush bg(Gdiplus::Color(230, 28, 28, 30));
++    g.FillEllipse(&bg, (Gdiplus::REAL)b.left, (Gdiplus::REAL)b.top,
++                  (Gdiplus::REAL)(b.right - b.left),
++                  (Gdiplus::REAL)(b.bottom - b.top));
++    draw_text(g, L"\u2715", b, 16, RGB(235, 235, 238));
++  }
++
++  // 底部提示
++  {
++    const wchar_t* s = ov.primary == Primary::None
++        ? L"拖动选区 · 回车 / 双击确认 · Esc / 右键取消"
++        : L"画完按 Esc 退出当前工具 · Ctrl+Z 撤销 · 回车确认";
++    fill_round(g, L.hint, 6, Gdiplus::Color(220, 28, 28, 30),
++               Gdiplus::Color(0, 0, 0, 0));
++    draw_text(g, s, L.hint, 12, RGB(235, 235, 238));
++  }
++
++  // 工具悬停提示（mac setTip / drawTip：宽度按文字实测 + 14，高同理 + 8）
++  if (!ov.tip.empty() && !empty_rect(ov.tip_anchor)) {
++    Gdiplus::Font tf(L"Microsoft YaHei UI", (Gdiplus::REAL)U(11),
++                     Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
++    Gdiplus::RectF tb;
++    Gdiplus::StringFormat tsf(Gdiplus::StringFormat::GenericTypographic());
++    tsf.SetFormatFlags(tsf.GetFormatFlags() |
++                       Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
++    g.MeasureString(ov.tip.c_str(), -1, &tf, Gdiplus::PointF(0.0f, 0.0f), &tsf,
++                    &tb);
++    const int tw = iclamp((int)(tb.Width + 0.5f) + U(14), U(36),
++                          imax(U(36), ov.vw - U(16)));
++    const int th = imax(U(20), (int)(tb.Height + 0.5f) + U(8));
++    int tx = iclamp((ov.tip_anchor.left + ov.tip_anchor.right) / 2 - tw / 2,
++                    U(8), imax(U(8), ov.vw - tw - U(8)));
++    int ty = ov.tip_anchor.bottom + U(6);
++    if (ty + th > ov.vh - U(8)) ty = ov.tip_anchor.top - th - U(6);
++    const RECT tr = mkrect(tx, iclamp(ty, U(8), imax(U(8), ov.vh - th - U(8))),
++                           tw, th);
++    fill_round(g, tr, 5, Gdiplus::Color(235, 28, 28, 30),
++               Gdiplus::Color(60, 255, 255, 255));
++    draw_text(g, ov.tip.c_str(), tr, 11, RGB(235, 235, 238));
++  }
++}
++
++// ---------------------------------------------------------------------------
++// 交互层：撤销栈、命中派发、编辑面板、窗口探测、绘制入口与窗口过程
++// ---------------------------------------------------------------------------
++
++static void finish(HWND hwnd);
++static void extract_text(HWND hwnd);
++static void save_to_folder(HWND hwnd);
++
++static void push_undo(Overlay& ov) {
++  ov.undo_stack.push_back(ov.anns);
++  if (ov.undo_stack.size() > 40) ov.undo_stack.erase(ov.undo_stack.begin());
++  ov.redo_stack.clear();
++}
++static void undo(Overlay& ov) {
++  if (ov.undo_stack.empty()) return;
++  ov.redo_stack.push_back(ov.anns);
++  ov.anns = ov.undo_stack.back();
++  ov.undo_stack.pop_back();
++  ov.selected_index = -1;
++}
++static void redo(Overlay& ov) {
++  if (ov.redo_stack.empty()) return;
++  ov.undo_stack.push_back(ov.anns);
++  ov.anns = ov.redo_stack.back();
++  ov.redo_stack.pop_back();
++  ov.selected_index = -1;
++}
++
++/// 顶层窗口悬停探测。覆盖窗自身是全屏置顶窗，遍历 Z 序时跳过它。
++static void probe_window(Overlay& ov, POINT p) {
++  POINT sp{p.x + ov.vx, p.y + ov.vy};
++  HWND hw = GetTopWindow(nullptr);
++  HWND found = nullptr;
++  RECT r{};
++  while (hw) {
++    if (hw != ov.hwnd && IsWindowVisible(hw) && !IsIconic(hw) &&
++        GetWindowRect(hw, &r) && r.right - r.left >= 40 &&
++        r.bottom - r.top >= 40 && PtInRect(&r, sp)) {
++      found = hw;
++      break;
++    }
++    hw = GetWindow(hw, GW_HWNDNEXT);
++  }
++  if (found) {
++    ov.hover_rect = RECT{r.left - ov.vx, r.top - ov.vy,
++                         r.right - ov.vx, r.bottom - ov.vy};
++    ov.hover_valid = true;
++    ov.window_id = found;
++  } else {
++    ov.hover_valid = false;
++    ov.window_id = nullptr;
++  }
++}
++
++static HBRUSH edit_bg() {
++  static HBRUSH b = CreateSolidBrush(RGB(45, 45, 48));
++  return b;
++}
++static void close_size_editor(Overlay& ov, HWND parent);
++static void apply_size_editor(Overlay& ov, HWND parent);
++
++/// 编辑框字体：与 draw_annotation 里 `Font(family, max(12,font_size), UnitPixel)`
++/// 同族同字号，编辑时看到的就是提交后的样子。
++static HFONT make_text_font(int size) {
++  LOGFONTW lf{};
++  lf.lfHeight = -imax(12, size);
++  lf.lfWeight = FW_NORMAL;
++  lf.lfCharSet = DEFAULT_CHARSET;
++  lf.lfQuality = CLEARTYPE_QUALITY;
++  wcscpy_s(lf.lfFaceName, L"Microsoft YaHei UI");
++  return CreateFontIndirectW(&lf);
++}
++static int text_line_height(HFONT f) {
++  if (!f) return 20;
++  HDC dc = GetDC(nullptr);
++  HFONT old = (HFONT)SelectObject(dc, f);
++  TEXTMETRICW tm{};
++  GetTextMetricsW(dc, &tm);
++  SelectObject(dc, old);
++  ReleaseDC(nullptr, dc);
++  return tm.tmHeight;
++}
++static int text_measure(HFONT f, const wchar_t* s, int n) {
++  if (!f || n <= 0) return 0;
++  HDC dc = GetDC(nullptr);
++  HFONT old = (HFONT)SelectObject(dc, f);
++  SIZE sz{};
++  GetTextExtentPoint32W(dc, s, n, &sz);
++  SelectObject(dc, old);
++  ReleaseDC(nullptr, dc);
++  return sz.cx;
++}
++
++// ---------------------------------------------------------------------------
++// 文字注释：覆盖窗内就地编辑，按键走 core 自己的会话
++//
++// 本进程是输入法服务端：librime 在这里，TSF 只是薄客户端、取候选靠阻塞的管道
++// 请求-响应。TSF 一旦被注入本进程，这条请求就绕回自己身上 —— 主线程阻塞等响应、
++// 管道线程又要驱动候选窗，双双卡住，整个服务进程停摆。所以文字输入不经过 TSF：
++// 覆盖窗自己开一个 core 会话喂按键，组合串与候选由 core 直接返回，候选窗用
++// heng_ui_sync_ex 交给 core 的 UI 线程绘制（与 Linux 端同一套做法）。
++// ---------------------------------------------------------------------------
++
++/// 行高：编辑态与提交后的注释共用同一个字号口径。
++static int text_line_px(int font_size) {
++  HDC dc = GetDC(nullptr);
++  Gdiplus::Graphics g(dc);
++  Gdiplus::Font f(L"Microsoft YaHei UI", (Gdiplus::REAL)imax(12, font_size),
++                  Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
++  const int h = (int)(f.GetHeight(&g) + 0.5f);
++  ReleaseDC(nullptr, dc);
++  return h;
++}
++
++/// 文本宽度。用 GDI+ 度量，与 draw_annotation 的 MeasureString 同一口径，
++/// 编辑态的行宽才和提交之后的排版对得上。
++static int text_width_px(const std::wstring& s, int font_size) {
++  if (s.empty()) return 0;
++  HDC dc = GetDC(nullptr);
++  Gdiplus::Graphics g(dc);
++  g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
++  Gdiplus::Font f(L"Microsoft YaHei UI", (Gdiplus::REAL)imax(12, font_size),
++                  Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
++  Gdiplus::RectF box;
++  g.MeasureString(s.c_str(), (INT)s.size(), &f, Gdiplus::PointF(0, 0), &box);
++  ReleaseDC(nullptr, dc);
++  return (int)(box.Width + 0.5f);
++}
++
++/// 编辑框内缩（mac textContainerInset = 4）与右侧余量。
++static int text_pad() { return U(4); }
++static int text_gap() { return U(10); }
++
++/// UTF-8 → UTF-16。core 的组字串与上屏文本都是 UTF-8。
++static std::wstring text_u8(const char* s) {
++  if (!s) return std::wstring();
++  const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
++  if (n <= 1) return std::wstring();
++  std::wstring w((size_t)(n - 1), L'\0');
++  MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
++  return w;
++}
++
++/// 编辑框应有的矩形：左上角贴点击点，宽度随已上屏文字与组字串增长
++/// （mac layoutTextEditor：宽度 max(90, 文字宽 + 10)，高度行高 + 8）。
++static void text_relayout(Overlay& ov) {
++  const int pad = text_pad();
++  const int tw = text_width_px(ov.text_buf, ov.font_size) +
++                 text_width_px(ov.text_comp, ov.font_size);
++  const int w = imax(U(90), tw + pad * 2 + text_gap());
++  const int h = imax(U(20), text_line_px(ov.font_size) + pad * 2);
++  // 锚点是文字的左上角，框向外扩 pad —— 与 draw_annotation 的文字落点同口径，
++  // 编辑态与已落地的注释才画在同一处，提交前后不会错位。
++  const int x = iclamp(ov.text_anchor.x - pad, 0, imax(0, ov.vw - w));
++  const int y = iclamp(ov.text_anchor.y - pad, 0, imax(0, ov.vh - h));
++  ov.text_edit_rect = mkrect(x, y, w, h);
++}
++
++/// 组合串 / 候选窗的锚点：光标左缘与文字行上下边（物理像素屏幕坐标）。
++static void text_sync_ui(Overlay& ov) {
++  if (ov.text_sess == 0) return;
++  const RECT r = ov.text_edit_rect;
++  const std::wstring before = ov.text_buf.substr(0, ov.text_caret);
++  const int cx = r.left + text_pad() + text_width_px(before, ov.font_size);
++  heng_ui_sync_ex(ov.text_sess, cx, r.bottom - U(2), r.top + U(2));
++}
++
++/// 中英切换。TSF 那条路是 Shift 点一下（保留键，keyup 触发）；这里没有 TSF，
++/// 由覆盖窗自己判：Shift 按下期间没按过别的键、松开时切一次 ascii_mode。
++/// 取值先问会话再取反 —— ascii_mode 是全局传播的选项，别按本地镜像猜。
++static void text_toggle_ascii(Overlay& ov) {
++  if (ov.text_sess == 0) return;
++  const bool cur = heng_get_option(ov.text_sess, "ascii_mode") != 0;
++  heng_set_option(ov.text_sess, "ascii_mode", cur ? 0 : 1);
++  heng_clear(ov.text_sess);  // 切换前没上屏的组字串作废，避免残留拼音
++  ov.text_comp.clear();
++  text_relayout(ov);
++  text_sync_ui(ov);
++  logf(L"text: 中英切换 ascii_mode=%d", cur ? 0 : 1);
++}
++
++/// 结束编辑：会话、组字串与候选窗一并收掉，不动已经落地的注释。
++static void text_close(Overlay& ov, HWND parent) {
++  if (ov.text_sess != 0) {
++    heng_ui_hide();
++    heng_end_session(ov.text_sess);
++    ov.text_sess = 0;
++  }
++  ov.text_buf.clear();
++  ov.text_comp.clear();
++  ov.text_caret = 0;
++  ov.input_mode = 0;
++  ov.editing_index = -1;
++  ov.text_edit_rect = RECT{};
++  if (parent) {
++    SetFocus(parent);
++    InvalidateRect(parent, nullptr, FALSE);
++  }
++}
++
++/// 落地上屏前要用：把按键喂给 core 会话（定义在后面）。
++static bool text_feed_core(Overlay& ov, int keysym, int mask);
++
++/// 落地成注释：非空则替换或追加并置为选中，原本有文字而改空则删掉该条。
++static void text_apply(Overlay& ov, HWND parent) {
++  // 组字串还挂着就先把它的首选上屏，否则点别处会丢掉已经打出来的拼音。
++  if (!ov.text_comp.empty()) text_feed_core(ov, 0xFF0D, 0);
++  const std::wstring t = ov.text_buf;
++  const int existing = ov.editing_index;
++  const POINT anchor = ov.text_anchor;
++  const COLORREF color = ov.text_color;
++  const COLORREF fill = ov.fill_color;
++  const int font_size = ov.font_size;
++  text_close(ov, parent);
++  if (t.empty()) {
++    if (existing >= 0 && existing < (int)ov.anns.size()) {
++      push_undo(ov);
++      ov.anns.erase(ov.anns.begin() + existing);
++      ov.selected_index = -1;
++      logf(L"text: 改空，删除该条");
++    }
++    return;
++  }
++  push_undo(ov);
++  Annotation a;
++  a.tool = ShotTool::Text;
++  a.pts = {anchor, anchor};
++  a.color = color;
++  a.font_size = font_size;
++  a.fill_color = fill;
++  a.text = t;
++  if (existing >= 0 && existing < (int)ov.anns.size()) {
++    ov.anns[existing] = a;
++    ov.selected_index = existing;
++  } else {
++    ov.anns.push_back(a);
++    ov.selected_index = (int)ov.anns.size() - 1;
++  }
++  logf(L"text: 提交 %d 字", (int)t.size());
++}
++
++/// 打开编辑：有旧文字就带着它进来，光标落在末尾。
++static void text_open(Overlay& ov, HWND parent, POINT anchor, int existing) {
++  text_close(ov, parent);
++  ov.text_anchor = anchor;
++  ov.editing_index = existing;
++  ov.text_buf = (existing >= 0 && existing < (int)ov.anns.size())
++                    ? ov.anns[existing].text
++                    : std::wstring();
++  ov.text_caret = ov.text_buf.size();
++  ov.text_comp.clear();
++  // 会话按窗口登记归属：选项初值与日常输入一致（ascii_mode 等随全局策略）。
++  ov.text_sess = heng_start_session("heng-shot-text");
++  ov.input_mode = 2;
++  text_relayout(ov);
++  if (parent) {
++    SetFocus(parent);
++    InvalidateRect(parent, nullptr, FALSE);
++  }
++  logf(L"text: 编辑 anchor=(%d,%d) size=%d existing=%d sess=%llu", anchor.x,
++       anchor.y, ov.font_size, existing, (unsigned long long)ov.text_sess);
++}
++
++/// 在光标处插入文字（组字上屏与直接上屏共用）。
++static void text_insert(Overlay& ov, const std::wstring& s) {
++  if (s.empty()) return;
++  if (ov.text_caret > ov.text_buf.size()) ov.text_caret = ov.text_buf.size();
++  ov.text_buf.insert(ov.text_caret, s);
++  ov.text_caret += s.size();
++}
++
++/// VK → X keysym（librime 用 X 键码）。返回 0 表示不交给 core。
++static int vk_to_keysym(WPARAM vk) {
++  if (vk >= L'0' && vk <= L'9') return (int)vk;
++  if (vk >= L'A' && vk <= L'Z') return (int)(vk - L'A' + L'a');
++  switch (vk) {
++    case VK_SPACE: return 0x20;
++    case VK_OEM_1: return 0x3B;       // ;
++    case VK_OEM_PLUS: return 0x3D;    // =
++    case VK_OEM_COMMA: return 0x2C;   // ,
++    case VK_OEM_MINUS: return 0x2D;   // -
++    case VK_OEM_PERIOD: return 0x2E;  // .
++    case VK_OEM_2: return 0x2F;       // /
++    case VK_OEM_3: return 0x60;       // `
++    case VK_OEM_4: return 0x5B;       // [
++    case VK_OEM_5: return 0x5C;       // 反斜杠
++    case VK_OEM_6: return 0x5D;       // ]
++    case VK_OEM_7: return 0x27;       // '
++    case VK_RETURN: return 0xFF0D;
++    case VK_BACK: return 0xFF08;
++    case VK_TAB: return 0xFF09;
++    case VK_ESCAPE: return 0xFF1B;
++    case VK_DELETE: return 0xFFFF;
++    case VK_LEFT: return 0xFF51;
++    case VK_UP: return 0xFF52;
++    case VK_RIGHT: return 0xFF53;
++    case VK_DOWN: return 0xFF54;
++    case VK_HOME: return 0xFF50;
++    case VK_END: return 0xFF57;
++    default: return 0;
++  }
++}
++
++/// 按键进核心：返回 true 表示 core 接下了（组合串或上屏有变化）。
++static bool text_feed_core(Overlay& ov, int keysym, int mask) {
++  if (ov.text_sess == 0 || keysym == 0) return false;
++  char* commit = nullptr;
++  HengContext ctx{};
++  ctx.data_size = sizeof(HengContext);
++  const int handled = heng_process_key_ex(ov.text_sess, keysym, mask, &commit, &ctx);
++  if (commit) {
++    text_insert(ov, text_u8(commit));
++    heng_free_string(commit);
++  }
++  ov.text_comp = text_u8(ctx.preedit);
++  heng_free_context(&ctx);
++  text_relayout(ov);
++  text_sync_ui(ov);
++  return handled != 0;
++}
++
++/// 按当前键盘布局取按键对应的字符（进程禁用了 IME，这里拿到的是布局字符）。
++static wchar_t vk_char(WPARAM vk, bool shift) {
++  BYTE ks[256] = {0};
++  if (shift) ks[VK_SHIFT] = 0x80;
++  if (GetKeyState(VK_CAPITAL) & 1) ks[VK_CAPITAL] = 0x01;
++  wchar_t buf[8] = L"";
++  const UINT sc = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC);
++  const int n = ToUnicodeEx((UINT)vk, sc, ks, buf, 8, 0, GetKeyboardLayout(0));
++  return (n == 1) ? buf[0] : 0;
++}
++
++/// 文字编辑态的全部按键。返回 true 表示已消费（不穿透到截图确认/取消）。
++static bool text_key(Overlay& ov, HWND parent, WPARAM vk) {
++  const bool ctrl = (GetKeyState(VK_CONTROL) < 0);
++  const bool alt = (GetKeyState(VK_MENU) < 0);
++  const bool shift = (GetKeyState(VK_SHIFT) < 0);
++  const bool composing = !ov.text_comp.empty();
++
++  // Shift 单独点一下 = 中英切换（TSF 用保留键，这里只能自己判）：按下先记下来，
++  // 松开时若这段时间没按过别的键，就在 keyup 里切。
++  if (vk == VK_SHIFT) {
++    ov.text_shift_down = true;
++    ov.text_shift_used = false;
++    return true;
++  }
++  if (ov.text_shift_down) ov.text_shift_used = true;
++
++  if (vk == VK_ESCAPE) {
++    if (composing && ov.text_sess != 0) {
++      heng_clear(ov.text_sess);  // 先撤组字，再按一次才退出
++      ov.text_comp.clear();
++      text_relayout(ov);
++      text_sync_ui(ov);
++      return true;
++    }
++    logf(L"text: Esc 取消");
++    text_close(ov, parent);
++    return true;
++  }
++  if (vk == VK_RETURN) {
++    if (composing && ov.text_sess != 0) {
++      text_feed_core(ov, 0xFF0D, 0);  // 组字中回车：原样上屏
++      return true;
++    }
++    text_apply(ov, parent);
++    return true;
++  }
++  if (ctrl || alt) return false;  // 撤销等快捷键留给覆盖窗
++
++  int mask = shift ? 1 : 0;
++  const int keysym = vk_to_keysym(vk);
++
++  // 组字期间所有键都先进核心：选词、翻页、退格、方向键由 librime 决定
++  if (composing) {
++    if (keysym != 0 && text_feed_core(ov, keysym, mask)) return true;
++    return true;  // 组字中不落到自绘编辑逻辑
++  }
++
++  if (vk == VK_BACK) {
++    if (ov.text_caret > 0 && !ov.text_buf.empty()) {
++      ov.text_buf.erase(ov.text_caret - 1, 1);
++      --ov.text_caret;
++      text_relayout(ov);
++      text_sync_ui(ov);
++    }
++    return true;
++  }
++  if (vk == VK_DELETE) {
++    if (ov.text_caret < ov.text_buf.size()) {
++      ov.text_buf.erase(ov.text_caret, 1);
++      text_relayout(ov);
++      text_sync_ui(ov);
++    }
++    return true;
++  }
++  if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END) {
++    if (vk == VK_LEFT && ov.text_caret > 0) --ov.text_caret;
++    else if (vk == VK_RIGHT && ov.text_caret < ov.text_buf.size()) ++ov.text_caret;
++    else if (vk == VK_HOME) ov.text_caret = 0;
++    else if (vk == VK_END) ov.text_caret = ov.text_buf.size();
++    text_sync_ui(ov);
++    InvalidateRect(parent, nullptr, FALSE);
++    return true;
++  }
++
++  // 可打印键：先问核心（可能起组字），核心不接就按布局字符直接上屏
++  if (keysym != 0 && text_feed_core(ov, keysym, mask)) {
++    InvalidateRect(parent, nullptr, FALSE);
++    return true;
++  }
++  const wchar_t ch = vk_char(vk, shift);
++  if (ch >= 0x20) {
++    std::wstring s(1, ch);
++    text_insert(ov, s);
++    text_relayout(ov);
++    text_sync_ui(ov);
++    InvalidateRect(parent, nullptr, FALSE);
++  }
++  return true;
++}
++
++/// 松开按键：只处理 Shift（点一下切中英），其余不消费。
++static bool text_key_up(Overlay& ov, WPARAM vk) {
++  if (vk != VK_SHIFT) return false;
++  const bool tapped = ov.text_shift_down && !ov.text_shift_used;
++  ov.text_shift_down = false;
++  ov.text_shift_used = false;
++  if (tapped) text_toggle_ascii(ov);
++  return true;
++}
++
++/// 点击落在编辑框里就移动光标，落在外面的返回值交给调用方提交。
++static size_t text_caret_at(const Overlay& ov, POINT p) {
++  const int base = ov.text_edit_rect.left + text_pad();
++  size_t best = 0;
++  int bestd = abs((int)p.x - base);
++  for (size_t i = 1; i <= ov.text_buf.size(); ++i) {
++    const int x = base + text_width_px(ov.text_buf.substr(0, i), ov.font_size);
++    const int d = abs((int)p.x - x);
++    if (d < bestd) {
++      bestd = d;
++      best = i;
++    }
++  }
++  return best;
++}
++
++/// 编辑态：边框、文字、组字串下划线、光标。画在压暗画面之上、工具条之下。
++static void draw_text_editor(Gdiplus::Graphics& g, const Overlay& ov) {
++  const RECT r = ov.text_edit_rect;
++  if (r.right - r.left < 2 || r.bottom - r.top < 2) return;
++  const int pad = text_pad();
++  const int lh = text_line_px(ov.font_size);
++  const int ty = r.top + pad;
++  Gdiplus::Font f(L"Microsoft YaHei UI", (Gdiplus::REAL)imax(12, ov.font_size),
++                  Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
++  const Gdiplus::Color col(255, GetRValue(ov.text_color), GetGValue(ov.text_color),
++                           GetBValue(ov.text_color));
++  Gdiplus::SolidBrush tb(col);
++  if (ov.fill_color != kNoFill) {
++    Gdiplus::SolidBrush fb(gdic(ov.fill_color));
++    // 铺满整个框：注释态的填充块就是「文字 - pad 到 文字 + pad」，同一矩形。
++    g.FillRectangle(&fb, (INT)r.left, (INT)r.top, (INT)(r.right - r.left),
++                    (INT)(r.bottom - r.top));
++  }
++  {
++    Gdiplus::Pen pen(Gdiplus::Color(230, GetRValue(ov.text_color),
++                                    GetGValue(ov.text_color),
++                                    GetBValue(ov.text_color)),
++                     1.0f);
++    g.DrawRectangle(&pen, (INT)r.left, (INT)r.top, (INT)(r.right - r.left - 1),
++                    (INT)(r.bottom - r.top - 1));
++  }
++  const std::wstring before = ov.text_buf.substr(0, ov.text_caret);
++  const std::wstring after = ov.text_buf.substr(ov.text_caret);
++  int x = r.left + pad;
++  auto put = [&](const std::wstring& s) {
++    if (s.empty()) return;
++    g.DrawString(s.c_str(), (INT)s.size(), &f, Gdiplus::PointF((Gdiplus::REAL)x, (Gdiplus::REAL)ty),
++                 &tb);
++    x += text_width_px(s, ov.font_size);
++  };
++  put(before);
++  const int caret_x = x;
++  put(ov.text_comp);
++  if (!ov.text_comp.empty()) {
++    Gdiplus::Pen ul(col, 1.0f);
++    g.DrawLine(&ul, (Gdiplus::REAL)caret_x, (Gdiplus::REAL)(ty + lh - 1), (Gdiplus::REAL)x,
++               (Gdiplus::REAL)(ty + lh - 1));
++  }
++  put(after);
++  Gdiplus::Pen cp(col, 1.0f);
++  g.DrawLine(&cp, (Gdiplus::REAL)caret_x, (Gdiplus::REAL)(r.top + U(3)), (Gdiplus::REAL)caret_x,
++             (Gdiplus::REAL)(r.bottom - U(3)));
++}
++
++
++static void open_size_editor(Overlay& ov, HWND parent, const UiLayout& L) {
++  (void)L;
++  ov.input_mode = 1;
++  ov.size_focus = 0;
++  const RECT s = sel_rect(ov);
++  wchar_t b[32];
++  swprintf_s(b, L"%d", s.right - s.left);
++  ov.size_buf[0] = b;
++  swprintf_s(b, L"%d", s.bottom - s.top);
++  ov.size_buf[1] = b;
++  SetFocus(parent);
++  InvalidateRect(parent, nullptr, FALSE);
++}
++static void close_size_editor(Overlay& ov, HWND parent) {
++  ov.input_mode = 0;
++  SetFocus(parent);
++  InvalidateRect(parent, nullptr, FALSE);
++}
++static double parse_num(const wchar_t* s) {
++  int dots = 0;
++  double whole = 0, frac = 0, scale = 1;
++  bool after = false;
++  for (const wchar_t* p = s; *p; ++p) {
++    if (*p == L'.') {
++      if (++dots > 1 || after) return -1;
++      after = true;
++      continue;
++    }
++    if (*p < L'0' || *p > L'9') return -1;
++    if (after) { scale *= 10; frac += (*p - L'0') / scale; }
++    else whole = whole * 10 + (*p - L'0');
++  }
++  if (s[0] == 0) return -1;
++  return whole + frac;
++}
++static void apply_size_editor(Overlay& ov, HWND parent) {
++  const double wv = parse_num(ov.size_buf[0].c_str()),
++               hv = parse_num(ov.size_buf[1].c_str());
++  // 宽或高为无效值 / ≤0 时与 mac 侧一致：取消这次截图。
++  if (wv <= 0 || hv <= 0) {
++    close_size_editor(ov, parent);
++    logf(L"size: 宽高无效 (%s x %s)，取消",
++         ov.size_buf[0].c_str(), ov.size_buf[1].c_str());
++    DestroyWindow(parent);
++    return;
++  }
++  const RECT s = sel_rect(ov);
++  int W = (int)(wv + 0.5), H = (int)(hv + 0.5);
++  W = imin(W, imin(ov.vw, ov.vw - s.left));
++  H = imin(H, imin(ov.vh, ov.vh - s.top));
++  W = imax(W, 8); H = imax(H, 8);
++  ov.from = POINT{s.left, s.top};
++  ov.to = POINT{s.left + W, s.top + H};
++  ov.has_sel = true;
++  ov.hover_valid = false;
++  logf(L"size: 应用 %dx%d", W, H);
++  close_size_editor(ov, parent);
++}
++
++static void select_primary(Overlay& ov, int i) {
++  if ((int)ov.primary == i) {
++    ov.primary = Primary::None;
++    ov.tool = ShotTool::Pen;
++    ov.has_draft = false;
++  } else {
++    ov.primary = (Primary)i;
++    switch (ov.primary) {
++      case Primary::Shape: ov.tool = ov.shape_kind; break;
++      case Primary::Arrow: ov.tool = ShotTool::Arrow; break;
++      case Primary::Pen: ov.tool = ShotTool::Pen; break;
++      case Primary::Text: ov.tool = ShotTool::Text; break;
++      case Primary::Mosaic:
++        ov.tool = ov.mosaic_brush_mode ? ShotTool::MosaicBrush
++                                       : ShotTool::MosaicRect;
++        break;
++      default: break;
++    }
++  }
++  ov.selected_index = -1;
++  ov.has_draft = false;
++  ov.show_palette = ov.show_custom = ov.show_brush_menu = false;
++  logf(L"tool: primary=%d tool=%d", (int)ov.primary, (int)ov.tool);
++}
++
++/// 滑杆 / 取色拖动：mode 6 = 工具条滑杆，7 = 自定义取色，8 = 圆角滑杆。
++static void apply_drag(Overlay& ov, POINT p, const UiLayout& L) {
++  if (ov.mode == 7) {
++    if (ov.handle == 1) {
++      ov.sat = dclamp((p.x - L.sv.left) / (double)(L.sv.right - L.sv.left), 0, 1);
++      ov.bright = dclamp(1 - (p.y - L.sv.top) / (double)(L.sv.bottom - L.sv.top), 0, 1);
++    } else {
++      ov.hue = dclamp((p.x - L.hue_bar.left) / (double)
++                      (L.hue_bar.right - L.hue_bar.left), 0, 1) * 360.0;
++    }
++    set_active_color(ov, hsv_to_rgb(ov.hue, ov.sat, ov.bright));
++    return;
++  }
++  const RECT* r = nullptr;
++  if (ov.mode == 8) r = &L.info_slider;
++  else {
++    const SbKind k = (SbKind)ov.handle;
++    for (int i = 0; i < L.item_count; ++i)
++      if (L.kinds[i] == k) { r = &L.items[i]; break; }
++  }
++  if (!r || r->right - r->left <= U(10)) return;
++  const double t = dclamp((p.x - r->left - U(5)) /
++                          (double)(r->right - r->left - U(10)), 0, 1);
++  if (ov.mode == 8) {
++    ov.corner_radius = (int)(t * 100 + 0.5);
++    return;
++  }
++  switch ((SbKind)ov.handle) {
++    case SbKind::Slider: ov.line_width = (int)(1 + t * 11 + 0.5); break;
++    case SbKind::FontSlider: ov.font_size = (int)(12 + t * 108 + 0.5); break;
++    case SbKind::MosaicSlider: ov.mosaic_block = (int)(1 + t * 9 + 0.5); break;
++    default: break;
++  }
++}
++
++static void make_draft(Overlay& ov, POINT p) {
++  Annotation a;
++  a.tool = ov.tool;
++  a.color = (ov.tool == ShotTool::Text) ? ov.text_color : ov.color;
++  a.width = is_mosaic(ov.tool) ? ov.brush_size : ov.line_width;
++  a.filled = (ov.tool == ShotTool::Rect || ov.tool == ShotTool::Ellipse) &&
++             ov.shape_filled;
++  a.outline = !ov.shape_filled || (ov.tool != ShotTool::Rect &&
++                                   ov.tool != ShotTool::Ellipse);
++  a.block = ov.mosaic_block;
++  a.blur = ov.mosaic_blur;
++  a.font_size = ov.font_size;
++  a.fill_color = (ov.tool == ShotTool::Text) ? ov.fill_color : kNoFill;
++  a.pts = {p, p};
++  ov.draft = a;
++  ov.has_draft = true;
++}
++
++static void commit_draft(Overlay& ov) {
++  if (!ov.has_draft) return;
++  Annotation& a = ov.draft;
++  const bool freehand = a.tool == ShotTool::Pen || a.tool == ShotTool::MosaicBrush;
++  const bool enough = freehand
++      ? a.pts.size() > 1
++      : (a.pts.size() >= 2 &&
++         (iabs(a.pts[1].x - a.pts[0].x) + iabs(a.pts[1].y - a.pts[0].y) > 2));
++  if (enough) {
++    push_undo(ov);
++    ov.anns.push_back(a);
++    logf(L"annot: 提交 tool=%d pts=%d", (int)a.tool, (int)a.pts.size());
++  }
++  ov.has_draft = false;
++}
++
++static void delete_selected(Overlay& ov) {
++  if (ov.selected_index < 0 || ov.selected_index >= (int)ov.anns.size()) return;
++  push_undo(ov);
++  ov.anns.erase(ov.anns.begin() + ov.selected_index);
++  ov.selected_index = -1;
++}
++
++/// Esc 分级退出：选中注释 → 自定义色 → 色板 → 当前工具 → 取消截图。
++static void esc_step(Overlay& ov, HWND hwnd) {
++  if (ov.input_mode == 1) { close_size_editor(ov, hwnd); return; }
++  if (ov.input_mode == 2) { text_close(ov, hwnd); return; }
++  if (ov.selected_index >= 0) { ov.selected_index = -1; return; }
++  if (ov.show_custom) { ov.show_custom = false; return; }
++  if (ov.show_palette) { ov.show_palette = false; return; }
++  if (ov.show_brush_menu) { ov.show_brush_menu = false; return; }
++  if (ov.primary != Primary::None) {
++    ov.primary = Primary::None;
++    ov.tool = ShotTool::Pen;
++    ov.has_draft = false;
++    return;
++  }
++  logf(L"shot: Esc 取消");
++  DestroyWindow(hwnd);
 +}
 +
 +static void paint(HWND hwnd) {
@@ -4222,102 +6567,638 @@ index 6696b98..b951292 100644
 +  }
 +  PAINTSTRUCT ps;
 +  HDC dc = BeginPaint(hwnd, &ps);
-+  // 有合成缓冲就画在缓冲里再一次贴出（拖动时不闪），没有就直接画窗口 DC。
 +  HDC target = ov->work_ok ? ov->work_dc : dc;
-+  // 整屏先铺压暗版，再把选区按原亮度盖回去 —— 亮区边界就是选区边界。
-+  BitBlt(target, 0, 0, ov->vw, ov->vh, ov->dim_ok ? ov->dim_dc : ov->src_dc, 0, 0,
-+         SRCCOPY);
++  BitBlt(target, 0, 0, ov->vw, ov->vh,
++         ov->dim_ok ? ov->dim_dc : ov->src_dc, 0, 0, SRCCOPY);
 +  if (ov->has_sel) {
-+    RECT sel = sel_rect(*ov);
++    const RECT sel = sel_rect(*ov);
 +    const int w = sel.right - sel.left, h = sel.bottom - sel.top;
-+    if (w > 0 && h > 0) {
-+      BitBlt(target, sel.left, sel.top, w, h, ov->src_dc, sel.left, sel.top, SRCCOPY);
-+      RECT edge = sel;
-+      FrameRect(target, &edge, ov->accent);  // 1px
-+      InflateRect(&edge, -1, -1);
-+      FrameRect(target, &edge, ov->accent);  // 再 1px，合计 2px 够看清
-+      draw_size(target, *ov, sel);
-+    }
++    if (w > 0 && h > 0)
++      BitBlt(target, sel.left, sel.top, w, h, ov->src_dc, sel.left, sel.top,
++             SRCCOPY);
 +  }
-+  draw_hint(target, *ov);
++  if (ov->has_sel) paint_mosaics(target, *ov, 0, 0, true);
++  {
++    Gdiplus::Graphics g(target);
++    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
++    draw_annotations(g, *ov, 0, 0);
++  }
++  if (ov->input_mode == 2) {
++    Gdiplus::Graphics g(target);
++    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
++    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
++    draw_text_editor(g, *ov);
++  }
++  draw_ui(target, *ov, layout(*ov));
 +  if (ov->work_ok) BitBlt(dc, 0, 0, ov->vw, ov->vh, ov->work_dc, 0, 0, SRCCOPY);
 +  EndPaint(hwnd, &ps);
 +}
 +
-+/// 松开鼠标：够大就出图，够小当误触（与 mac 一样不认单点）。
-+static void finish(HWND hwnd) {
-+  Overlay* ov = g_ov;
-+  if (!ov) return;
-+  RECT sel = sel_rect(*ov);
-+  const int w = sel.right - sel.left, h = sel.bottom - sel.top;
-+  if (w >= 4 && h >= 4) {
-+    HDC dc = CreateCompatibleDC(ov->src_dc);
-+    HBITMAP bmp = dc ? CreateCompatibleBitmap(ov->src_dc, w, h) : nullptr;
-+    if (dc && bmp) {
-+      HGDIOBJ old = SelectObject(dc, bmp);
-+      BitBlt(dc, 0, 0, w, h, ov->src_dc, sel.left, sel.top, SRCCOPY);
-+      SelectObject(dc, old);
-+      const bool clip = copy_dib(hwnd, dc, bmp, w, h);
-+      const std::wstring path = shot_path();
-+      const bool saved = save_png(bmp, path);
-+      logf(L"finish: %dx%d 剪贴板=%d 存盘=%d %s", w, h, clip ? 1 : 0, saved ? 1 : 0,
-+           path.c_str());
-+    } else {
-+      logf(L"finish: 选区位图创建失败 GetLastError=%lu", GetLastError());
++/// 光标：工具条与弹层→手形，注释与拖动→手形，把手→缩放，选区内→手形，
++/// 其余→十字（mac updateCursor）。
++static HCURSOR cursor_for(const Overlay& ov, POINT p, const UiLayout& L) {
++  const RECT s = sel_rect(ov);
++  if (!ov.has_sel || s.right - s.left <= 4 || s.bottom - s.top <= 4)
++    return LoadCursorW(nullptr, IDC_CROSS);
++  auto in_any = [&](const RECT* rs, int n) {
++    for (int i = 0; i < n; ++i)
++      if (hit(inflate(rs[i], U(2)), p)) return true;
++    return false;
++  };
++  if (L.has_custom && (hit(inflate(L.sv, U(3)), p) ||
++                       hit(inflate(L.hue_bar, U(4)), p)))
++    return LoadCursorW(nullptr, IDC_HAND);
++  if (L.has_palette && in_any(L.cells, L.cell_count))
++    return LoadCursorW(nullptr, IDC_HAND);
++  if (L.has_pb && (in_any(L.tools, 5) || in_any(L.actions, 5)))
++    return LoadCursorW(nullptr, IDC_HAND);
++  if (L.has_sb && in_any(L.items, L.item_count))
++    return LoadCursorW(nullptr, IDC_HAND);
++  if (annotation_hit(ov, p) >= 0 || ov.mode == 5 || ov.mode == 3)
++    return LoadCursorW(nullptr, IDC_HAND);
++  if (ov.primary != Primary::None)
++    return LoadCursorW(nullptr, IDC_CROSS);
++  if (!sel_locked(ov)) {
++    const int h = hit_selection(ov, p);
++    if (h >= 0 && h <= 7) {
++      switch (h) {
++        case 0: case 7: return LoadCursorW(nullptr, IDC_SIZENWSE);
++        case 2: case 5: return LoadCursorW(nullptr, IDC_SIZENESW);
++        case 1: case 6: return LoadCursorW(nullptr, IDC_SIZENS);
++        default: return LoadCursorW(nullptr, IDC_SIZEWE);
++      }
 +    }
-+    if (bmp) DeleteObject(bmp);
-+    if (dc) DeleteDC(dc);
-+  } else {
-+    logf(L"finish: 选区过小 (%dx%d)，按误触丢弃", w, h);
++    if (hit(s, p)) return LoadCursorW(nullptr, IDC_HAND);
 +  }
-+  DestroyWindow(hwnd);
++  return LoadCursorW(nullptr, IDC_CROSS);
 +}
 +
-+static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
++/// 鼠标停在工具按钮上时给出名字（mac updateTip）。
++static void update_tip(Overlay& ov, POINT p, const UiLayout& L) {
++  ov.tip.clear();
++  ov.tip_anchor = RECT{};
++  const RECT s = sel_rect(ov);
++  if (!ov.has_sel || s.right - s.left <= 4 || s.bottom - s.top <= 4) return;
++  auto set = [&](const wchar_t* t, const RECT& a) {
++    ov.tip = t;
++    ov.tip_anchor = a;
++  };
++  if (L.has_pb) {
++    static const wchar_t* tn[5] = {L"形状", L"箭头", L"画笔", L"文字",
++                                   L"马赛克"};
++    for (int i = 0; i < 5; ++i)
++      if (hit(inflate(L.tools[i], U(2)), p)) { set(tn[i], L.tools[i]); return; }
++    static const wchar_t* an[5] = {L"撤销 Ctrl+Z", L"提取文字",
++                                   L"取消 Esc", L"保存到文件夹",
++                                   L"完成 Enter"};
++    for (int j = 0; j < 5; ++j)
++      if (hit(inflate(L.actions[j], U(2)), p)) { set(an[j], L.actions[j]); return; }
++  }
++  if (L.has_sb) {
++    for (int i = 0; i < L.item_count; ++i) {
++      if (!hit(inflate(L.items[i], U(2)), p)) continue;
++      const wchar_t* name = L"粗细";
++      switch (L.kinds[i]) {
++        case SbKind::ShapeRect: name = L"矩形"; break;
++        case SbKind::ShapeEllipse: name = L"圆形"; break;
++        case SbKind::ShapeLine: name = L"画线"; break;
++        case SbKind::Outline: name = L"外框"; break;
++        case SbKind::Filled: name = L"填充"; break;
++        case SbKind::SegMosaic: name = L"马赛克"; break;
++        case SbKind::SegBlur: name = L"模糊"; break;
++        case SbKind::SegBrush: name = L"涂抹（点此选粗细）"; break;
++        case SbKind::SegFrame: name = L"框选"; break;
++        case SbKind::MosaicSlider:
++          name = ov.mosaic_blur ? L"模糊半径" : L"像素大小"; break;
++        case SbKind::TextColor: name = L"字色"; break;
++        case SbKind::TextFill: name = L"填充"; break;
++        case SbKind::FontSlider: name = L"字号"; break;
++        case SbKind::Swatch: name = L"颜色"; break;
++        case SbKind::Arrow: name = L"更多颜色"; break;
++        default: break;
++      }
++      set(name, L.items[i]);
++      return;
++    }
++  }
++}
++
++static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam,
++                                 LPARAM lparam) {
 +  Overlay* ov = g_ov;
 +  switch (msg) {
-+    case WM_MOUSEACTIVATE:
-+      // 覆盖窗要在拖选的同时拿键盘（Esc），但不要惊动宿主窗口的 Z 序。
-+      return MA_ACTIVATE;
-+    case WM_ERASEBKGND:
-+      return 1;  // 整屏由 paint 一次铺满
-+    case WM_SETCURSOR:
-+      SetCursor(LoadCursorW(nullptr, IDC_CROSS));
++    case WM_MOUSEACTIVATE: return MA_ACTIVATE;
++    case WM_ERASEBKGND: return 1;
++    case WM_SETCURSOR: {
++      if (!ov || LOWORD(lparam) != HTCLIENT)
++        return DefWindowProcW(hwnd, msg, wparam, lparam);
++      POINT cp{};
++      GetCursorPos(&cp);
++      ScreenToClient(hwnd, &cp);
++      SetCursor(cursor_for(*ov, cp, layout(*ov)));
 +      return TRUE;
-+    case WM_PAINT:
-+      paint(hwnd);
-+      return 0;
-+    case WM_LBUTTONDOWN:
++    }
++    case WM_PAINT: paint(hwnd); return 0;
++    case WM_CTLCOLOREDIT: {
++      HDC edc = (HDC)wparam;
++      SetTextColor(edc, RGB(240, 240, 240));
++      SetBkColor(edc, RGB(45, 45, 48));
++      return (LRESULT)edit_bg();
++    }
++    case WM_LBUTTONDOWN: {
 +      if (!ov) return 0;
-+      ov->from.x = ov->to.x = GET_X_LPARAM(lparam);
-+      ov->from.y = ov->to.y = GET_Y_LPARAM(lparam);
++      POINT p = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
++      const UiLayout L = layout(*ov);
++      ov->tip.clear();
++
++      if (hit(close_box(*ov), p)) {
++        logf(L"shot: 点 ✕ 取消");
++        DestroyWindow(hwnd);
++        return 0;
++      }
++      // 输入面板优先：点确认应用，点输入框切换当前编辑框，点外面
++      // 宽高面板关闭、文字注释提交（mac mouseDown）。
++      // 文字编辑点编辑框外时，提交之后这次点击继续往下分派给工具条 / 色板 /
++      // 选区，否则点关闭、换填充色这些都只在第一次把编辑框关掉，要再点一次
++      // 才命中按钮（mac 的 mouseDown 也是先 finishTextEditing 再继续处理）。
++      if (ov->input_mode == 2) {
++        if (hit(ov->text_edit_rect, p)) {
++          ov->text_caret = text_caret_at(*ov, p);
++          text_sync_ui(*ov);
++          InvalidateRect(hwnd, nullptr, FALSE);
++          return 0;
++        }
++        text_apply(*ov, hwnd);
++      } else if (ov->input_mode == 1) {
++        if (L.has_size && hit(L.size_confirm, p)) {
++          apply_size_editor(*ov, hwnd);
++        } else if (L.has_size) {
++          if (hit(L.size_w, p)) ov->size_focus = 0;
++          else if (hit(L.size_h, p)) ov->size_focus = 1;
++          else if (!hit(L.size_editor, p)) close_size_editor(*ov, hwnd);
++        } else {
++          close_size_editor(*ov, hwnd);
++        }
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      if (ov->show_custom) {
++        if (hit(L.sv, p)) {
++          ov->mode = 7; ov->handle = 1;
++          SetCapture(hwnd); apply_drag(*ov, p, L);
++          InvalidateRect(hwnd, nullptr, FALSE); return 0;
++        }
++        if (hit(inflate(L.hue_bar, 4), p)) {
++          ov->mode = 7; ov->handle = 2;
++          SetCapture(hwnd); apply_drag(*ov, p, L);
++          InvalidateRect(hwnd, nullptr, FALSE); return 0;
++        }
++        if (hit(L.custom, p)) return 0;
++        ov->show_custom = false;
++      }
++      if (ov->show_palette) {
++        for (int i = 0; i < L.cell_count; ++i) {
++          if (!hit(L.cells[i], p)) continue;
++          const int n = L.cell_count;
++          if (i == n - 1) {
++            ov->show_custom = !ov->show_custom;
++            if (ov->show_custom) sync_custom(*ov);
++          } else if (ov->palette_target == PaletteTarget::Fill && i == 0) {
++            ov->fill_color = kNoFill;
++          } else {
++            const int idx = ov->palette_target == PaletteTarget::Fill ? i - 1 : i;
++            if (idx >= 0 && idx < 11) set_active_color(*ov, kPresets[idx]);
++          }
++          ov->show_palette = false;
++          InvalidateRect(hwnd, nullptr, FALSE);
++          return 0;
++        }
++        ov->show_palette = false;
++      }
++      if (L.has_brush) {
++        const int sizes[3] = {10, 20, 32};
++        for (int i = 0; i < 3; ++i) {
++          if (hit(L.brush_dots[i], p)) {
++            ov->brush_size = sizes[i];
++            ov->show_brush_menu = false;
++            InvalidateRect(hwnd, nullptr, FALSE);
++            return 0;
++          }
++        }
++        ov->show_brush_menu = false;
++      }
++      if (L.has_info) {
++        if (hit(L.info_slider, p)) {
++          ov->mode = 8; ov->handle = 0;
++          SetCapture(hwnd); apply_drag(*ov, p, L);
++          InvalidateRect(hwnd, nullptr, FALSE); return 0;
++        }
++        if (hit(L.info_size, p)) {
++          open_size_editor(*ov, hwnd, layout(*ov));
++          return 0;
++        }
++      }
++      if (L.has_sb) {
++        for (int i = 0; i < L.item_count; ++i) {
++          if (!hit(inflate(L.items[i], 2), p)) continue;
++          const SbKind k = L.kinds[i];
++          switch (k) {
++            case SbKind::ShapeRect: case SbKind::ShapeEllipse: case SbKind::ShapeLine:
++              ov->shape_kind = k == SbKind::ShapeRect ? ShotTool::Rect :
++                               k == SbKind::ShapeEllipse ? ShotTool::Ellipse
++                                                         : ShotTool::Line;
++              if (ov->shape_kind == ShotTool::Line) ov->shape_filled = false;
++              ov->tool = ov->shape_kind;
++              break;
++            case SbKind::Outline:
++              ov->shape_filled = false; ov->tool = ov->shape_kind; break;
++            case SbKind::Filled:
++              if (ov->shape_kind != ShotTool::Line) {
++                ov->shape_filled = true; ov->tool = ov->shape_kind;
++              }
++              break;
++            case SbKind::SegMosaic: ov->mosaic_blur = false; break;
++            case SbKind::SegBlur: ov->mosaic_blur = true; break;
++            case SbKind::SegBrush:
++              ov->mosaic_brush_mode = true; ov->tool = ShotTool::MosaicBrush;
++              ov->show_brush_menu = true;
++              break;
++            case SbKind::SegFrame:
++              ov->mosaic_brush_mode = false; ov->tool = ShotTool::MosaicRect;
++              ov->show_brush_menu = false;
++              break;
++            case SbKind::TextColor: case SbKind::TextFill:
++              ov->palette_target = k == SbKind::TextColor
++                  ? PaletteTarget::Text : PaletteTarget::Fill;
++              ov->palette_anchor = L.items[i];
++              ov->show_palette = true;
++              ov->show_custom = false;
++              break;
++            case SbKind::Swatch: case SbKind::Arrow:
++              ov->palette_target = PaletteTarget::Shape;
++              ov->palette_anchor = L.items[i];
++              ov->show_palette = !ov->show_palette;
++              ov->show_custom = false;
++              break;
++            case SbKind::Slider: case SbKind::FontSlider: case SbKind::MosaicSlider:
++              ov->mode = 6; ov->handle = (int)k;
++              SetCapture(hwnd); apply_drag(*ov, p, L);
++              InvalidateRect(hwnd, nullptr, FALSE); return 0;
++            default: break;
++          }
++          InvalidateRect(hwnd, nullptr, FALSE);
++          return 0;
++        }
++      }
++      if (L.has_pb) {
++        for (int i = 0; i < 5; ++i) {
++          if (hit(inflate(L.tools[i], 2), p)) {
++            select_primary(*ov, i);
++            InvalidateRect(hwnd, nullptr, FALSE);
++            return 0;
++          }
++        }
++        for (int j = 0; j < 5; ++j) {
++          if (!hit(inflate(L.actions[j], 3), p)) continue;
++          if (j == 0) undo(*ov);
++          else if (j == 1) { extract_text(hwnd); return 0; }
++          else if (j == 2) { DestroyWindow(hwnd); return 0; }
++          else if (j == 3) { save_to_folder(hwnd); return 0; }
++          else { finish(hwnd); return 0; }
++          InvalidateRect(hwnd, nullptr, FALSE);
++          return 0;
++        }
++      }
++
++      const RECT sel = sel_rect(*ov);
++      const bool in_sel = hit(sel, p);
++      // 点中已有注释：选中并可拖动。画笔 / 涂抹是连续落笔，不参与选中，
++      // 否则在已有图形上就画不下去（mac mouseDown 的 freehand 判定）。
++      const bool freehand = ov->primary != Primary::None &&
++          (ov->tool == ShotTool::Pen || ov->tool == ShotTool::MosaicBrush);
++      const int ai = annotation_hit(*ov, p);
++      if (!freehand && ai >= 0) {
++        // 文字注释：同一处短时间内连点第二次 = 二次编辑（mac clickCount >= 2）。
++        // 第一次按下会起拖动并 SetCapture，系统双击消息在捕获状态下不保证送达，
++        // 这里按时间 + 位置 + 同一条注释自己判一次。
++        if (ov->anns[ai].tool == ShotTool::Text) {
++          const POINT anchor_pt = ov->anns[ai].pts[0];
++          const DWORD now = GetTickCount();
++          const bool again =
++              ov->text_click_valid && ov->text_click_anchor.x == anchor_pt.x &&
++              ov->text_click_anchor.y == anchor_pt.y &&
++              (DWORD)(now - ov->text_click_ms) <= GetDoubleClickTime() &&
++              iabs(p.x - ov->text_click.x) <= U(5) &&
++              iabs(p.y - ov->text_click.y) <= U(5);
++          if (again) {
++            ov->text_click_valid = false;
++            ov->text_color = ov->anns[ai].color;
++            ov->font_size = ov->anns[ai].font_size;
++            ov->fill_color = ov->anns[ai].fill_color;
++            logf(L"text: 连点两次，重进编辑 idx=%d", ai);
++            text_open(*ov, hwnd, anchor_pt, ai);
++            return 0;
++          }
++          ov->text_click_valid = true;
++          ov->text_click_ms = now;
++          ov->text_click = p;
++          ov->text_click_anchor = anchor_pt;
++        }
++        ov->selected_index = ai;
++        ov->ann_drag_index = ai;
++        ov->ann_drag_start = p;
++        ov->ann_drag_origins = ov->anns[ai].pts;
++        ov->ann_drag_moved = false;
++        ov->mode = 5;
++        SetCapture(hwnd);
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      ov->selected_index = -1;
++      ov->text_click_valid = false;  // 点到别处，上一击不算数
++      if (ov->primary != Primary::None && in_sel &&
++          ov->tool == ShotTool::Text) {
++        text_open(*ov, hwnd, p, -1);
++        return 0;
++      }
++      if (ov->primary != Primary::None && in_sel) {
++        make_draft(*ov, p);
++        ov->drag_start = p;
++        ov->mode = 4;
++        SetCapture(hwnd);
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      if (sel_locked(*ov)) {
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      const int h = hit_selection(*ov, p);
++      // 选区确立后点选区外的空白：selected_index 已在上方清空，这里刷新
++      // 取消选中框后直接返回，不塌缩选区、不重新框选。macOS 的 mouseDown
++      // 在此同样直接返回；此前把 from/to 缩成点击点并立刻重绘，按下到松手
++      // 之间整屏压暗又恢复，看起来像一次闪烁。
++      if (ov->has_sel && sel.right - sel.left > 4 &&
++          sel.bottom - sel.top > 4 && h < 0) {
++        ov->hover_valid = false;
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      ov->drag_start = p;
++      ov->press_at = p;
 +      ov->dragging = true;
-+      ov->has_sel = true;
++      ov->moved = false;
++      ov->sel_before = sel;
++      ov->hover_valid = false;
++      if (h >= 0 && h <= 7) {
++        ov->mode = 2; ov->handle = h; ov->origin = sel;
++      } else if (h == 8) {
++        ov->mode = 3; ov->handle = -1; ov->origin = sel;
++      } else {
++        ov->mode = 1; ov->handle = -1;
++        ov->from = p; ov->to = p; ov->has_sel = true;
++      }
 +      SetCapture(hwnd);
 +      InvalidateRect(hwnd, nullptr, FALSE);
 +      return 0;
-+    case WM_MOUSEMOVE:
-+      if (!ov || !ov->dragging) return 0;
-+      ov->to.x = GET_X_LPARAM(lparam);
-+      ov->to.y = GET_Y_LPARAM(lparam);
++    }
++    case WM_MOUSEMOVE: {
++      if (!ov) return 0;
++      POINT p = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
++      const UiLayout L = layout(*ov);
++      if (ov->mode == 6 || ov->mode == 7 || ov->mode == 8) {
++        apply_drag(*ov, p, L);
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      if (ov->mode == 4 && ov->has_draft) {
++        if (ov->draft.tool == ShotTool::Pen ||
++            ov->draft.tool == ShotTool::MosaicBrush) {
++          if (ov->draft.pts.empty() ||
++              iabs(p.x - ov->draft.pts.back().x) +
++                      iabs(p.y - ov->draft.pts.back().y) > 1)
++            ov->draft.pts.push_back(p);
++        } else if (ov->draft.pts.size() >= 2) {
++          ov->draft.pts[1] = p;
++        }
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      if (ov->mode == 5 && ov->ann_drag_index >= 0 &&
++          ov->ann_drag_index < (int)ov->anns.size()) {
++        const int dx = p.x - ov->ann_drag_start.x;
++        const int dy = p.y - ov->ann_drag_start.y;
++        if (!ov->ann_drag_moved && iabs(dx) + iabs(dy) > 1) {
++          push_undo(*ov);
++          ov->ann_drag_moved = true;
++        }
++        if (ov->ann_drag_moved) {
++          Annotation& a = ov->anns[ov->ann_drag_index];
++          for (size_t i = 0; i < a.pts.size() && i < ov->ann_drag_origins.size(); ++i)
++            a.pts[i] = POINT{ov->ann_drag_origins[i].x + dx,
++                             ov->ann_drag_origins[i].y + dy};
++        }
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      if (ov->mode == 1) {
++        ov->to = p;
++        if (iabs(p.x - ov->press_at.x) + iabs(p.y - ov->press_at.y) > 1)
++          ov->moved = true;
++      } else if (ov->mode == 3) {
++        const int dx = p.x - ov->drag_start.x, dy = p.y - ov->drag_start.y;
++        ov->from = POINT{ov->origin.left + dx, ov->origin.top + dy};
++        ov->to = POINT{ov->origin.right + dx, ov->origin.bottom + dy};
++      } else if (ov->mode == 2) {
++        const int dx = p.x - ov->drag_start.x, dy = p.y - ov->drag_start.y;
++        RECT r = ov->origin;
++        switch (ov->handle) {
++          case 0: r.left += dx; r.top += dy; break;
++          case 1: r.top += dy; break;
++          case 2: r.right += dx; r.top += dy; break;
++          case 3: r.left += dx; break;
++          case 4: r.right += dx; break;
++          case 5: r.left += dx; r.bottom += dy; break;
++          case 6: r.bottom += dy; break;
++          case 7: r.right += dx; r.bottom += dy; break;
++          default: break;
++        }
++        if (r.right - r.left > 1 && r.bottom - r.top > 1) {
++          ov->from = POINT{r.left, r.top};
++          ov->to = POINT{r.right, r.bottom};
++        }
++      } else {
++        // 空闲：选区无效时探测鼠标下的顶层窗口，画蓝框。
++        if (!ov->has_sel || sel_rect(*ov).right - sel_rect(*ov).left <= 4 ||
++            sel_rect(*ov).bottom - sel_rect(*ov).top <= 4)
++          probe_window(*ov, p);
++        update_tip(*ov, p, L);
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
 +      InvalidateRect(hwnd, nullptr, FALSE);
 +      return 0;
-+    case WM_LBUTTONUP:
++    }
++    case WM_LBUTTONUP: {
 +      if (!ov) return 0;
-+      ov->to.x = GET_X_LPARAM(lparam);
-+      ov->to.y = GET_Y_LPARAM(lparam);
++      if (ov->mode == 4) commit_draft(*ov);
++      if (ov->mode == 1 && !ov->moved && ov->hover_valid &&
++          ov->hover_rect.right - ov->hover_rect.left > 4 &&
++          ov->hover_rect.bottom - ov->hover_rect.top > 4) {
++        // 未拖动的单击采用窗口矩形（窗口级截图）。
++        ov->from = POINT{ov->hover_rect.left, ov->hover_rect.top};
++        ov->to = POINT{ov->hover_rect.right, ov->hover_rect.bottom};
++        ov->has_sel = true;
++        logf(L"window: 单击选中 %dx%d",
++             ov->hover_rect.right - ov->hover_rect.left,
++             ov->hover_rect.bottom - ov->hover_rect.top);
++      }
++      if (ov->mode == 1) {
++        const RECT s = sel_rect(*ov);
++        if (s.right - s.left < 4 || s.bottom - s.top < 4) {
++          ov->from = POINT{ov->sel_before.left, ov->sel_before.top};
++          ov->to = POINT{ov->sel_before.right, ov->sel_before.bottom};
++          ov->has_sel = !empty_rect(ov->sel_before);
++        } else {
++          ov->window_id = nullptr;
++        }
++      }
++      ov->mode = 0;
++      ov->handle = -1;
 +      ov->dragging = false;
++      ov->ann_drag_index = -1;
 +      ReleaseCapture();
-+      finish(hwnd);
++      InvalidateRect(hwnd, nullptr, FALSE);
 +      return 0;
++    }
++    case WM_LBUTTONDBLCLK: {
++      if (!ov) return 0;
++      // 双击只用于二次编辑文字注释（mac `clickCount >= 2` 的唯一用途）。确认走
++      // 回车与工具条 ✓，双击不做确认 —— 否则在选区里连点两次就退出截图。
++      if (ov->input_mode != 0) return 0;
++      POINT p = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
++      const int ai = annotation_hit(*ov, p);
++      if (ai >= 0 && ov->anns[ai].tool == ShotTool::Text) {
++        // 用它自己的样式重新进编辑（mac editExistingText）
++        ov->text_color = ov->anns[ai].color;
++        ov->font_size = ov->anns[ai].font_size;
++        ov->fill_color = ov->anns[ai].fill_color;
++        text_open(*ov, hwnd, ov->anns[ai].pts[0], ai);
++        return 0;
++      }
++      return 0;
++    }
 +    case WM_RBUTTONUP:
-+    case WM_KEYDOWN:
-+      if (msg == WM_KEYDOWN && wparam != VK_ESCAPE) return 0;
 +      ReleaseCapture();
 +      DestroyWindow(hwnd);
 +      return 0;
++    case WM_KEYDOWN: {
++      if (!ov) return 0;
++      // 宽高面板 / 文字编辑期间，按键只作用于输入，绝不穿透去确认或取消截图。
++      if (ov->input_mode != 0) {
++        if (ov->input_mode == 1) {
++          std::wstring& buf = ov->size_buf[ov->size_focus];
++          wchar_t c = 0;
++          if (wparam >= L'0' && wparam <= L'9') c = (wchar_t)wparam;
++          else if (wparam >= VK_NUMPAD0 && wparam <= VK_NUMPAD9)
++            c = (wchar_t)(L'0' + (wparam - VK_NUMPAD0));
++          else if (wparam == VK_OEM_PERIOD || wparam == VK_DECIMAL)
++            c = L'.';
++          if (c == L'.') {
++            if (!buf.empty() && buf.find(L'.') == std::wstring::npos)
++              buf.push_back(c);
++          } else if (c != 0) {
++            if (buf.size() < 12) buf.push_back(c);
++          } else if (wparam == VK_BACK) {
++            if (!buf.empty()) buf.pop_back();
++          } else if (wparam == VK_DELETE) {
++            buf.clear();
++          } else if (wparam == VK_TAB || wparam == VK_LEFT ||
++                     wparam == VK_RIGHT) {
++            ov->size_focus ^= 1;
++          } else if (wparam == VK_RETURN) {
++            apply_size_editor(*ov, hwnd);
++          } else if (wparam == VK_ESCAPE) {
++            close_size_editor(*ov, hwnd);
++          }
++          InvalidateRect(hwnd, nullptr, FALSE);
++          return 0;
++        }
++        // 文字编辑：按键先喂 core 会话（组字/选词/翻页），自绘编辑逻辑兜底。
++        text_key(*ov, hwnd, wparam);
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      const bool ctrl = (GetKeyState(VK_CONTROL) < 0);
++      const bool shift = (GetKeyState(VK_SHIFT) < 0);
++      if (ctrl && (wparam == L'Z' || wparam == L'z')) {
++        if (shift) redo(*ov); else undo(*ov);
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      if (ctrl && wparam == L'Y') {
++        redo(*ov);
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      if (wparam == VK_ESCAPE) { esc_step(*ov, hwnd); return 0; }
++      if (wparam == VK_RETURN) {
++        logf(L"shot: 回车确认");
++        finish(hwnd);
++        return 0;
++      }
++      if (wparam == VK_DELETE || wparam == VK_BACK) {
++        delete_selected(*ov);
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      const int step = shift ? 1 : 5;
++      if (wparam == VK_LEFT || wparam == VK_RIGHT ||
++          wparam == VK_UP || wparam == VK_DOWN) {
++        const int dx = wparam == VK_LEFT ? -step : wparam == VK_RIGHT ? step : 0;
++        const int dy = wparam == VK_UP ? -step : wparam == VK_DOWN ? step : 0;
++        if (ov->selected_index >= 0 &&
++            ov->selected_index < (int)ov->anns.size()) {
++          push_undo(*ov);
++          for (auto& q : ov->anns[ov->selected_index].pts) {
++            q.x += dx; q.y += dy;
++          }
++        } else if (!sel_locked(*ov) && ov->has_sel) {
++          RECT s = sel_rect(*ov);
++          if (wparam == VK_LEFT) s.right -= step;
++          else if (wparam == VK_RIGHT) s.right += step;
++          else if (wparam == VK_UP) { s.top -= step; s.bottom += step; }
++          else { s.top += step; s.bottom -= step; }
++          s.right = iclamp(s.right, s.left + 8, ov->vw);
++          s.bottom = iclamp(s.bottom, s.top + 8, ov->vh);
++          ov->from = POINT{s.left, s.top};
++          ov->to = POINT{s.right, s.bottom};
++        }
++        InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      return 0;
++    }
++    case WM_KEYUP:
++      if (ov && ov->input_mode == 2) {
++        if (text_key_up(*ov, wparam)) InvalidateRect(hwnd, nullptr, FALSE);
++        return 0;
++      }
++      return 0;
++    // 文字编辑自己处理 WM_KEYDOWN，字符上屏由 core 与本文件的插入逻辑完成；
++    // WM_CHAR 再处理一次会重复上屏。
++    case WM_CHAR:
++      return 0;
++    case WM_TIMER:
++      if (wparam == kWatchdog) {
++        logf(L"shot: 看门狗到期，自动取消");
++        DestroyWindow(hwnd);
++      }
++      return 0;
 +    case WM_DESTROY:
 +      logf(L"shot: WM_DESTROY %p", hwnd);
++      KillTimer(hwnd, kWatchdog);
++      if (GetCapture() == hwnd) ReleaseCapture();
 +      if (ov && ov->hwnd == hwnd) {
 +        g_ov = nullptr;
 +        release(ov);
@@ -4326,6 +7207,935 @@ index 6696b98..b951292 100644
 +    default:
 +      return DefWindowProcW(hwnd, msg, wparam, lparam);
 +  }
++}
++
++// ---------------------------------------------------------------------------
++// 输出层与入口：确认 / 保存到文件夹 / 打开覆盖窗 / 主线程落点
++// ---------------------------------------------------------------------------
++
++/// 回车 / ✓ / 双击：合成后进剪贴板与桌面 PNG。
++static void finish(HWND hwnd) {
++  Overlay* ov = g_ov;
++  if (!ov) return;
++  // 还在编辑文字：先落地，否则合成用的是注释里的旧文本，刚打的字全丢。
++  if (ov->input_mode == 2) text_apply(*ov, hwnd);
++  const RECT sel = sel_rect(*ov);
++  const int w = sel.right - sel.left, h = sel.bottom - sel.top;
++  if (w < 4 || h < 4) {
++    logf(L"finish: 无有效选区 (%dx%d)，继续等待调整", w, h);
++    return;
++  }
++  Dib out;
++  if (!composite(*ov, sel, out)) {
++    logf(L"finish: 合成失败 GetLastError=%lu", GetLastError());
++    return;
++  }
++  bool clip = false;
++  HBITMAP flat = flatten_for_clipboard(*ov, out);
++  if (flat) {
++    HDC d = CreateCompatibleDC(ov->src_dc);
++    clip = copy_dib(g_host ? g_host : hwnd, d, flat, w, h);
++    DeleteDC(d);
++    DeleteObject(flat);
++  }
++  // 圆角 PNG 的透明区域在 24 位 CF_DIB 里无法表达，另放带 alpha 的 CF_DIBV5。
++  if (ov->corner_radius > 0)
++    copy_dibv5(g_host ? g_host : hwnd, w, h, out.bits, out.stride);
++  const std::wstring path = shot_path();
++  const bool saved = save_png_argb(w, h, out.bits, out.stride, path);
++  logf(L"finish: %dx%d 剪贴板=%d 存盘=%d 注释=%d 圆角=%d %s", w, h,
++       clip ? 1 : 0, saved ? 1 : 0, (int)ov->anns.size(), ov->corner_radius,
++       path.c_str());
++  out.free();
++  DestroyWindow(hwnd);
++}
++
++/// ⤓：选目录保存，不写剪贴板、不写桌面。覆盖窗是置顶窗，不收起会压住
++/// 系统文件夹对话框，故先隐藏；取消选择时再显示回来。
++static void save_to_folder(HWND hwnd) {
++  Overlay* ov = g_ov;
++  if (!ov) return;
++  if (ov->input_mode == 2) text_apply(*ov, hwnd);
++  const RECT sel = sel_rect(*ov);
++  const int w = sel.right - sel.left, h = sel.bottom - sel.top;
++  if (w < 4 || h < 4) {
++    logf(L"save: 无有效选区 (%dx%d)", w, h);
++    return;
++  }
++  Dib out;
++  if (!composite(*ov, sel, out)) {
++    logf(L"save: 合成失败 GetLastError=%lu", GetLastError());
++    return;
++  }
++  ShowWindow(hwnd, SW_HIDE);
++  BROWSEINFOW bi{};
++  bi.hwndOwner = nullptr;
++  bi.lpszTitle = L"选择保存截图的文件夹";
++  bi.ulFlags = BIF_RETURNONLYFSDIRS;
++  wchar_t buf[MAX_PATH] = L"";
++  LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
++  std::wstring dir;
++  if (pidl) {
++    if (SHGetPathFromIDListW(pidl, buf)) dir = buf;
++    CoTaskMemFree(pidl);
++  }
++  if (dir.empty()) {
++    logf(L"save: 取消选择目录");
++    out.free();
++    ShowWindow(hwnd, SW_SHOW);
++    SetForegroundWindow(hwnd);
++    SetFocus(hwnd);
++    return;
++  }
++  std::wstring file = dir + L"\\" + stamp() + L".png";
++  const bool saved = save_png_argb(w, h, out.bits, out.stride, file);
++  logf(L"save: %dx%d 存盘=%d 注释=%d %s", w, h, saved ? 1 : 0,
++       (int)ov->anns.size(), file.c_str());
++  out.free();
++  DestroyWindow(hwnd);
++}
++
++// ---------------------------------------------------------------------------
++// 截图取字（OCR）
++// ocr/ 是独立的 Rust cdylib（tract 解释 ONNX），导出纯 C ABI；dll 与模型放在
++// exe 同目录（heng_ocr.dll + data\ocr\{det.onnx,rec.onnx,keys.txt}）。
++// 结果面板与 mac TextResultPanel 对应：左侧图片预览 + 底部复制/保存/重新识别/
++// 关闭，右侧只读文字区；识别在后台线程，空闲 90 秒卸载模型。
++// ---------------------------------------------------------------------------
++
++using OcrLoadFn = int (*)(const char*, const char*, const char*);
++using OcrRecognizeFn = char* (*)(const unsigned char*, size_t);
++using OcrFreeFn = void (*)(char*);
++using OcrUnloadFn = void (*)();
++using OcrErrorFn = char* (*)();
++
++struct OcrLib {
++  HMODULE mod = nullptr;
++  OcrLoadFn load = nullptr;
++  OcrRecognizeFn recognize = nullptr;
++  OcrFreeFn free_json = nullptr;
++  OcrUnloadFn unload = nullptr;
++  OcrErrorFn error = nullptr;
++  bool ready = false;
++  bool failed = false;
++};
++static OcrLib g_ocr;
++static std::mutex g_ocr_mu;
++
++static const UINT_PTR kOcrIdle = 0x0C51;  // 空闲卸载模型
++static const UINT_PTR kOcrWarm = 0x0C52;  // 覆盖窗打开后预热
++static const UINT kOcrIdleMs = 90000;
++
++static std::string wide_to_utf8(const std::wstring& w) {
++  if (w.empty()) return std::string();
++  const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
++                                    nullptr, 0, nullptr, nullptr);
++  if (n <= 0) return std::string();
++  std::string s((size_t)n, '\0');
++  WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr,
++                      nullptr);
++  return s;
++}
++static std::wstring utf8_to_wide(const std::string& s) {
++  if (s.empty()) return std::wstring();
++  const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(),
++                                    nullptr, 0);
++  if (n <= 0) return std::wstring();
++  std::wstring w((size_t)n, L'\0');
++  MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
++  return w;
++}
++static std::wstring exe_dir() {
++  wchar_t p[MAX_PATH] = L"";
++  const DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
++  if (n == 0 || n >= MAX_PATH) return std::wstring(L".");
++  std::wstring s(p, (size_t)n);
++  const size_t k = s.find_last_of(L"\\/");
++  return k == std::wstring::npos ? std::wstring(L".") : s.substr(0, k);
++}
++
++/// 加载 dll 与模型。失败只记一次日志，之后直接返回 false。
++static bool ocr_open_locked() {
++  if (g_ocr.ready) return true;
++  if (g_ocr.failed) return false;
++  const std::wstring dir = exe_dir();
++  const std::wstring dll = dir + L"\\heng_ocr.dll";
++  if (!g_ocr.mod) {
++    g_ocr.mod = LoadLibraryW(dll.c_str());
++    if (!g_ocr.mod) {
++      logf(L"ocr: LoadLibrary 失败 err=%lu %s", GetLastError(), dll.c_str());
++      g_ocr.failed = true;
++      return false;
++    }
++    g_ocr.load = (OcrLoadFn)GetProcAddress(g_ocr.mod, "heng_ocr_load");
++    g_ocr.recognize =
++        (OcrRecognizeFn)GetProcAddress(g_ocr.mod, "heng_ocr_recognize");
++    g_ocr.free_json = (OcrFreeFn)GetProcAddress(g_ocr.mod, "heng_ocr_free");
++    g_ocr.unload = (OcrUnloadFn)GetProcAddress(g_ocr.mod, "heng_ocr_unload");
++    g_ocr.error = (OcrErrorFn)GetProcAddress(g_ocr.mod, "heng_ocr_error");
++  }
++  if (!g_ocr.load || !g_ocr.recognize || !g_ocr.free_json) {
++    logf(L"ocr: heng_ocr.dll 缺少导出符号");
++    g_ocr.failed = true;
++    return false;
++  }
++  const std::string det = wide_to_utf8(dir + L"\\data\\ocr\\det.onnx");
++  const std::string rec = wide_to_utf8(dir + L"\\data\\ocr\\rec.onnx");
++  const std::string keys = wide_to_utf8(dir + L"\\data\\ocr\\keys.txt");
++  const int rc = g_ocr.load(det.c_str(), rec.c_str(), keys.c_str());
++  if (rc != 0) {
++    std::wstring msg;
++    if (g_ocr.error) {
++      if (char* e = g_ocr.error()) {
++        msg = utf8_to_wide(e);
++        g_ocr.free_json(e);
++      }
++    }
++    logf(L"ocr: 模型加载失败 rc=%d %s", rc, msg.c_str());
++    g_ocr.failed = true;
++    return false;
++  }
++  g_ocr.ready = true;
++  logf(L"ocr: 模型已加载 %s", dir.c_str());
++  return true;
++}
++static bool ocr_open() {
++  std::lock_guard<std::mutex> g(g_ocr_mu);
++  return ocr_open_locked();
++}
++/// 空闲卸载：输入法常驻进程不宜长时间占着十几 MB 模型。
++/// 连 dll 一起卸掉，下次用时重新映射：既收回模块地址空间，也让构建脚本能在
++/// 服务不重启的情况下替换 heng_ocr.dll。
++static void ocr_release() {
++  std::lock_guard<std::mutex> g(g_ocr_mu);
++  if (!g_ocr.ready) return;
++  if (g_ocr.unload) g_ocr.unload();
++  if (g_ocr.mod) FreeLibrary(g_ocr.mod);
++  g_ocr.mod = nullptr;
++  g_ocr.load = nullptr;
++  g_ocr.recognize = nullptr;
++  g_ocr.free_json = nullptr;
++  g_ocr.unload = nullptr;
++  g_ocr.error = nullptr;
++  g_ocr.ready = false;
++  logf(L"ocr: 空闲卸载");
++}
++
++/// 覆盖窗建好后预热：加载模型要一两秒，放在后台线程，不挡覆盖窗的绘制与
++/// 鼠标响应（mac 侧同样是 begin 之后异步 prepare）。
++static DWORD WINAPI ocr_warm_run(LPVOID) {
++  const DWORD t0 = GetTickCount();
++  ocr_open();
++  logf(L"ocr: 预热完成 ready=%d 耗时=%lums", g_ocr.ready ? 1 : 0,
++       GetTickCount() - t0);
++  return 0;
++}
++
++/// 把码点按 UTF-8 追加。
++static void append_cp_utf8(std::string& out, unsigned cp) {
++  if (cp < 0x80) {
++    out += (char)cp;
++  } else if (cp < 0x800) {
++    out += (char)(0xC0 | (cp >> 6));
++    out += (char)(0x80 | (cp & 0x3F));
++  } else if (cp < 0x10000) {
++    out += (char)(0xE0 | (cp >> 12));
++    out += (char)(0x80 | ((cp >> 6) & 0x3F));
++    out += (char)(0x80 | (cp & 0x3F));
++  } else {
++    out += (char)(0xF0 | (cp >> 18));
++    out += (char)(0x80 | ((cp >> 12) & 0x3F));
++    out += (char)(0x80 | ((cp >> 6) & 0x3F));
++    out += (char)(0x80 | (cp & 0x3F));
++  }
++}
++
++/// 从 {"lines":[{"text":"…"},…]} 按顺序取出 text，反转义后用换行拼接。
++/// 中文在 serde_json 里是原样 UTF-8，这里主要处理引号、反斜杠与控制字符转义。
++static std::wstring ocr_json_text(const std::string& js) {
++  static const char kKey[] = "\"text\":\"";
++  std::wstring out;
++  size_t pos = 0;
++  while ((pos = js.find(kKey, pos)) != std::string::npos) {
++    pos += sizeof(kKey) - 1;
++    std::string raw;
++    while (pos < js.size()) {
++      const char c = js[pos];
++      if (c == '"') {
++        ++pos;
++        break;
++      }
++      if (c != '\\' || pos + 1 >= js.size()) {
++        raw += c;
++        ++pos;
++        continue;
++      }
++      const char e = js[pos + 1];
++      pos += 2;
++      switch (e) {
++        case 'n': raw += '\n'; break;
++        case 't': raw += '\t'; break;
++        case 'r': raw += '\r'; break;
++        case 'b': raw += '\b'; break;
++        case 'f': raw += '\f'; break;
++        case '"': raw += '"'; break;
++        case '\\': raw += '\\'; break;
++        case '/': raw += '/'; break;
++        case 'u': {
++          if (pos + 4 > js.size()) break;
++          unsigned cp =
++              (unsigned)strtoul(js.substr(pos, 4).c_str(), nullptr, 16);
++          pos += 4;
++          // 代理对合成一个码点
++          if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= js.size() &&
++              js[pos] == '\\' && js[pos + 1] == 'u') {
++            const unsigned lo =
++                (unsigned)strtoul(js.substr(pos + 2, 4).c_str(), nullptr, 16);
++            if (lo >= 0xDC00 && lo <= 0xDFFF) {
++              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
++              pos += 6;
++            }
++          }
++          append_cp_utf8(raw, cp);
++          break;
++        }
++        default: raw += e; break;
++      }
++    }
++    if (!raw.empty()) {
++      if (!out.empty()) out += L'\n';
++      out += utf8_to_wide(raw);
++    }
++  }
++  return out;
++}
++
++/// 把 32bpp ARGB 像素编码成内存 PNG（GDI+ → IStream）。
++static bool encode_png_mem(int w, int h, const BYTE* bits, int stride,
++                           std::string& out) {
++  CLSID clsid{};
++  if (!gdiplus_ready() || !png_encoder(&clsid)) return false;
++  Gdiplus::Bitmap img(w, h, stride, PixelFormat32bppARGB,
++                      const_cast<BYTE*>(bits));
++  if (img.GetLastStatus() != Gdiplus::Ok) return false;
++  IStream* st = nullptr;
++  if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &st)) || !st) return false;
++  bool ok = img.Save(st, &clsid, nullptr) == Gdiplus::Ok;
++  if (ok) {
++    STATSTG ss{};
++    if (SUCCEEDED(st->Stat(&ss, STATFLAG_NONAME)) && ss.cbSize.QuadPart > 0) {
++      out.resize((size_t)ss.cbSize.QuadPart);
++      LARGE_INTEGER zero{};
++      st->Seek(zero, STREAM_SEEK_SET, nullptr);
++      ULONG got = 0;
++      st->Read(&out[0], (ULONG)out.size(), &got);
++      out.resize(got);
++      ok = got > 0;
++    } else {
++      ok = false;
++    }
++  }
++  st->Release();
++  return ok;
++}
++
++// ---- 结果面板 ----
++
++static const UINT WM_OCR_DONE = WM_APP + 0x51;
++static const UINT_PTR kSpinTimer = 0xC62;  // 识别转圈，90ms 一格
++static const int kIdCopy = 40001;
++static const int kIdSave = 40002;
++static const int kIdRetry = 40003;
++static const int kIdClose = 40004;
++
++struct OcrPanel {
++  HWND hwnd = nullptr;
++  HWND edit = nullptr;
++  HWND btn_copy = nullptr;
++  HWND btn_save = nullptr;
++  HWND btn_retry = nullptr;
++  HWND btn_close = nullptr;
++  HFONT font = nullptr;
++  HBRUSH bg = nullptr;
++  Gdiplus::Bitmap* img = nullptr;
++  std::string png;
++  std::atomic<int> job{0};
++  bool busy = false;
++  bool waiting = false;       // 识别中：文字区显示转圈 + 「识别中…」
++  std::wstring status;        // 非空时文字区居中显示这行灰字（空结果 / 失败）
++  int spin_phase = 0;
++  int dpi = 96;
++  int preview_w = 0;
++  int preview_h = 0;
++  // 离屏缓冲：整帧画完再一次性 BitBlt。转圈每 90ms 重绘一次，直接画到窗口 DC
++  // 时「填底 → 缩放预览图 → 画点」三步依次呈现，中间态可见就是闪。
++  HDC back_dc = nullptr;
++  HBITMAP back_bmp = nullptr;
++  HBITMAP back_old = nullptr;
++  int back_w = 0;
++  int back_h = 0;
++};
++static OcrPanel g_panel;
++
++// 后台线程把结果放这里，主线程收到 WM_OCR_DONE 后取走。
++static std::mutex g_out_mu;
++static std::wstring g_out_text;
++static bool g_out_ok = false;
++
++static int pscale(int px) { return MulDiv(px, g_panel.dpi, 96); }
++
++static std::wstring ocr_save_path() {
++  wchar_t desktop[MAX_PATH] = L"";
++  std::wstring dir;
++  if (SHGetSpecialFolderPathW(nullptr, desktop, CSIDL_DESKTOPDIRECTORY, FALSE) &&
++      desktop[0] != 0) {
++    dir = desktop;
++  } else {
++    wchar_t home[MAX_PATH] = L"";
++    if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH) == 0) home[0] = 0;
++    dir = std::wstring(home) + L"\\Desktop";
++  }
++  return dir + L"\\文字提取-" + stamp() + L".png";
++}
++
++static Gdiplus::Bitmap* decode_png(const std::string& png) {
++  IStream* st = nullptr;
++  if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &st)) || !st) return nullptr;
++  ULONG wrote = 0;
++  st->Write(png.data(), (ULONG)png.size(), &wrote);
++  LARGE_INTEGER zero{};
++  st->Seek(zero, STREAM_SEEK_SET, nullptr);
++  Gdiplus::Bitmap* img = Gdiplus::Bitmap::FromStream(st, FALSE);
++  st->Release();
++  if (img && img->GetLastStatus() != Gdiplus::Ok) {
++    delete img;
++    return nullptr;
++  }
++  return img;
++}
++
++static void panel_layout(OcrPanel& p) {
++  if (!p.hwnd || !IsWindow(p.hwnd)) return;
++  RECT rc{};
++  GetClientRect(p.hwnd, &rc);
++  const int pad = pscale(12);
++  const int btnH = pscale(28);
++  const int btnW = pscale(78);
++
++  // 预览区尺寸在 show 时按屏幕定过一次，这里只摆放。
++  if (p.preview_w <= 0) p.preview_w = pscale(400);
++  if (p.preview_h <= 0) p.preview_h = pscale(280);
++  const int pw = p.preview_w;
++
++  // 按钮行：左栏底部，从左往右排（对应 mac 预览图下方的四个按钮）
++  int x = pad;
++  const int btnY = rc.bottom - pad - btnH;
++  HWND btns[4] = {p.btn_copy, p.btn_save, p.btn_retry, p.btn_close};
++  for (int i = 0; i < 4; ++i) {
++    if (btns[i] && IsWindow(btns[i]))
++      SetWindowPos(btns[i], nullptr, x, btnY, btnW, btnH,
++                   SWP_NOZORDER | SWP_NOACTIVATE);
++    x += btnW + pscale(6);
++  }
++
++  // 右侧文字区：从预览区右缘 + pad/2 起，到右边界
++  const int textX = pad + pw + pad / 2;
++  if (p.edit && IsWindow(p.edit))
++    SetWindowPos(p.edit, nullptr, textX, pad,
++                 imax(pscale(60), rc.right - textX - pad), rc.bottom - pad * 2,
++                 SWP_NOZORDER | SWP_NOACTIVATE);
++}
++
++/// 图片预览占用的矩形：左栏、按钮行之上。
++static RECT panel_preview_rect(const OcrPanel& p) {
++  RECT rc{};
++  GetClientRect(p.hwnd, &rc);
++  const int pad = pscale(12);
++  const int btnH = pscale(28);
++  return RECT{pad, pad, pad + p.preview_w, rc.bottom - pad - btnH - pscale(8)};
++}
++
++/// 右侧文字区：与 panel_layout() 摆放 EDIT 用的是同一个矩形。
++static RECT panel_text_rect(const OcrPanel& p) {
++  RECT rc{};
++  GetClientRect(p.hwnd, &rc);
++  const int pad = pscale(12);
++  const int textX = pad + p.preview_w + pad / 2;
++  return RECT{textX, pad, imax(textX + pscale(60), rc.right - pad),
++              rc.bottom - pad * 2};
++}
++
++/// 转圈占的那一条：88×20 居中盒 + 右侧标签。定时器只失效这一条，
++/// 不整块文字区重绘。
++static RECT panel_wait_rect(const OcrPanel& p) {
++  const RECT tr = panel_text_rect(p);
++  const int gw = pscale(88), gh = pscale(20);
++  const int gx = tr.left + ((tr.right - tr.left) - gw) / 2;
++  const int gy = tr.top + ((tr.bottom - tr.top) - gh) / 2;
++  return RECT{gx, gy, imax(tr.right, gx + gw), gy + gh};
++}
++
++/// 8 点转圈 + 「识别中…」，坐标与 Linux（Slint `ocr-waiting`）、macOS
++/// （`DotSpinnerView`）同一组：20×20 盒内 4×4 圆点，90ms 顺时针走一格，
++/// 越靠前的点越亮（每格暗 0.12）。整组 88×20 在文字区居中。
++static void panel_draw_wait(OcrPanel& p, Gdiplus::Graphics& g) {
++  static const int kDot[8][2] = {{8, 1},  {13, 3},  {15, 8},  {13, 13},
++                                 {8, 15}, {3, 13},  {1, 8},   {3, 3}};
++  const RECT wr = panel_wait_rect(p);
++  const int gw = pscale(88), gh = pscale(20);
++  const int gx = wr.left;
++  const int gy = wr.top;
++  for (int i = 0; i < 8; ++i) {
++    const int k = (p.spin_phase - i + 8) % 8;
++    const int a = (int)(255.0 * (1.0 - (double)k * 0.12));
++    Gdiplus::SolidBrush br(Gdiplus::Color((BYTE)a, 230, 230, 230));
++    g.FillEllipse(&br, gx + pscale(kDot[i][0]), gy + pscale(kDot[i][1]),
++                  pscale(4), pscale(4));
++  }
++  const RECT lr{gx + pscale(26), gy, gx + gw, gy + gh};
++  draw_text(g, L"识别中…", lr, 12, RGB(158, 158, 158), false);
++}
++
++static void panel_paint(OcrPanel& p) {
++  PAINTSTRUCT ps{};
++  HDC dc = BeginPaint(p.hwnd, &ps);
++  RECT rc{};
++  GetClientRect(p.hwnd, &rc);
++  const int cw = imax(1, rc.right - rc.left);
++  const int ch = imax(1, rc.bottom - rc.top);
++  if (!p.back_dc) p.back_dc = CreateCompatibleDC(dc);
++  if (p.back_dc && (!p.back_bmp || p.back_w != cw || p.back_h != ch)) {
++    if (p.back_old) {
++      SelectObject(p.back_dc, p.back_old);
++      p.back_old = nullptr;
++    }
++    if (p.back_bmp) DeleteObject(p.back_bmp);
++    p.back_bmp = CreateCompatibleBitmap(dc, cw, ch);
++    p.back_w = cw;
++    p.back_h = ch;
++    if (p.back_bmp) p.back_old = (HBITMAP)SelectObject(p.back_dc, p.back_bmp);
++  }
++  HDC target = (p.back_dc && p.back_bmp) ? p.back_dc : dc;
++  HBRUSH bg = CreateSolidBrush(RGB(31, 31, 34));
++  FillRect(target, &rc, bg);
++  DeleteObject(bg);
++  if (p.img && p.img->GetLastStatus() == Gdiplus::Ok) {
++    const int iw = (int)p.img->GetWidth(), ih = (int)p.img->GetHeight();
++    const RECT box = panel_preview_rect(p);
++    const int bw = box.right - box.left;
++    const int bh = box.bottom - box.top;
++    if (iw > 0 && ih > 0 && bw > 0 && bh > 0) {
++      const double sx = (double)bw / iw, sy = (double)bh / ih;
++      const double s = sx < sy ? sx : sy;
++      const int w = imax(1, (int)(iw * s)), h = imax(1, (int)(ih * s));
++      const int x = box.left + (bw - w) / 2;
++      const int y = box.top + (bh - h) / 2;
++      Gdiplus::Graphics g(target);
++      g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
++      g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
++      g.DrawImage(p.img, x, y, w, h);
++    }
++  }
++  if (p.waiting) {
++    Gdiplus::Graphics g(target);
++    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
++    panel_draw_wait(p, g);
++  } else if (!p.status.empty()) {
++    // 空结果 / 失败：文字区居中一行灰字，与 mac `statusLabel` 一致
++    Gdiplus::Graphics g(target);
++    draw_text(g, p.status.c_str(), panel_text_rect(p), 12, RGB(158, 158, 158));
++  }
++  if (target != dc) BitBlt(dc, 0, 0, cw, ch, target, 0, 0, SRCCOPY);
++  EndPaint(p.hwnd, &ps);
++}
++
++/// 识别中：藏起文字区，换成转圈 + 「识别中…」。
++static void panel_begin_wait(OcrPanel& p) {
++  p.waiting = true;
++  p.status.clear();
++  p.spin_phase = 0;
++  if (p.edit && IsWindow(p.edit)) ShowWindow(p.edit, SW_HIDE);
++  if (p.hwnd && IsWindow(p.hwnd)) {
++    SetTimer(p.hwnd, kSpinTimer, 90, nullptr);
++    InvalidateRect(p.hwnd, nullptr, FALSE);
++  }
++}
++
++/// 结束等待：停转圈，文字区或灰字择一显示。
++static void panel_end_wait(OcrPanel& p, const std::wstring& text,
++                           bool copyable) {
++  p.waiting = false;
++  p.busy = false;
++  if (p.hwnd && IsWindow(p.hwnd)) KillTimer(p.hwnd, kSpinTimer);
++  if (p.edit && IsWindow(p.edit)) {
++    if (text.empty()) {
++      ShowWindow(p.edit, SW_HIDE);
++    } else {
++      p.status.clear();  // 有正文了，撤掉居中的灰字状态
++      SetWindowTextW(p.edit, text.c_str());
++      ShowWindow(p.edit, SW_SHOW);
++    }
++  }
++  EnableWindow(p.btn_copy, copyable ? TRUE : FALSE);
++  EnableWindow(p.btn_retry, TRUE);
++  if (p.hwnd && IsWindow(p.hwnd)) InvalidateRect(p.hwnd, nullptr, FALSE);
++}
++
++/// 文字区居中显示一行状态（「未识别到文字」/「识别失败…」）。
++static void panel_show_status(OcrPanel& p, const std::wstring& s) {
++  p.status = s;
++  panel_end_wait(p, std::wstring(), false);
++}
++
++struct OcrJob {
++  int id = 0;
++  std::string png;
++};
++
++static DWORD WINAPI ocr_job_run(LPVOID arg) {
++  OcrJob* j = (OcrJob*)arg;
++  const DWORD t0 = GetTickCount();
++  std::wstring text;
++  bool ok = false;
++  {
++    // 整段持锁：空闲卸载会 FreeLibrary，识别期间不能让 dll 被卸掉。
++    std::lock_guard<std::mutex> g(g_ocr_mu);
++    if (ocr_open_locked() && g_ocr.ready && g_ocr.recognize) {
++      char* out = g_ocr.recognize((const unsigned char*)j->png.data(),
++                                  j->png.size());
++      if (out) {
++        text = ocr_json_text(out);
++        g_ocr.free_json(out);
++        ok = true;
++      }
++    }
++  }
++  {
++    std::lock_guard<std::mutex> g(g_out_mu);
++    g_out_text = text;
++    g_out_ok = ok;
++  }
++  const int id = j->id;
++  const bool current = (g_panel.job.load() == id);
++  const HWND hw = g_panel.hwnd;
++  delete j;
++  logf(L"ocr: 后台识别结束 ok=%d 耗时=%lums", ok ? 1 : 0, GetTickCount() - t0);
++  if (current && hw && IsWindow(hw)) PostMessageW(hw, WM_OCR_DONE, ok ? 1 : 0, 0);
++  return 0;
++}
++
++static void panel_start_job(OcrPanel& p) {
++  if (!p.hwnd || !IsWindow(p.hwnd) || p.png.empty() || p.busy) return;
++  p.busy = true;
++  const int id = p.job.fetch_add(1) + 1;
++  panel_begin_wait(p);
++  EnableWindow(p.btn_copy, FALSE);
++  EnableWindow(p.btn_retry, FALSE);
++  if (g_host) KillTimer(g_host, kOcrIdle);
++  OcrJob* j = new OcrJob();
++  j->id = id;
++  j->png = p.png;
++  HANDLE th = CreateThread(nullptr, 0, ocr_job_run, j, 0, nullptr);
++  if (th) {
++    CloseHandle(th);
++  } else {
++    delete j;
++    p.busy = false;
++    panel_show_status(p, L"识别线程创建失败");
++  }
++}
++
++static LRESULT CALLBACK panel_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
++  OcrPanel& p = g_panel;
++  switch (msg) {
++    case WM_CREATE: {
++      // dpi 由 ocr_panel_show 在 CreateWindowExW 之前按覆盖窗所在显示器写入
++      if (p.dpi < 96) p.dpi = 96;
++      p.font = CreateFontW(-pscale(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
++                           DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
++                           CLEARTYPE_QUALITY, DEFAULT_PITCH,
++                           L"Microsoft YaHei UI");
++      p.edit = CreateWindowExW(
++          0, L"EDIT", L"",
++          WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
++              ES_AUTOVSCROLL,
++          0, 0, 10, 10, hwnd, (HMENU)100, nullptr, nullptr);
++      if (p.edit && p.font)
++        SendMessageW(p.edit, WM_SETFONT, (WPARAM)p.font, TRUE);
++      const wchar_t* names[4] = {L"复制", L"保存", L"重新识别", L"关闭"};
++      const int ids[4] = {kIdCopy, kIdSave, kIdRetry, kIdClose};
++      HWND* slots[4] = {&p.btn_copy, &p.btn_save, &p.btn_retry, &p.btn_close};
++      for (int i = 0; i < 4; ++i) {
++        *slots[i] = CreateWindowExW(
++            0, L"BUTTON", names[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0,
++            10, 10, hwnd, (HMENU)(INT_PTR)ids[i], nullptr, nullptr);
++        if (*slots[i] && p.font)
++          SendMessageW(*slots[i], WM_SETFONT, (WPARAM)p.font, TRUE);
++      }
++      return 0;
++    }
++    case WM_SIZE:
++      panel_layout(p);
++      return 0;
++    case WM_ERASEBKGND: return 1;
++    case WM_PAINT: panel_paint(p); return 0;
++    case WM_CTLCOLOREDIT:
++    case WM_CTLCOLORSTATIC: {
++      HDC dc = (HDC)wp;
++      SetTextColor(dc, RGB(238, 238, 242));
++      SetBkColor(dc, RGB(31, 31, 34));
++      return (LRESULT)p.bg;
++    }
++    case WM_COMMAND: {
++      const int id = LOWORD(wp);
++      if (id == kIdClose) {
++        DestroyWindow(hwnd);
++      } else if (id == kIdCopy) {
++        DWORD s = 0, e = 0;
++        SendMessageW(p.edit, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
++        const int len = GetWindowTextLengthW(p.edit);
++        if (len > 0) {
++          std::wstring all((size_t)len + 1, L'\0');
++          GetWindowTextW(p.edit, &all[0], len + 1);
++          all.resize((size_t)len);
++          std::wstring text = (e > s && e <= (DWORD)len)
++                                  ? all.substr(s, (size_t)(e - s))
++                                  : all;
++          if (!text.empty() && OpenClipboard(hwnd)) {
++            EmptyClipboard();
++            const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
++            HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
++            if (mem) {
++              void* dst = GlobalLock(mem);
++              if (dst) {
++                memcpy(dst, text.c_str(), bytes);
++                GlobalUnlock(mem);
++                if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
++              } else {
++                GlobalFree(mem);
++              }
++            }
++            CloseClipboard();
++            SetWindowTextW(p.btn_copy, L"已复制");
++            SetTimer(hwnd, 0xC60, 1200, nullptr);
++          }
++        }
++      } else if (id == kIdSave) {
++        if (!p.png.empty()) {
++          const std::wstring path = ocr_save_path();
++          HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
++                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++          bool ok = false;
++          if (f != INVALID_HANDLE_VALUE) {
++            DWORD wrote = 0;
++            ok = WriteFile(f, p.png.data(), (DWORD)p.png.size(), &wrote,
++                           nullptr) != 0 &&
++                 wrote == p.png.size();
++            CloseHandle(f);
++          }
++          logf(L"ocr: 保存 %s ok=%d", path.c_str(), ok ? 1 : 0);
++          if (ok) {
++            SetWindowTextW(p.btn_save, L"已保存");
++            SetTimer(hwnd, 0xC61, 1200, nullptr);
++          }
++        }
++      } else if (id == kIdRetry) {
++        panel_start_job(p);
++      }
++      return 0;
++    }
++    case WM_TIMER: {
++      if (wp == 0xC60) {
++        KillTimer(hwnd, 0xC60);
++        SetWindowTextW(p.btn_copy, L"复制");
++        return 0;
++      }
++      if (wp == 0xC61) {
++        KillTimer(hwnd, 0xC61);
++        SetWindowTextW(p.btn_save, L"保存");
++        return 0;
++      }
++      if (wp == kSpinTimer) {
++        p.spin_phase = (p.spin_phase + 1) % 8;
++        // 只失效转圈那一条：整块文字区重绘会让预览图的 bicubic 缩放每 90ms
++        // 跑一遍，白白占 CPU。
++        RECT box = panel_wait_rect(p);
++        InvalidateRect(hwnd, &box, FALSE);
++        return 0;
++      }
++      break;
++    }
++    case WM_OCR_DONE: {
++      std::wstring text;
++      bool ok = false;
++      {
++        std::lock_guard<std::mutex> g(g_out_mu);
++        text = g_out_text;
++        ok = g_out_ok;
++      }
++      if (!ok) {
++        logf(L"ocr: 识别失败（模型或图片不可用）");
++        panel_show_status(p, L"识别失败（模型或图片不可用）");
++      } else if (text.empty()) {
++        logf(L"ocr: 未识别到文字");
++        panel_show_status(p, L"未识别到文字");
++      } else {
++        logf(L"ocr: 识别 %d 字", (int)text.size());
++        panel_end_wait(p, text, true);
++      }
++      return 0;
++    }
++    case WM_KEYDOWN:
++      if (wp == VK_ESCAPE) {
++        DestroyWindow(hwnd);
++        return 0;
++      }
++      break;
++    case WM_CLOSE:
++      DestroyWindow(hwnd);
++      return 0;
++    case WM_DESTROY:
++      KillTimer(hwnd, kSpinTimer);
++      if (p.back_dc) {
++        if (p.back_old) SelectObject(p.back_dc, p.back_old);
++        p.back_old = nullptr;
++        if (p.back_bmp) DeleteObject(p.back_bmp);
++        p.back_bmp = nullptr;
++        DeleteDC(p.back_dc);
++        p.back_dc = nullptr;
++        p.back_w = p.back_h = 0;
++      }
++      if (p.img) {
++        delete p.img;
++        p.img = nullptr;
++      }
++      if (p.font) {
++        DeleteObject(p.font);
++        p.font = nullptr;
++      }
++      p.hwnd = nullptr;
++      p.edit = nullptr;
++      p.btn_copy = p.btn_save = p.btn_retry = p.btn_close = nullptr;
++      p.busy = false;
++      p.waiting = false;
++      p.status.clear();
++      // 空闲 90 秒后卸载模型（输入法常驻，不宜长期占内存）
++      if (g_host) SetTimer(g_host, kOcrIdle, kOcrIdleMs, nullptr);
++      return 0;
++    default: break;
++  }
++  return DefWindowProcW(hwnd, msg, wp, lp);
++}
++
++static bool ocr_panel_show(const std::string& png) {
++  OcrPanel& p = g_panel;
++  if (p.hwnd && IsWindow(p.hwnd)) {
++    // 复用已有面板：替换图与状态，重新识别
++    if (p.img) {
++      delete p.img;
++      p.img = nullptr;
++    }
++    p.png = png;
++    p.img = decode_png(p.png);
++    p.job.fetch_add(1);  // 丢弃上一轮未完成的识别结果
++    p.busy = false;
++    ShowWindow(p.hwnd, SW_SHOW);
++    SetForegroundWindow(p.hwnd);
++    InvalidateRect(p.hwnd, nullptr, FALSE);
++    panel_start_job(p);
++    return true;
++  }
++
++  // 首次：按工作区尺寸定一次预览区，之后不再随图片变化（与 mac 一致）
++  // dpi 取覆盖窗那张屏的值：用户刚在那一屏框选，面板也开在那里。
++  int dpi = g_shot_dpi > 0 ? g_shot_dpi : 96;
++  if (dpi < 96) dpi = 96;
++  p.dpi = dpi;
++  if (!p.bg) p.bg = CreateSolidBrush(RGB(31, 31, 34));
++  p.png = png;
++
++  RECT wa{};
++  SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
++  const int sw = wa.right - wa.left, sh = wa.bottom - wa.top;
++  const int pad = pscale(12);
++  const int btnH = pscale(28);
++  p.preview_w = iclamp((int)(sw * 0.46), pscale(520), pscale(960));
++  p.preview_h = iclamp((int)(sh * 0.56), pscale(340), pscale(640));
++  const int textW = p.preview_w / 3;
++  // 这里的宽高是客户区口径（预览区、内边距都按客户区算），CreateWindowExW
++  // 要的是含标题栏的窗口尺寸，先过一遍 AdjustWindowRectEx 换算。
++  const int cw = pad * 3 / 2 + p.preview_w + textW;
++  const int ch = pad * 2 + p.preview_h + pscale(8) + btnH;
++  const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
++  const DWORD exstyle = WS_EX_TOPMOST;
++  RECT fr{0, 0, cw, ch};
++  {
++    using AdjFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
++    HMODULE u32 = GetModuleHandleW(L"user32.dll");
++    auto adj = reinterpret_cast<AdjFn>(
++        u32 ? GetProcAddress(u32, "AdjustWindowRectExForDpi") : nullptr);
++    if (adj)
++      adj(&fr, style, FALSE, exstyle, (UINT)dpi);
++    else
++      AdjustWindowRectEx(&fr, style, FALSE, exstyle);
++  }
++  const int winW = fr.right - fr.left, winH = fr.bottom - fr.top;
++  const int x = wa.left + (sw - winW) / 2;
++  const int y = wa.top + (sh - winH) / 2;
++
++  WNDCLASSEXW wc{};
++  wc.cbSize = sizeof(wc);
++  wc.lpfnWndProc = panel_proc;
++  wc.hInstance = GetModuleHandleW(nullptr);
++  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
++  wc.lpszClassName = L"heng_ocr_panel";
++  RegisterClassExW(&wc);
++  HWND hwnd = CreateWindowExW(exstyle, L"heng_ocr_panel", L"文字提取", style, x,
++                              y, winW, winH, nullptr, nullptr, wc.hInstance,
++                              nullptr);
++  if (!hwnd) {
++    logf(L"ocr: 面板创建失败 err=%lu", GetLastError());
++    return false;
++  }
++  p.hwnd = hwnd;
++  if (g_host) KillTimer(g_host, kOcrIdle);
++  p.img = decode_png(p.png);
++  ShowWindow(hwnd, SW_SHOW);
++  SetForegroundWindow(hwnd);
++  panel_layout(p);
++  InvalidateRect(hwnd, nullptr, FALSE);
++  panel_start_job(p);
++  logf(L"ocr: 面板已开 %dx%d dpi=%d preview=%dx%d", winW, winH, dpi,
++       p.preview_w, p.preview_h);
++  return true;
++}
++
++/// 取字：把选区合成成图（所见即所得，含注释与圆角），先关覆盖窗再开面板。
++static void extract_text(HWND hwnd) {
++  Overlay* ov = g_ov;
++  if (!ov) return;
++  if (ov->input_mode == 2) text_apply(*ov, hwnd);
++  const RECT sel = sel_rect(*ov);
++  const int w = sel.right - sel.left, h = sel.bottom - sel.top;
++  if (w < 4 || h < 4) {
++    logf(L"extract: 无有效选区 (%dx%d)", w, h);
++    return;
++  }
++  Dib out;
++  if (!composite(*ov, sel, out)) {
++    logf(L"extract: 合成失败 GetLastError=%lu", GetLastError());
++    return;
++  }
++  std::string png;
++  const bool enc = encode_png_mem(w, h, out.bits, out.stride, png);
++  out.free();
++  if (!enc) {
++    logf(L"extract: PNG 编码失败");
++    return;
++  }
++  logf(L"extract: %dx%d png=%d 字节", w, h, (int)png.size());
++  DestroyWindow(hwnd);  // WM_DESTROY 会释放 Overlay，PNG 已先拷出
++  if (!ocr_panel_show(png)) logf(L"extract: 面板打开失败");
 +}
 +
 +/// 打开截图。已有一张在选时直接返回 false（菜单不重复开）。
@@ -4343,58 +8153,73 @@ index 6696b98..b951292 100644
 +  if (vw <= 0 || vh <= 0) return false;
 +
 +  Overlay* ov = new Overlay();
-+  ov->vx = vx;
-+  ov->vy = vy;
-+  ov->vw = vw;
-+  ov->vh = vh;
++  ov->vx = vx; ov->vy = vy; ov->vw = vw; ov->vh = vh;
 +
-+  HDC screen = GetDC(nullptr);
-+  logf(L"capture: GetDC(NULL)=%p err=%lu", screen, GetLastError());
-+  if (!screen) {
-+    // 桌面 DC 拿不到时退回 DISPLAY 设备，两者是同一块桌面表面。
-+    screen = CreateDCW(L"DISPLAY", nullptr, nullptr, nullptr);
-+    logf(L"capture: CreateDC(DISPLAY)=%p err=%lu", screen, GetLastError());
++  HDC primary = GetDC(nullptr);
++  int primary_kind = 0;
++  if (!primary) {
++    primary = CreateDCW(L"DISPLAY", nullptr, nullptr, nullptr);
++    primary_kind = 1;
 +  }
-+  if (!screen) {
++  if (!primary) {
++    logf(L"capture: 拿不到屏幕 DC GetLastError=%lu", GetLastError());
 +    release(ov);
 +    return false;
 +  }
-+  ov->src_dc = CreateCompatibleDC(screen);
-+  ov->src_bmp = ov->src_dc ? CreateCompatibleBitmap(screen, vw, vh) : nullptr;
-+  bool ok = ov->src_bmp != nullptr;
++  ov->src_dc = CreateCompatibleDC(primary);
++  ov->src_bmp = ov->src_dc ? CreateCompatibleBitmap(primary, vw, vh) : nullptr;
 +  logf(L"capture: src_dc=%p src_bmp=%p err=%lu", ov->src_dc, ov->src_bmp,
 +       GetLastError());
-+  if (ok) {
-+    HGDIOBJ old = SelectObject(ov->src_dc, ov->src_bmp);
-+    // CAPTUREBLT：把分层窗口（我们的候选窗等）也拍进来，否则会漏成黑块。
-+    // 该标志在部分桌面状态下被拒（ERROR_ACCESS_DENIED），退回不带它的复制。
-+    ok = BitBlt(ov->src_dc, 0, 0, vw, vh, screen, vx, vy, SRCCOPY | CAPTUREBLT) != FALSE;
-+    logf(L"capture: BitBlt(CAPTUREBLT)=%d err=%lu", ok ? 1 : 0, GetLastError());
-+    if (!ok) {
-+      ok = BitBlt(ov->src_dc, 0, 0, vw, vh, screen, vx, vy, SRCCOPY) != FALSE;
-+      logf(L"capture: BitBlt(SRCCOPY)=%d err=%lu", ok ? 1 : 0, GetLastError());
++  bool ok = false;
++  if (ov->src_dc && ov->src_bmp) {
++    // src_bmp 保持选入 src_dc 直到 release()：压暗层、绘制与 composite
++    // 都以 src_dc 为源读取这一帧。
++    SelectObject(ov->src_dc, ov->src_bmp);
++    for (int pass = 0; pass < 2 && !ok; ++pass) {
++      if (pass > 0) {
++        Sleep(250);
++        logf(L"capture: 延迟重试");
++      }
++      HDC s = GetDC(nullptr);
++      if (s) {
++        ok = grab(ov->src_dc, s, vw, vh, vx, vy, L"GetDC(NULL)");
++        ReleaseDC(nullptr, s);
++      }
++      if (!ok) {
++        s = CreateDCW(L"DISPLAY", nullptr, nullptr, nullptr);
++        if (s) {
++          ok = grab(ov->src_dc, s, vw, vh, vx, vy, L"CreateDC(DISPLAY)");
++          DeleteDC(s);
++        }
++      }
++      if (!ok) {
++        HWND desk = GetDesktopWindow();
++        s = GetDC(desk);
++        if (s) {
++          ok = grab(ov->src_dc, s, vw, vh, vx, vy, L"GetDC(desktop)");
++          ReleaseDC(desk, s);
++        }
++      }
 +    }
-+    SelectObject(ov->src_dc, old);
 +  }
-+  // 压暗副本：整屏复制一次，再叠一层常量 alpha 的黑色（1×1 拉伸铺满）。
-+  // 这一层只影响观感，建不出来就用原图铺底继续。
++  // 压暗副本：整屏复制一次，再叠常量 alpha 的黑色。只影响观感，建不出来
++  // 就用原图铺底继续。
 +  if (ok) {
-+    ov->dim_dc = CreateCompatibleDC(screen);
-+    ov->dim_bmp = ov->dim_dc ? CreateCompatibleBitmap(screen, vw, vh) : nullptr;
++    ov->dim_dc = CreateCompatibleDC(primary);
++    ov->dim_bmp = ov->dim_dc ? CreateCompatibleBitmap(primary, vw, vh) : nullptr;
 +    ov->dim_ok = ov->dim_bmp != nullptr;
 +    if (ov->dim_ok) {
-+      HDC one = CreateCompatibleDC(screen);
-+      HBITMAP black = CreateCompatibleBitmap(screen, 1, 1);
++      HDC one = CreateCompatibleDC(primary);
++      HBITMAP black = CreateCompatibleBitmap(primary, 1, 1);
 +      HGDIOBJ old_one = SelectObject(one, black);
 +      RECT px = {0, 0, 1, 1};
 +      HBRUSH b = CreateSolidBrush(RGB(0, 0, 0));
 +      FillRect(one, &px, b);
 +      DeleteObject(b);
-+      HGDIOBJ old = SelectObject(ov->dim_dc, ov->dim_bmp);
++      SelectObject(ov->dim_dc, ov->dim_bmp);
 +      BitBlt(ov->dim_dc, 0, 0, vw, vh, ov->src_dc, 0, 0, SRCCOPY);
 +      BLENDFUNCTION bf{AC_SRC_OVER, 0, 120, 0};  // 黑色按 47% 混合
 +      ov->dim_ok = AlphaBlend(ov->dim_dc, 0, 0, vw, vh, one, 0, 0, 1, 1, bf) != FALSE;
-+      SelectObject(ov->dim_dc, old);
 +      SelectObject(one, old_one);
 +      DeleteObject(black);
 +      DeleteDC(one);
@@ -4402,52 +8227,75 @@ index 6696b98..b951292 100644
 +    }
 +  }
 +  if (ok) {
-+    ov->work_dc = CreateCompatibleDC(screen);
-+    ov->work_bmp = ov->work_dc ? CreateCompatibleBitmap(screen, vw, vh) : nullptr;
++    ov->work_dc = CreateCompatibleDC(primary);
++    ov->work_bmp = ov->work_dc ? CreateCompatibleBitmap(primary, vw, vh) : nullptr;
 +    ov->work_ok = ov->work_bmp != nullptr;
 +    if (ov->work_ok) SelectObject(ov->work_dc, ov->work_bmp);
 +    logf(L"capture: 合成缓冲=%d err=%lu", ov->work_ok ? 1 : 0, GetLastError());
 +  }
-+  ReleaseDC(nullptr, screen);
++  if (primary_kind == 1) DeleteDC(primary);
++  else ReleaseDC(nullptr, primary);
 +  if (!ok) {
 +    logf(L"begin: 抓屏失败，放弃 GetLastError=%lu", GetLastError());
++    warn_capture_failed();
 +    release(ov);
 +    return false;
 +  }
 +
-+  ov->font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-+                         DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-+                         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-+  ov->accent = CreateSolidBrush(GetSysColor(COLOR_HIGHLIGHT));
-+
 +  WNDCLASSEXW wc{};
 +  wc.cbSize = sizeof(wc);
++  wc.style = CS_DBLCLKS;
 +  wc.lpfnWndProc = wnd_proc;
 +  wc.hInstance = GetModuleHandleW(nullptr);
 +  wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
 +  wc.lpszClassName = kClass;
-+  RegisterClassExW(&wc);  // 已注册返回 0，忽略
++  RegisterClassExW(&wc);
 +
-+  HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kClass, L"衡 · 截图",
-+                              WS_POPUP, vx, vy, vw, vh, nullptr, nullptr,
-+                              wc.hInstance, nullptr);
++  HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kClass,
++                              L"衡 · 截图", WS_POPUP, vx, vy, vw, vh, nullptr,
++                              nullptr, wc.hInstance, nullptr);
 +  if (!hwnd) {
 +    logf(L"begin: CreateWindowExW 失败 GetLastError=%lu", GetLastError());
 +    release(ov);
 +    return false;
 +  }
++  g_shot_dpi = window_dpi(hwnd);
++  ov->ui = scaled(16, g_shot_dpi);
++  ov->font = CreateFontW(-ov->ui, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
++                         DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
++                         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
++  ov->font_small = CreateFontW(-MulDiv(12, g_shot_dpi, 96), 0, 0, 0,
++                               FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
++                               OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
++                               CLEARTYPE_QUALITY, DEFAULT_PITCH,
++                               L"Microsoft YaHei UI");
++  ov->white = CreateSolidBrush(RGB(255, 255, 255));
 +  ov->hwnd = hwnd;
 +  g_ov = ov;
 +  ShowWindow(hwnd, SW_SHOW);
-+  // 覆盖窗要收 Esc 就得有键盘焦点；系统可能拒绝跨进程授权，拒绝也不影响拖选。
 +  const BOOL fg = SetForegroundWindow(hwnd);
 +  SetFocus(hwnd);
-+  logf(L"begin: 覆盖窗 hwnd=%p foreground=%d", hwnd, fg ? 1 : 0);
++  SetTimer(hwnd, kWatchdog, kWatchdogMs, nullptr);
++  logf(L"begin: 覆盖窗 hwnd=%p foreground=%d ui=%d", hwnd, fg ? 1 : 0, ov->ui);
++  // 取字模型预热：错开建窗 I/O 高峰，模型加载放后台线程
++  if (g_host != nullptr) SetTimer(g_host, kOcrWarm, 300, nullptr);
 +  return true;
 +}
 +
 +/// 主线程消息窗的过程：收到投递就开一张覆盖窗。
-+static LRESULT CALLBACK host_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
++static LRESULT CALLBACK host_proc(HWND hwnd, UINT msg, WPARAM wparam,
++                                  LPARAM lparam) {
++  if (msg == WM_TIMER && wparam == kOcrWarm) {
++    KillTimer(hwnd, kOcrWarm);
++    HANDLE th = CreateThread(nullptr, 0, ocr_warm_run, nullptr, 0, nullptr);
++    if (th) CloseHandle(th);
++    return 0;
++  }
++  if (msg == WM_TIMER && wparam == kOcrIdle) {
++    KillTimer(hwnd, kOcrIdle);
++    ocr_release();
++    return 0;
++  }
 +  if (g_msg_open != 0 && msg == g_msg_open) {
 +    begin();
 +    return 0;
@@ -4455,9 +8303,9 @@ index 6696b98..b951292 100644
 +  return DefWindowProcW(hwnd, msg, wparam, lparam);
 +}
 +
-+/// 在主线程建一个消息窗。必须在消息循环所在的线程上调用（Run 里、m_server.Run
-+/// 之前），它只是给菜单命令一个能落到主线程的落点。
++/// 在主线程建一个消息窗。必须在消息循环所在的线程上调用。
 +bool init() {
++  gdiplus_ready();
 +  g_msg_open = RegisterWindowMessageW(L"heng.screenshot.open");
 +  if (g_msg_open == 0) return false;
 +  WNDCLASSEXW wc{};
@@ -4465,17 +8313,17 @@ index 6696b98..b951292 100644
 +  wc.lpfnWndProc = host_proc;
 +  wc.hInstance = GetModuleHandleW(nullptr);
 +  wc.lpszClassName = L"heng_shot_host";
-+  RegisterClassExW(&wc);  // 已注册返回 0，忽略
-+  g_host = CreateWindowExW(0, L"heng_shot_host", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
-+                           nullptr, wc.hInstance, nullptr);
++  RegisterClassExW(&wc);
++  g_host = CreateWindowExW(0, L"heng_shot_host", L"", 0, 0, 0, 0, 0,
++                           HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
 +  const bool ok = g_host != nullptr;
 +  logf(L"init: 消息窗=%p ok=%d", g_host, ok ? 1 : 0);
 +  return ok;
 +}
 +
 +/// 菜单入口。托盘图标与语言栏状态项的菜单命令经命名管道在 IO 线程上派发，
-+/// 那条线程处理完一次命令就结束 —— 线程退出会连带销毁它创建的窗口（WM_DESTROY
-+/// 都来不及投递），所以不能在那条线程上直接开窗，只能转投主线程。
++/// 那条线程处理完一次命令就结束 —— 线程退出会连带销毁它创建的窗口，所以
++/// 只能转投主线程。
 +bool request() {
 +  if (g_host != nullptr && g_msg_open != 0) {
 +    const BOOL posted = PostMessageW(g_host, g_msg_open, 0, 0);
@@ -4486,6 +8334,7 @@ index 6696b98..b951292 100644
 +}
 +
 +}  // namespace shot
++
  void WeaselServerApp::SetupMenuHandlers() {
    std::filesystem::path dir = install_dir();
    m_server.AddMenuHandler(ID_WEASELTRAY_QUIT,
@@ -5845,10 +9694,10 @@ index 7b3bafe..b5227c4 100644
    <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
 diff --git a/build-core.bat b/build-core.bat
 new file mode 100644
-index 0000000..b84a3a2
+index 0000000..2d647ef
 --- /dev/null
 +++ b/build-core.bat
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,153 @@
 +@echo off
 +rem ============================================================================
 +rem build-core.bat - build heng_core.dll with cargo and deploy to weasel output
@@ -5940,6 +9789,67 @@ index 0000000..b84a3a2
 +
 +echo [core] deployed to %DEPLOY_DIR%\heng_core.dll
 +for %%F in ("%DEPLOY_DIR%\heng_core.dll") do echo [core] size=%%~zF bytes
++
++rem ---------------------------------------------------------------------------
++rem OCR: heng_ocr.dll is a second cargo workspace (ocr\), kept out of the root
++rem one because tract-onnx pins a different half version than slint. Text
++rem extraction loads it at run time together with data\ocr\{det.onnx,rec.onnx,
++rem keys.txt}; none of those are msbuild outputs, so they are staged here.
++rem
++rem The model files are shared with macOS and checked in under
++rem platforms\macos\data\ocr, which is the single source for both platforms.
++rem ---------------------------------------------------------------------------
++set OCR_MODEL_SRC=%REPO_ROOT%\platforms\macos\data\ocr
++if not exist "%OCR_MODEL_SRC%\det.onnx" (
++  echo ERROR: %OCR_MODEL_SRC%\det.onnx is missing.
++  exit /b 1
++)
++if not exist "%OCR_MODEL_SRC%\rec.onnx" (
++  echo ERROR: %OCR_MODEL_SRC%\rec.onnx is missing.
++  exit /b 1
++)
++if not exist "%OCR_MODEL_SRC%\keys.txt" (
++  echo ERROR: %OCR_MODEL_SRC%\keys.txt is missing.
++  exit /b 1
++)
++
++echo [ocr] building heng_ocr (release)...
++pushd "%REPO_ROOT%"
++"%CARGO%" build --release --manifest-path ocr\Cargo.toml
++if errorlevel 1 (
++  popd
++  echo ERROR: cargo build of the ocr crate failed.
++  exit /b 1
++)
++popd
++
++set OCR_BUILT=%REPO_ROOT%\ocr\target\release\heng_ocr.dll
++if not exist "%OCR_BUILT%" (
++  echo ERROR: %OCR_BUILT% not found after cargo build.
++  exit /b 1
++)
++
++rem The server keeps the dll mapped once text extraction has run, and Windows
++rem refuses to rename or overwrite a mapped image. Park it aside first; a
++rem leftover .parked copy is swept on the next run.
++for %%F in ("%DEPLOY_DIR%\heng_ocr.dll.parked*") do del /q "%%~fF" >nul 2>&1
++if exist "%DEPLOY_DIR%\heng_ocr.dll" (
++  move "%DEPLOY_DIR%\heng_ocr.dll" "%DEPLOY_DIR%\heng_ocr.dll.parked%RANDOM%" >nul 2>&1
++)
++copy /y "%OCR_BUILT%" "%DEPLOY_DIR%\heng_ocr.dll" >nul
++if errorlevel 1 (
++  echo ERROR: failed to copy heng_ocr.dll into %DEPLOY_DIR% ^(still mapped? stop WeaselServer^)
++  exit /b 1
++)
++if not exist "%DEPLOY_DIR%\data\ocr" mkdir "%DEPLOY_DIR%\data\ocr"
++copy /y "%OCR_MODEL_SRC%\det.onnx" "%DEPLOY_DIR%\data\ocr\det.onnx" >nul
++copy /y "%OCR_MODEL_SRC%\rec.onnx" "%DEPLOY_DIR%\data\ocr\rec.onnx" >nul
++copy /y "%OCR_MODEL_SRC%\keys.txt" "%DEPLOY_DIR%\data\ocr\keys.txt" >nul
++if errorlevel 1 (
++  echo ERROR: failed to copy the OCR models into %DEPLOY_DIR%\data\ocr
++  exit /b 1
++)
++echo [ocr] deployed heng_ocr.dll and data\ocr to %DEPLOY_DIR%
 +endlocal
 \ No newline at end of file
 diff --git a/build-x64-dev.bat b/build-x64-dev.bat
