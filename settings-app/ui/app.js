@@ -4,6 +4,7 @@ const PAGES = [
   { id: "profile", name: "个人中心" },
   { id: "schemas", name: "输入方案" },
   { id: "look",    name: "外观" },
+  { id: "cand",    name: "候选" },
   { id: "keys",    name: "快捷键" },
   { id: "punct",   name: "标点符号" },
   { id: "dict",    name: "词库" },
@@ -339,6 +340,41 @@ function pagePunct() {
   actions([]);
 }
 
+function pageCand() {
+  head("候选 · 英文与表情的显示策略，改完立即生效");
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  // [显示名, state.json 里的键, 开启时的说明, 关闭时的说明]
+  const defs = [
+    ["英文词优先", "english_priority",
+      "整串是英文单词时排到第一个候选", "按 rime 原始顺序（英文可能在后几页）"],
+    ["表情候选", "emoji_candidates",
+      "命中的候选词后面跟一个对应表情", "不插入表情候选"],
+  ];
+  for (const [name, key, onText, offText] of defs) {
+    const on = runtimeOn(key, true);
+    rows.appendChild(row(name, on ? onText : offText, {
+      pill: on,
+      onPill: async () => {
+        const r = await ipc("feature.set", { key, on: !on });
+        if (!r.ok) return setToast("切换失败：" + r.error, true);
+        // 先本地翻一下，避免等轮询时胶囊闪回旧值。
+        // 不动 lastRuntime：1 秒内轮询读到新值时会以它为准（读到还没落盘也不闪回）。
+        if (!S.runtime) S.runtime = {};
+        S.runtime[key] = !on;
+        render();
+        setToast(name + (on ? "已关闭" : "已开启"), false);
+        // 输入法进程若没在跑，命令会一直没人消费；1.5 秒后重新读一次真实状态，
+        // 避免胶囊一直停在没生效的位置
+        setTimeout(() => load({ quiet: true }), 1500);
+      },
+    }));
+  }
+  rows.appendChild(el("div", "hint",
+    "只影响候选的显示顺序，不改词库、不需要重新部署；下一个按键起按新规则显示。"));
+  actions([]);
+}
+
 /// 运行时状态优先（真实生效值），没有就退回配置文件
 function runtimeOn(key, fallback) {
   const rt = S.runtime;
@@ -573,8 +609,9 @@ function head(text) {
 
 function render() {
   if (!S) return;
-  const fn = { profile: pageProfile, schemas: pageSchemas, look: pageLook, keys: pageKeys,
-               punct: pagePunct, dict: pageDict, service: pageService, about: pageAbout }[pageId];
+  const fn = { profile: pageProfile, schemas: pageSchemas, look: pageLook, cand: pageCand,
+               keys: pageKeys, punct: pagePunct, dict: pageDict, service: pageService,
+               about: pageAbout }[pageId];
   (fn || pageDict)();
 }
 
@@ -609,7 +646,7 @@ async function pollStep() {
   lastRuntime = rt;
   S.runtime = r.data.runtime;
   // 只在「看选项的页」重绘，避免打字时把正在拖滑块的外观页重置掉
-  if (pageId === "punct" || pageId === "profile") render();
+  if (pageId === "punct" || pageId === "cand" || pageId === "profile") render();
 }
 
 // 定时任务只跟页面同生命周期：关窗保活期间继续跑（重建比空转更麻烦），

@@ -798,6 +798,11 @@ slint::slint! {
         x: int,
         y: int,
         w: int,
+        // 纯表情候选：Slint 画不了彩色 emoji 字形，改用雪碧图贴图
+        img: image,
+        has-img: bool,
+        // 序号隐藏（透明）而不是删掉：保留占位，切行时正文不会左右跳
+        num-hidden: bool,
     }
     // 微信输入法式候选窗（单窗口两态，仅宽高与内容不同）：
     // 收起 = 高 40px，只露出流式格子第一行（页 1 候选），右上 ▾ + 菜单（预留）
@@ -852,6 +857,9 @@ slint::slint! {
         // 置于窗口外不参与渲染；preferred-width 即该文本在此字号下的精确宽。
         in property <string> probe-text;
         in property <int> probe-font;
+        // 测宽用的字重：默认按最粗量（800），保证加粗的选中格也不会因
+        // 实测偏窄而 elide 出省略号（"ok" 这类短英文最容易踩）
+        in property <int> probe-weight: 800;
         out property <length> probe-width: ptx.preferred-width;
         out property <length> win-h: root.height;
         ptx := Text {
@@ -859,6 +867,7 @@ slint::slint! {
             y: -100px;
             text: root.probe-text;
             font-size: root.probe-font * 1px;
+            font-weight: root.probe-weight;
         }
         // 字母区光标定位探针：与字母区同字号，量出光标前缀的排版宽度
         lpx := Text {
@@ -945,13 +954,21 @@ slint::slint! {
                         width: cell.nw * 1px;
             height: parent.height;
                         text: cell.num;
+                        opacity: cell.num-hidden ? 0 : 1;
                         // 与正文同色（原来浅灰/浅蓝在浅底上不显眼）
                         color: cell.hl ? root.col-hilite-text : root.col-cand-text;
                         font-weight: cell.hl ? root.weight-hilite : root.weight-text;
                         font-size: root.font-scale * 11px;
                         vertical-alignment: center;
                     }
-                    Text {
+                    if cell.has-img: Image {
+                        x: pad-l + cell.nw * 1px + gap-in;
+                        y: (parent.height - root.font-scale * 20px) / 2;
+                        width: root.font-scale * 20px;
+                        height: root.font-scale * 20px;
+                        source: cell.img;
+                    }
+                    if !cell.has-img: Text {
                         // 正文：右边界对称留白
                         x: pad-l + cell.nw * 1px + gap-in;
                         y: 0;
@@ -6398,6 +6415,7 @@ fn set_bar_cells(
     ui.set_letters_prefix(letters_prefix.into());
     // 只保留首行可见词：40px 横条只显示一行，放不下的词不显示也不参与
     // 键盘导航（否则 → 要穿过一堆看不见的词才能到图标）
+    ensure_emoji_sheet(engine.shared_data_dir());
     let (cells0, _) = build_flow_cells(&texts, hl);
     let visible = cells0.iter().filter(|c| c.y == lay_flow_top()).count().max(1);
     let visible = visible.min(texts.len());
@@ -6484,6 +6502,7 @@ fn measure_w(text: &str, font: i32) -> i32 {
     if text.is_empty() {
         return 0;
     }
+    // 预留 1px 舍入余量（下面 ceil + 1）
     PROBE.with(|p| {
         if let Some(ui) = p.borrow().as_ref() {
             ui.set_probe_text(text.into());
@@ -6493,6 +6512,87 @@ fn measure_w(text: &str, font: i32) -> i32 {
             estimate_w(text)
         }
     })
+}
+
+thread_local! {
+    /// 表情雪碧图（与 tool 面板共用 same 资源，懒加载一次）
+    static EMOJI_SHEET: RefCell<Option<std::rc::Rc<crate::tools_data::EmojiSheet>>> =
+        const { RefCell::new(None) };
+    /// emoji 字符 → 裁好的贴图（Slint 画不了彩色 emoji 字形）
+    static EMOJI_IMGS: RefCell<std::collections::HashMap<String, slint::Image>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// 进程内唯一的一份雪碧图：候选贴图和工具面板共用，避免解码两份（约 11.5MB）
+fn emoji_sheet_rc(
+    dir: Option<&std::path::Path>,
+) -> Option<std::rc::Rc<crate::tools_data::EmojiSheet>> {
+    ensure_emoji_sheet(dir);
+    EMOJI_SHEET.with(|s| s.borrow().clone())
+}
+
+fn ensure_emoji_sheet(dir: Option<&std::path::Path>) {
+    let loaded = EMOJI_SHEET.with(|s| s.borrow().is_some());
+    if loaded {
+        return;
+    }
+    let Some(d) = dir else { return };
+    if let Some(sheet) = crate::tools_data::load_emoji_sheet(d) {
+        EMOJI_SHEET.with(|s| *s.borrow_mut() = Some(std::rc::Rc::new(sheet)));
+    }
+}
+
+/// 纯表情文本（单个表情基字符 + 可选变体选择符/ZWJ/肤色）
+fn is_emoji_text(t: &str) -> bool {
+    let mut it = t.chars();
+    let Some(c) = it.next() else { return false };
+    let u = c as u32;
+    let base = (0x1F000..=0x1FAFF).contains(&u)
+        || (0x2600..=0x27BF).contains(&u)
+        || (0x2B00..=0x2BFF).contains(&u)
+        || u == 0x2764;
+    if !base {
+        return false;
+    }
+    it.all(|c| {
+        let u = c as u32;
+        (0xFE00..=0xFE0F).contains(&u) || u == 0x200D || (0x1F3FB..=0x1F3FF).contains(&u)
+    })
+}
+
+/// 取 emoji 贴图（按需裁剪并缓存）
+fn emoji_image_for(t: &str) -> Option<slint::Image> {
+    if let Some(img) = EMOJI_IMGS.with(|m| m.borrow().get(t).cloned()) {
+        return Some(img);
+    }
+    let sheet = EMOJI_SHEET.with(|s| s.borrow().clone())?;
+    let idx = sheet.lookup(t)?;
+    let cell = sheet.cell;
+    let (x0, y0) = ((idx % sheet.cols) * cell, (idx / sheet.cols) * cell);
+    if x0 + cell > sheet.w || y0 + cell > sheet.h {
+        return None;
+    }
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(cell as u32, cell as u32);
+    {
+        let dst = buf.make_mut_slice();
+        for row in 0..cell {
+            let src = ((y0 + row) * sheet.w + x0) * 4;
+            for col in 0..cell {
+                let p = src + col * 4;
+                dst[row * cell + col] = slint::Rgba8Pixel {
+                    r: sheet.pixels[p],
+                    g: sheet.pixels[p + 1],
+                    b: sheet.pixels[p + 2],
+                    a: sheet.pixels[p + 3],
+                };
+            }
+        }
+    }
+    let img = slint::Image::from_rgba8(buf);
+    EMOJI_IMGS.with(|m| {
+        m.borrow_mut().insert(t.to_string(), img.clone());
+    });
+    Some(img)
 }
 
 /// 当前候选字号（探针未登记时回默认 16）
@@ -6525,7 +6625,12 @@ fn build_flow_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
     let mut num = 0i32;
     for (i, t) in all.iter().enumerate() {
         let disp = t.clone();
-        let text_w = measure_w(&disp, font);
+        // 表情走贴图，宽度固定，不用文字实测（Slint 量不到 emoji 字形）
+        let text_w = if is_emoji_text(&disp) {
+            lay_px(20.0)
+        } else {
+            measure_w(&disp, font)
+        };
         // 序号按实际数字实测宽度（两位数自然更宽，序号与正文不再离太远）
         let num_str = (num + 1).to_string();
         let nw = measure_w(&num_str, num_font);
@@ -6558,14 +6663,26 @@ fn build_flow_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
         if y > lay_flow_top() + FLOW_MAX_ROWS * lay_row_h() {
             break; // 行数封顶，超出部分后续做滚动
         }
+        let (cell_text, cell_img, cell_has_img) = if is_emoji_text(&disp) {
+            match emoji_image_for(&disp) {
+                Some(img) => (String::new(), img, true),
+                // 雪碧图缺失：退回文字（可能显示成方块，但至少不是空白格）
+                None => (disp.clone(), slint::Image::default(), false),
+            }
+        } else {
+            (disp, slint::Image::default(), false)
+        };
         cells.push(CandCell {
             num: SharedString::from(num_str),
             nw,
-            text: SharedString::from(disp),
+            text: SharedString::from(cell_text),
             hl: (i as i32) == hl_global,
             x,
             y,
             w,
+            img: cell_img,
+            has_img: cell_has_img,
+            num_hidden: false,
         });
         x += w + gap;
         num += 1;
@@ -6616,14 +6733,26 @@ fn build_grid_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
             cap -= 1;
             disp = mid_ellipsis(t, cap);
         }
+        let (cell_text, cell_img, cell_has_img) = if is_emoji_text(&disp) {
+            match emoji_image_for(&disp) {
+                Some(img) => (String::new(), img, true),
+                // 雪碧图缺失：退回文字（可能显示成方块，但至少不是空白格）
+                None => (disp.clone(), slint::Image::default(), false),
+            }
+        } else {
+            (disp, slint::Image::default(), false)
+        };
         cells.push(CandCell {
             nw,
             num: SharedString::from(num_str),
-            text: SharedString::from(disp),
+            text: SharedString::from(cell_text),
             hl: (i as i32) == hl_global,
             x,
             y,
             w: spans * slot_w - gap,
+            img: cell_img,
+            has_img: cell_has_img,
+            num_hidden: false,
         });
         if (i as i32) == hl_global {
             hl_row = Some(y);
@@ -6632,12 +6761,12 @@ fn build_grid_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
         used_slots += spans;
         num += 1;
     }
-    // 微信同款：只有选中项所在行显示序号（数字键选词），其他行不显示
+    // 微信同款：只有选中项所在行显示序号（数字键选词）。
+    // 但保留序号占位（opacity=0），否则切行时正文会被推一下。
     if let Some(hy) = hl_row {
         for c in cells.iter_mut() {
             if c.y != hy {
-                c.num = SharedString::from("");
-                c.nw = 0;
+                c.num_hidden = true;
             }
         }
     }
@@ -6826,6 +6955,9 @@ pub fn debug_render_cand(
             num: SharedString::from("1"),
             nw: lay_num_font(),
             text: SharedString::from(t.as_str()),
+            img: slint::Image::default(),
+            has_img: false,
+            num_hidden: false,
         })
         .collect();
     ui.set_all_cells(ModelRc::new(VecModel::from(model)));
@@ -10659,6 +10791,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
         items: Vec<String>,
         real_count: usize, // 真实候选数（其后为同音词）
         geo: Vec<(i32, i32, i32)>, // 每格 (x,y,w)，按行导航用
+        /// 合成项（英文原样上屏 / 表情 / 手误纠正）的上屏文本；
+        /// 这些项没有 librime 下标，选它只能"清组合串 + 直接提交"。
+        syn: Vec<Option<String>>,
     }
     let panel: Rc<RefCell<Option<PanelSnap>>> = Rc::new(RefCell::new(None));
     let panel_hl = Rc::new(Cell::new(0i32));
@@ -10899,12 +11034,25 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
         let Ok(engine) = engine() else { return };
         let item = panel.borrow().as_ref().and_then(|snap| {
             let real = idx < snap.real_count;
-            snap.items.get(idx).cloned().map(|t| (t, real))
+            snap.items
+                .get(idx)
+                .cloned()
+                .map(|t| (t, real, snap.syn.get(idx).cloned().flatten()))
         });
-        let Some((text, is_real)) = item else { return };
+        let Some((text, is_real, syn_text)) = item else { return };
+        // 合成项（英文原样上屏 / 表情 / 手误纠正）没有 librime 下标：
+        // 不能走 select_candidate_global（会返回 false → 面板收起但没上屏）。
+        // 和横条一致：清组合串 + 直接提交文本。
+        let direct = !is_real || syn_text.is_some();
         {
             let _guard = OP_LOCK.lock().unwrap();
-            let ok = if is_real {
+            let ok = if let Some(t) = syn_text {
+                let _ = engine.clear_composition(rime_id);
+                if let Some(h) = SESSIONS.handle_of(rime_id) {
+                    emit_commit(h, &t);
+                }
+                true
+            } else if is_real {
                 let sel_ok = engine.select_candidate_global(rime_id, idx).unwrap_or(false);
                 if sel_ok {
                     // select 产生的上屏文本在 librime 的 commit 队列里，
@@ -10928,8 +11076,8 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 }
                 true
             };
-            if ok && !is_real {
-                // 同音词上屏后组合串已清，直接收起
+            if ok && direct {
+                // 同音词/合成项上屏后组合串已清，直接收起
                 ui.set_expanded(false);
                 expanded.set(false);
                 UI_EXPANDED.store(false, Ordering::Relaxed);
@@ -10939,7 +11087,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     *visible.borrow_mut() = false;
             }
         }
-        if is_real {
+        if !direct {
             // 真实候选：可能仍在组句（如首词后继续），收面板恢复横条
             ui.set_expanded(false);
             expanded.set(false);
@@ -11012,8 +11160,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
 
     // ---- 两个工具窗口（表情 / 符号）----
     // 各自持有组件实例、帧缓冲、滚动状态与常用列表；逻辑完全共用 PaneState。
-    // 彩色 emoji 雪碧图（懒加载一次，两窗共用同一份解码结果）
-    let emoji_sheet: RefCell<Option<crate::tools_data::EmojiSheet>> = RefCell::new(None);
+    // 彩色 emoji 雪碧图：与候选窗贴图共用同一份解码结果（见 emoji_sheet_rc）
+    let emoji_sheet: RefCell<Option<std::rc::Rc<crate::tools_data::EmojiSheet>>> =
+        RefCell::new(None);
     // 表情 → 中文含义（悬停提示用）；符号没有词表，查不到就不提示
     let emoji_meanings: Rc<RefCell<std::collections::HashMap<String, String>>> =
         Rc::new(RefCell::new(std::collections::HashMap::new()));
@@ -11036,7 +11185,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
             let dir = eng.shared_data_dir().map(|p| p.to_path_buf());
 
             if let Some(d) = dir.as_ref() {
-                *sheet_slot.borrow_mut() = crate::tools_data::load_emoji_sheet(d);
+                *sheet_slot.borrow_mut() = emoji_sheet_rc(Some(d));
                 // 表情窗：去掉分组，单一「全部」列表（位图下标 == 扁平下标）
                 // 直接从雪碧图元数据取列表：不再调 load_tools（那会把
                 // symbols_v.yaml 解析一遍，随后 load_symbol_cats 又解析一遍）
@@ -11054,7 +11203,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 ));
             }
             // 常用：先把旧版共用文件拆成两套，再各装各的
-            crate::tools_data::migrate_recent(eng.user_data_dir(), sheet_slot.borrow().as_ref());
+            crate::tools_data::migrate_recent(eng.user_data_dir(), sheet_slot.borrow().as_deref());
             *panes[0].recent.borrow_mut() = Some(crate::tools_data::RecentStore::new(
                 eng.user_data_dir(),
                 crate::tools_data::RecentKind::Emoji,
@@ -12011,20 +12160,20 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     if emoji_sheet.borrow().is_none() {
                         if let Ok(eng) = engine() {
                             if let Some(dir) = eng.shared_data_dir() {
-                                *emoji_sheet.borrow_mut() =
-                                    crate::tools_data::load_emoji_sheet(dir);
+                                *emoji_sheet.borrow_mut() = emoji_sheet_rc(Some(dir));
                             }
                         }
                     }
                     let pane = &panes[(p as usize).min(1)];
                     let sheet = emoji_sheet.borrow();
-                    pane.show(&mut backend, sheet.as_ref());
+                    pane.show(&mut backend, sheet.as_deref());
                 }
                 UiCmd::PaneHide(p) => {
                     let pane = &panes[(p as usize).min(1)];
                     pane.comp.set_tip_text(SharedString::from(""));
                     pane.hide(&mut backend);
-                    // 两个窗口都关掉后释放解码好的雪碧图（2560×1120×4 ≈ 11.5MB）
+                    // 关窗只放掉面板自己的引用；若候选贴图还在用，雪碧图由那边持有
+                    // （两边共用同一份解码结果，不再各留一份 11.5MB）
                     if !panes[0].visible.get() && !panes[1].visible.get() {
                         *emoji_sheet.borrow_mut() = None;
                     }
@@ -12036,12 +12185,12 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     pane.row.set(0);
                     pane.scroll_px.set(0.0);
                     let sheet = emoji_sheet.borrow();
-                    pane.refresh(sheet.as_ref());
+                    pane.refresh(sheet.as_deref());
                 }
                 UiCmd::PaneScroll(p, dy) => {
                     let pane = &panes[(p as usize).min(1)];
                     let sheet = emoji_sheet.borrow();
-                    pane.scroll(dy, sheet.as_ref());
+                    pane.scroll(dy, sheet.as_deref());
                 }
                 UiCmd::PaneCell(p, cell) => {
                     let pane = &panes[(p as usize).min(1)];
@@ -12051,7 +12200,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     }
                     {
                         let sheet = emoji_sheet.borrow();
-                        pane.push_recent(&text, sheet.as_ref());
+                        pane.push_recent(&text, sheet.as_deref());
                     }
                     commit_tool_text(&text);
                 }
@@ -12228,6 +12377,21 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                         panel_hl.set(hl_global.max(0));
                         let (cells, rows) = build_grid_cells(&all, hl_global);
                         let hl_y = cells.iter().find(|c| c.hl).map(|c| c.y).unwrap_or(0);
+                        // 合成项（第 1 页里带 commit_text 的）→ 记下上屏文本。
+                        // 面板 items 的前 N 项就是第 1 页的显示序列，和快照一一对应；
+                        // 其后的翻页候选/同音词没有合成项。
+                        let first_syn: Vec<Option<String>> = snapshot
+                            .as_ref()
+                            .map(|s| {
+                                s.candidates
+                                    .iter()
+                                    .filter(|c| !c.text.is_empty())
+                                    .map(|c| c.commit_text.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let syn: Vec<Option<String>> =
+                            (0..all.len()).map(|i| first_syn.get(i).cloned().flatten()).collect();
                         *panel.borrow_mut() = Some(PanelSnap {
                             items: all,
                             real_count,
@@ -12235,6 +12399,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                                 .iter()
                                 .map(|c| (c.x, c.y, c.w))
                                 .collect(),
+                            syn,
                         });
                         ui.set_all_cells(ModelRc::new(VecModel::from(cells)));
                         // 滚动跟随：先置 -1 强制触发 changed（顺带把展开前残留的
@@ -12429,9 +12594,22 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     let Some(rime_id) = *current.borrow() else { continue };
                     let Ok(engine) = engine() else { continue };
                     let _guard = OP_LOCK.lock().unwrap();
-                    let selected = engine
-                        .select_candidate_global(rime_id, bar_base.get().max(0) as usize + idx)
-                        .unwrap_or(false);
+                    // 横条第 0 位可能是「原样上屏」合成项（如 ok）：直接提交字面串，
+                    // 不走 librime 选词（与空格/数字键路径一致）
+                    let synthetic = engine.get_context(rime_id).ok().and_then(|s| {
+                        s.candidates.get(idx).and_then(|c| c.commit_text.clone())
+                    });
+                    let selected = if let Some(text) = synthetic {
+                        let _ = engine.clear_composition(rime_id);
+                        if let Some(h) = SESSIONS.handle_of(rime_id) {
+                            emit_commit(h, &text);
+                        }
+                        true
+                    } else {
+                        engine
+                            .select_candidate_global(rime_id, bar_base.get().max(0) as usize + idx)
+                            .unwrap_or(false)
+                    };
                     if !selected {
                         continue;
                     }
@@ -12844,7 +13022,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
         {
             let sheet = emoji_sheet.borrow();
             for pane in panes.iter() {
-                pane.draw(&mut backend, sheet.as_ref());
+                pane.draw(&mut backend, sheet.as_deref());
             }
         }
         // 3b-3. 软键盘（长驻，可见才绘制）

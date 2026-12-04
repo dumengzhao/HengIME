@@ -463,6 +463,18 @@ fn dispatch(
             cfg.push_cmd(&format!("option ascii_punct {}", if on { 1 } else { 0 }))?;
             Ok(json!({}))
         }
+        // 候选行为开关：core 的功能位（heng/ 前缀），走同一条 option 命令，
+        // core 只记录不灌 librime，下一键起生效
+        "feature.set" => {
+            let key = match args.get("key").and_then(|x| x.as_str()).unwrap_or("") {
+                "english_priority" => "heng/english_priority",
+                "emoji_candidates" => "heng/emoji_candidates",
+                _ => return Err("未知开关".into()),
+            };
+            let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+            cfg.push_cmd(&format!("option {key} {}", if on { 1 } else { 0 }))?;
+            Ok(json!({}))
+        }
         "service" => {
             let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("");
             match action {

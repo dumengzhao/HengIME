@@ -36,6 +36,25 @@ pub const APPLICABLE_OPTIONS: &[&str] = &[
     "ascii_punct",
 ];
 
+/// 候选行为开关：core 自己用的功能位，不是 rime option。
+/// 也存进 heng_options.yaml（键前缀 heng/ 区分），跨重启保留、改动即时生效。
+pub const FEATURE_ENGLISH_PRIORITY: &str = "heng/english_priority";
+pub const FEATURE_EMOJI_CANDIDATES: &str = "heng/emoji_candidates";
+
+fn is_feature_key(key: &str) -> bool {
+    key.starts_with("heng/")
+}
+
+/// 功能开关取值（缺省 = 开，和之前写死的行为一致）
+pub fn feature_enabled(key: &str) -> bool {
+    PERSISTED_OPTIONS
+        .lock()
+        .unwrap()
+        .get(key)
+        .copied()
+        .unwrap_or(true)
+}
+
 /// 持久化选项存储：新会话创建时应用初值；文件 <user_data_dir>/heng_options.yaml。
 /// 手写平面 YAML（仅 bool 键值），不引新依赖。
 static PERSISTED_OPTIONS: LazyLock<Mutex<BTreeMap<String, bool>>> =
@@ -104,7 +123,7 @@ fn save_persisted_options(engine: &Engine) {
 
 /// 选项值变化（用户经 heng_set_option 触发）：名单内则更新存储并落盘
 pub fn record_option_change(engine: &Engine, option: &str, value: bool) {
-    if !APPLICABLE_OPTIONS.contains(&option) {
+    if !APPLICABLE_OPTIONS.contains(&option) && !is_feature_key(option) {
         return;
     }
     PERSISTED_OPTIONS
@@ -120,6 +139,10 @@ pub fn apply_session_initial_state(engine: &Engine, rime_id: RimeSessionId, owne
     // 1. 跨重启记忆
     let store = PERSISTED_OPTIONS.lock().unwrap().clone();
     for (name, value) in &store {
+        // heng/ 开头的是 core 自己的功能开关，不能当 rime option 灌给会话
+        if is_feature_key(name) {
+            continue;
+        }
         let _ = engine.set_option(rime_id, name, *value);
     }
     // 2. 按应用初始选项（app_options/<owner>/<option>，仅名单内选项）
@@ -566,9 +589,12 @@ fn run_cmds(eng: &Engine) {
             "option" => {
                 let (Some(name), Some(val)) = (it.next(), it.next()) else { continue };
                 let on = val == "1" || val.eq_ignore_ascii_case("true");
-                if let Some(id) = SESSIONS.active_handle().and_then(|h| SESSIONS.rime_id(h)) {
-                    let _guard = OP_LOCK.lock().unwrap();
-                    let _ = eng.set_option(id, name, on);
+                // heng/ 前缀是 core 功能位（英文优先 / 表情候选），只记录不灌 rime
+                if !is_feature_key(name) {
+                    if let Some(id) = SESSIONS.active_handle().and_then(|h| SESSIONS.rime_id(h)) {
+                        let _guard = OP_LOCK.lock().unwrap();
+                        let _ = eng.set_option(id, name, on);
+                    }
                 }
                 // 记进 heng_options.yaml：设置页改的选项要和快捷键路径（heng_set_option）
                 // 一样跨重启保留；没有活跃会话时也要记，新会话建起来才会按它初始化。
@@ -703,6 +729,9 @@ fn write_state(eng: &Engine) {
         "simplification": simplification,
         "full_shape": full_shape,
         "ascii_mode": ascii_mode,
+        // 候选行为开关（core 功能位，设置页展示用）
+        "english_priority": feature_enabled(FEATURE_ENGLISH_PRIORITY),
+        "emoji_candidates": feature_enabled(FEATURE_EMOJI_CANDIDATES),
         "sync": {
             "configured": sync.configured,
             "enabled": sync.enabled,

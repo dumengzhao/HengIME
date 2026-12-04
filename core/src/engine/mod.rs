@@ -62,6 +62,157 @@ pub struct Candidate {
     pub commit_text: Option<String>,
 }
 
+// ---------- 词表：热词 + 表情（一张表两个字段） ----------
+//
+// 生成：python3 tools/gen-word-attrs.py
+//   hot    = 中文词在 rime 词库里的权重 >= 3e5（≈4.7k 词）
+//   emoji  = opencc emoji.txt + 表情中文名反查 + 少量英文关键词
+//
+// 两个用途：
+//   1) 中英竞争：中文首候选不是热词时，把「整词英文」顶到第一（微信实测）
+//   2) 表情候选：候选词命中就在它后面插一个独立表情（只插 1~2 个）
+
+pub struct WordAttr {
+    /// 中文词在 rime 词库的权重 >= 3e5：中文优先，不把英文顶上来
+    pub hot: bool,
+    /// en.dict（或人工表）里存在的英文单词：整串命中时可以作为候选上屏
+    pub en: bool,
+    pub emoji: Option<&'static str>,
+}
+
+fn word_table() -> &'static [(&'static str, WordAttr)] {
+    static TABLE: std::sync::OnceLock<Vec<(&'static str, WordAttr)>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut v: Vec<(&'static str, WordAttr)> = include_str!("word_attrs.txt")
+            .lines()
+            .filter_map(|line| {
+                let mut it = line.split('\t');
+                let w = it.next()?;
+                let hot = it.next()? == "1";
+                let en = it.next()? == "1";
+                let emoji = it.next().filter(|s| !s.is_empty());
+                if w.is_empty() {
+                    return None;
+                }
+                Some((w, WordAttr { hot, en, emoji }))
+            })
+            .collect();
+        v.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        v
+    })
+}
+
+fn word_attr(w: &str) -> Option<&'static WordAttr> {
+    let t = word_table();
+    t.binary_search_by(|(k, _)| k.cmp(&w)).ok().map(|i| &t[i].1)
+}
+
+/// 输入串去掉音节空格后的纯小写字母形态（2~12 位）
+fn latin_input(preedit: &str) -> Option<String> {
+    let s: String = preedit.chars().filter(|c| *c != ' ').collect();
+    if (2..=12).contains(&s.len()) && s.chars().all(|c| c.is_ascii_lowercase()) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn synthetic_text(text: &str) -> Candidate {
+    Candidate {
+        text: text.to_string(),
+        comment: None,
+        fallback: false,
+        commit_text: Some(text.to_string()),
+    }
+}
+
+/// 第 1 页显示层改造：英文整词优先 + 表情候选。
+/// 返回「显示下标 → librime 下标」映射；空 = 没改动（恒等）。
+fn apply_word_overrides(cands: &mut Vec<Candidate>, page_no: i32, preedit: &str) -> Vec<Option<usize>> {
+    if page_no != 0 || cands.is_empty() {
+        return Vec::new();
+    }
+    // 两个功能位（设置页可关）：只影响显示层，关掉就退回 librime 原序
+    let english_on = crate::global::feature_enabled(crate::global::FEATURE_ENGLISH_PRIORITY);
+    let emoji_on = crate::global::feature_enabled(crate::global::FEATURE_EMOJI_CANDIDATES);
+    if !english_on && !emoji_on {
+        return Vec::new();
+    }
+    let input = latin_input(preedit);
+    let mut order: Vec<Option<usize>> = (0..cands.len()).map(Some).collect();
+    let mut changed = false;
+
+    // 1) 英文整词优先：中文首候选不是热词、且整串本身是英文词 → 顶到第 0 位。
+    //    字的来源是词表（en.dict），不依赖 librime 当前页有没有给出来
+    //    ——cat/and 这类英文候选本来在很后面几页，靠页面搜索会漏。
+    if let (true, Some(word)) = (english_on, input.as_deref()) {
+        let head_hot = cands
+            .first()
+            .and_then(|c| word_attr(&c.text))
+            .map(|a| a.hot)
+            .unwrap_or(false);
+        let is_en = word_attr(word).map(|a| a.en).unwrap_or(false);
+        if !head_hot && is_en {
+            let pos = cands.iter().position(|c| c.text.eq_ignore_ascii_case(word));
+            if !matches!(pos, Some(0)) {
+                if let Some(k) = pos {
+                    cands.remove(k);
+                    order.remove(k);
+                }
+                cands.insert(0, synthetic_text(word));
+                order.insert(0, None);
+                changed = true;
+            }
+        }
+    }
+
+    // 2) 表情候选：扫前 4 个（合成项跳过），命中就紧跟其后插一个，最多 2 个
+    if emoji_on {
+        let mut inserted = 0usize;
+        let mut i = 0usize;
+        while i < cands.len() && i < 4 && inserted < 2 {
+            if cands[i].commit_text.is_none() {
+                if let Some(em) = word_attr(&cands[i].text).and_then(|a| a.emoji) {
+                    let dup = cands.iter().any(|c| c.text == em);
+                    if !dup {
+                        cands.insert(i + 1, synthetic_text(em));
+                        order.insert(i + 1, None);
+                        inserted += 1;
+                        changed = true;
+                        i += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // 3) 英文关键词（ok/lol…）：按输入串查表，插在英文词后面
+    if let (true, Some(word)) = (emoji_on, input.as_deref()) {
+        if let Some(em) = word_attr(word).and_then(|a| a.emoji) {
+            if let Some(pos) = cands.iter().position(|c| c.text.eq_ignore_ascii_case(word)) {
+                let dup = cands.iter().any(|c| c.text == em);
+                if !dup {
+                    cands.insert(pos + 1, synthetic_text(em));
+                    order.insert(pos + 1, None);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    finish(order, changed)
+}
+
+fn finish(order: Vec<Option<usize>>, changed: bool) -> Vec<Option<usize>> {
+    if changed {
+        order
+    } else {
+        Vec::new()
+    }
+}
+
 /// 显示用拼音：rime 的 preedit 用空格分音节，UI 上换成上置短竖线
 /// （U+02C8，微信/搜狗那种很短的竖线）。1 字符换 1 字符，
 /// cursor_pos / sel_start / sel_end 的偏移都不用改。
@@ -84,6 +235,10 @@ pub struct ContextSnapshot {
     /// 选键标签（select_labels，librime v0.9.2+；缺省时调用方回退 select_keys/序号）
     pub select_labels: Vec<String>,
     pub commit_text_preview: Option<String>,
+    /// 第 1 页的「显示下标 → librime 下标」映射（None = 我们插的合成候选）。
+    /// 空 = 没有改造过，显示序与 librime 一致。
+    #[serde(skip)]
+    pub order: Vec<Option<usize>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -130,6 +285,9 @@ pub struct Engine {
     /// 手误纠正结果缓存（输入串 → 合成候选）。同一串只探测一次，
     /// 否则每次 get_context 都会开一堆临时会话。
     typo_cache: std::sync::Mutex<Option<(String, Vec<Candidate>)>>,
+    /// 第 1 页的显示映射（会话, 第 1 页显示长度, 插入数, 映射）。
+    /// 选词要把界面上的下标还原成 librime 下标；只在看到 page 0 时更新。
+    word_map: std::sync::Mutex<Option<(RimeSessionId, usize, usize, Vec<Option<usize>>)>>,
 }
 
 unsafe impl Send for Engine {}
@@ -238,6 +396,7 @@ impl Engine {
             user_data_dir: config.user_data_dir,
             shared_data_dir: config.shared_data_dir,
             typo_cache: std::sync::Mutex::new(None),
+            word_map: std::sync::Mutex::new(None),
         })
     }
 
@@ -426,6 +585,38 @@ impl Engine {
         if snap.candidates.len() == 1 && snap.candidates[0].fallback {
             self.fill_typo_candidates(&mut snap, id);
         }
+        // 词表改造（只第 1 页）：英文整词优先 + 表情候选。
+        // 结果附带 display→rime 映射，选词时要把界面下标还原回 librime 下标。
+        if snap.page_no == 0 {
+            let order = apply_word_overrides(&mut snap.candidates, snap.page_no, &snap.preedit);
+            if order.is_empty() {
+                *self.word_map.lock().unwrap() = None;
+            } else {
+                // 高亮：默认选中项要落在「顶到最前的那一个」上。
+                // 原来按 librime 下标回溯位置，会把默认选中挪到第 3 个
+                // （ok → ok/👌/偶看，却高亮偶看）。
+                let hl = snap.highlighted.max(0) as usize;
+                if hl > 0 {
+                    if let Some(pos) = order.iter().position(|o| *o == Some(hl)) {
+                        snap.highlighted = pos as i32;
+                    }
+                }
+                let k = order.iter().filter(|o| o.is_none()).count();
+                let len0 = order.len();
+                *self.word_map.lock().unwrap() = Some((id, len0, k, order.clone()));
+                snap.order = order;
+                // 选键标签按 librime 候选下标排列，插入合成项后要跟着重排，
+                // 否则界面上的「选键」会贴到别的候选上（合成项没有标签 → 空）
+                if !snap.select_labels.is_empty() {
+                    let old = std::mem::take(&mut snap.select_labels);
+                    snap.select_labels = snap
+                        .order
+                        .iter()
+                        .map(|o| o.and_then(|r| old.get(r).cloned()).unwrap_or_default())
+                        .collect();
+                }
+            }
+        }
         Ok(snap)
     }
 
@@ -579,12 +770,28 @@ impl Engine {
         Ok(())
     }
 
-    /// 在当前页直接选中第 `index` 个候选。返回 Ok(false) 表示未选中（越界/无候选）。
+    /// 选中当前页第 index 个候选（index 是界面显示序，含合成项）。
+    /// 返回 Ok(false) 表示未选中（越界/合成项需由调用方直接上屏）。
     pub fn select_candidate_on_current_page(
         &self,
         id: RimeSessionId,
         index: usize,
     ) -> Result<bool, EngineError> {
+        let target = match self.get_context(id) {
+            Ok(snap) if snap.page_no == 0 && !snap.order.is_empty() => {
+                match snap.order.get(index) {
+                    Some(Some(r)) => *r,
+                    Some(None) => return Ok(false), // 合成项：由 capi 直接上屏
+                    None => index,
+                }
+            }
+            _ => index,
+        };
+        self.select_rime_page(id, target)
+    }
+
+    /// 页内按 librime 下标选词（不做显示映射）。
+    fn select_rime_page(&self, id: RimeSessionId, index: usize) -> Result<bool, EngineError> {
         let select = self
             .api()
             .select_candidate_on_current_page
@@ -601,7 +808,14 @@ impl Engine {
         const XK_PAGE_DOWN: i32 = 0xff56;
         const XK_PAGE_UP: i32 = 0xff55;
         let first = self.get_context(id)?;
-        let page_size = first.page_size.max(first.candidates.len() as i32).max(1);
+        // page_size 只能用 librime 的：候选列表现在可能含我们插入的合成项
+        // （英文/表情），用 len 兜底会把页长撑大、bar_base 与高亮错位
+        let page_size = if first.page_size > 0 {
+            first.page_size
+        } else {
+            first.candidates.len() as i32
+        }
+        .max(1);
         let mut all: Vec<String> = first
             .candidates
             .iter()
@@ -658,7 +872,14 @@ impl Engine {
         const XK_PAGE_DOWN: i32 = 0xff56;
         const XK_PAGE_UP: i32 = 0xff55;
         let first = self.get_context(id)?;
-        let page_size = first.page_size.max(first.candidates.len() as i32).max(1);
+        // 只认 librime 的页长：候选列表可能含我们插入的合成项（英文/表情），
+        // 用 len 兜底会让 base / 高亮序号整体偏移
+        let page_size = if first.page_size > 0 {
+            first.page_size
+        } else {
+            first.candidates.len() as i32
+        }
+        .max(1);
         let orig_page = first.page_no;
         let hl_page = first.highlighted.max(0);
         let hl_global = orig_page * page_size + hl_page;
@@ -734,7 +955,46 @@ impl Engine {
         }
     }
 
+    /// 按全局显示序号选候选（跨页）：先把显示序还原成 librime 序号。
     pub fn select_candidate_global(
+        &self,
+        id: RimeSessionId,
+        index: usize,
+    ) -> Result<bool, EngineError> {
+        if let Ok(snap) = self.get_context(id) {
+            if !snap.order.is_empty() {
+                if index < snap.order.len() {
+                    return match snap.order[index] {
+                        Some(r) => self.select_rime_global(id, r),
+                        None => Ok(false), // 合成项：capi 侧直接上屏
+                    };
+                }
+                let k = snap.order.iter().filter(|o| o.is_none()).count();
+                return self.select_rime_global(id, index.saturating_sub(k));
+            }
+        }
+        // 当前页不是第 1 页时没有 order：用上次第 1 页记下的插入数还原。
+        // 先把数据拷出来再放手：select_rime_global → get_context 还会锁 word_map，
+        // 拿着 guard 调用会自锁死（std Mutex 不可重入）。
+        let saved = {
+            let guard = self.word_map.lock().unwrap();
+            guard.as_ref().and_then(|(sid, len0, k, order)| {
+                (*sid == id).then(|| (*len0, *k, order.clone()))
+            })
+        };
+        if let Some((len0, k, order)) = saved {
+            if index < len0 {
+                return match order.get(index) {
+                    Some(Some(r)) => self.select_rime_global(id, *r),
+                    _ => Ok(false),
+                };
+            }
+            return self.select_rime_global(id, index.saturating_sub(k));
+        }
+        self.select_rime_global(id, index)
+    }
+
+    fn select_rime_global(
         &self,
         id: RimeSessionId,
         index: usize,
@@ -742,7 +1002,13 @@ impl Engine {
         const XK_PAGE_DOWN: i32 = 0xff56;
         const XK_PAGE_UP: i32 = 0xff55;
         let snap = self.get_context(id)?;
-        let page_size = snap.page_size.max(snap.candidates.len() as i32).max(1);
+        // 同上：合成项会让 len > 真实页长，翻页目标会算错
+        let page_size = if snap.page_size > 0 {
+            snap.page_size
+        } else {
+            snap.candidates.len() as i32
+        }
+        .max(1);
         let target = (index as i32) / page_size;
         let mut walked = 0i32;
         loop {
@@ -759,7 +1025,7 @@ impl Engine {
                 break;
             }
         }
-        self.select_candidate_on_current_page(id, ((index as i32) % page_size) as usize)
+        self.select_rime_page(id, ((index as i32) % page_size) as usize)
     }
 
     /// 高亮当前页第 `index` 个候选（不提交；候选窗移动光标用）。
@@ -1115,6 +1381,7 @@ impl Engine {
             select_keys: cstr_to_string(menu.select_keys).unwrap_or_default(),
             candidates,
             select_labels,
+            order: Vec::new(),
             commit_text_preview: cstr_to_string(ctx.commit_text_preview),
         }
     }
@@ -1249,4 +1516,53 @@ fn typo_variants(input: &str) -> Vec<String> {
     }
     out.truncate(10);
     out
+}
+
+#[cfg(test)]
+mod word_override_tests {
+    use super::*;
+
+    fn cand(t: &str) -> Candidate {
+        Candidate { text: t.to_string(), comment: None, fallback: false, commit_text: None }
+    }
+
+    fn run(preedit: &str, texts: &[&str]) -> (Vec<String>, Vec<Option<usize>>) {
+        let mut c: Vec<Candidate> = texts.iter().map(|t| cand(t)).collect();
+        let order = apply_word_overrides(&mut c, 0, preedit);
+        (c.into_iter().map(|x| x.text).collect(), order)
+    }
+
+    #[test]
+    fn english_wins_when_head_is_cold() {
+        let (out, order) = run("what", &["我还爱他", "我很爱她"]);
+        assert_eq!(out[0], "what");
+        assert_eq!(order[0], None, "合成项没有 librime 下标");
+        assert_eq!(order[1], Some(0));
+    }
+
+    #[test]
+    fn hot_head_blocks_english() {
+        let (out, _) = run("bus", &["不是", "不少"]);
+        assert_eq!(out[0], "不是");
+    }
+
+    #[test]
+    fn emoji_goes_after_matched_word() {
+        let (out, order) = run("xiao", &["小", "笑", "消"]);
+        assert_eq!(out[..3], ["小", "笑", "😄"]);
+        assert_eq!(order[2], None, "表情是合成项");
+        assert_eq!(order[3], Some(2), "消 的 librime 下标仍是 2");
+    }
+
+    #[test]
+    fn english_keyword_emoji_after_word() {
+        let (out, _) = run("ok", &["偶看", "欧卡"]);
+        assert_eq!(out[..3], ["ok", "👌", "偶看"]);
+    }
+
+    #[test]
+    fn page_two_is_untouched() {
+        let mut c = vec![cand("甲"), cand("乙")];
+        assert!(apply_word_overrides(&mut c, 1, "what").is_empty());
+    }
 }
