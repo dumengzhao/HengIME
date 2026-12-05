@@ -374,6 +374,14 @@ HENG_API int heng_shot_editor_active(void);
 /* code：-1 退格 / -2 回车 / -3 Esc / -4 Tab / 其它 = 字符码 */
 HENG_API int heng_shot_editor_key(int code);
 
+/* 表情窗「斗图」搜索框（v17）：active 非 0 时外壳把按键转给 core。
+ * keysym：可打印 ASCII、BackSpace(0xFF08)、Return(0xFF0D)、Escape(0xFF1B)、
+ * Tab(0xFF09)、Delete(0xFFFF)、方向键/翻页键(0xFF50–0xFF57)。 */
+HENG_API int heng_tools_search_active(void);
+HENG_API int heng_tools_search_key(int keysym);
+/* 切应用 / 窗口失焦时取消搜索框键盘态（不清搜索内容）。 */
+HENG_API int heng_tools_search_cancel(void);
+
 /* action: 0 = 剪贴板 + 桌面（macOS 默认「剪贴板+桌面」），1 = 保存到文件夹 */
 typedef void (*heng_shot_handler_fn)(void* ctx, const char* png_path, int action);
 HENG_API void heng_set_shot_handler(heng_shot_handler_fn cb, void* ctx);

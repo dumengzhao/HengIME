@@ -371,6 +371,12 @@ pub(crate) fn shot_text_feed(session: HengSession, keysym: c_int, mask: c_int) -
 /// 必须和 watcher 线程的 get_option / 会话遍历串行，否则 librime 会崩
 /// （实测直接调 heng_start_session 时 UI 线程与 watcher 竞争 → SIGSEGV）。
 pub(crate) fn shot_text_start() -> HengSession {
+    aux_text_start("heng-shot-text")
+}
+
+/// 自绘控件里的内嵌输入（截图文字、表情窗搜索框）共用的独立会话。
+/// app_id 只用于登记与按应用选项，不会碰宿主应用的输入状态。
+pub(crate) fn aux_text_start(app: &str) -> HengSession {
     let Ok(engine) = engine() else { return 0 };
     let _gate = crate::sync::SESSION_GATE.lock().unwrap();
     let _op = crate::global::OP_LOCK.lock().unwrap();
@@ -378,7 +384,7 @@ pub(crate) fn shot_text_start() -> HengSession {
         return 0;
     };
     let rime_id = session.into_raw();
-    let app = "heng-shot-text".to_string();
+    let app = app.to_string();
     let handle = SESSIONS.insert(rime_id, Some(app.clone()));
     crate::global::apply_session_initial_state(engine, rime_id, Some(&app));
     handle
@@ -1285,6 +1291,36 @@ pub extern "C" fn heng_shot_editor_key(code: c_int) -> c_int {
     })
 }
 
+/// 表情窗斗图搜索框是否正在接收键盘（外壳 keyEvent 据此拦截）。
+#[no_mangle]
+pub extern "C" fn heng_tools_search_active() -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if crate::ui::ui_tools_search_active() {
+            HENG_TRUE
+        } else {
+            HENG_FALSE
+        }
+    })
+}
+
+/// 把搜索框按键转给 core（keysym：ASCII / BackSpace / Return / Escape）。
+#[no_mangle]
+pub extern "C" fn heng_tools_search_key(keysym: c_int) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        crate::ui::ui_tools_search_key(keysym);
+        HENG_TRUE
+    })
+}
+
+/// 取消搜索框键盘态（切应用 / 窗口失焦时调用）。
+#[no_mangle]
+pub extern "C" fn heng_tools_search_cancel() -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        crate::ui::ui_tools_search_cancel();
+        HENG_TRUE
+    })
+}
+
 /// 取字请求（core → 外壳）：参数 = 选区 PNG 临时文件路径（外壳识别完调 heng_ocr_result）。
 pub type OcrHandler = extern "C" fn(ctx: *mut core::ffi::c_void, png_path: *const c_char);
 static OCR_HANDLER: std::sync::Mutex<Option<(OcrHandler, usize)>> =
@@ -1316,6 +1352,19 @@ pub(crate) fn fire_copy_text(text: &str) {
     if let Some((f, ctx)) = cb {
         if let Ok(c) = CString::new(text) {
             f(ctx as *mut core::ffi::c_void, 20, c.as_ptr());
+        }
+    }
+}
+
+/// 图片复制（action 21）：参数 = 本地图片文件路径，外壳按扩展名选 MIME。
+pub(crate) fn fire_copy_image(path: &str) {
+    let cb = match TEXT_HANDLER.lock() {
+        Ok(g) => *g,
+        Err(_) => None,
+    };
+    if let Some((f, ctx)) = cb {
+        if let Ok(c) = CString::new(path) {
+            f(ctx as *mut core::ffi::c_void, 21, c.as_ptr());
         }
     }
 }

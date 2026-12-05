@@ -34,6 +34,8 @@ pub mod sync;
 pub mod tools_data;
 
 #[cfg(feature = "ui")]
+pub mod meme;
+#[cfg(feature = "ui")]
 pub mod ui;
 #[cfg(not(feature = "ui"))]
 #[path = "ui_stub.rs"]

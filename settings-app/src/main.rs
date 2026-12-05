@@ -463,6 +463,35 @@ fn dispatch(
             cfg.push_cmd(&format!("option ascii_punct {}", if on { 1 } else { 0 }))?;
             Ok(json!({}))
         }
+        // 斗图搜索 API Key：不入配置文件（避免被同步/提交），单独存
+        // <user>/.heng/memecub.key，core 的 meme::api_key 直接读它。
+        "meme.key.get" => {
+            let p = user.join(".heng/memecub.key");
+            let key = std::fs::read_to_string(p).unwrap_or_default();
+            Ok(json!({ "key": key.trim() }))
+        }
+        "meme.key.set" => {
+            let key = args
+                .get("key")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let dir = user.join(".heng");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let p = dir.join("memecub.key");
+            if key.is_empty() {
+                let _ = std::fs::remove_file(&p);
+            } else {
+                std::fs::write(&p, &key).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+            Ok(json!({}))
+        }
         // 候选行为开关：core 的功能位（heng/ 前缀），走同一条 option 命令，
         // core 只记录不灌 librime，下一键起生效
         "feature.set" => {
