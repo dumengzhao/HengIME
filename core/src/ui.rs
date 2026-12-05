@@ -6554,24 +6554,6 @@ fn ensure_emoji_sheet(dir: Option<&std::path::Path>) {
     }
 }
 
-/// 纯表情文本（单个表情基字符 + 可选变体选择符/ZWJ/肤色）
-fn is_emoji_text(t: &str) -> bool {
-    let mut it = t.chars();
-    let Some(c) = it.next() else { return false };
-    let u = c as u32;
-    let base = (0x1F000..=0x1FAFF).contains(&u)
-        || (0x2600..=0x27BF).contains(&u)
-        || (0x2B00..=0x2BFF).contains(&u)
-        || u == 0x2764;
-    if !base {
-        return false;
-    }
-    it.all(|c| {
-        let u = c as u32;
-        (0xFE00..=0xFE0F).contains(&u) || u == 0x200D || (0x1F3FB..=0x1F3FF).contains(&u)
-    })
-}
-
 /// 取 emoji 贴图（按需裁剪并缓存）
 fn emoji_image_for(t: &str) -> Option<slint::Image> {
     if let Some(img) = EMOJI_IMGS.with(|m| m.borrow().get(t).cloned()) {
@@ -6637,8 +6619,11 @@ fn build_flow_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
     let mut num = 0i32;
     for (i, t) in all.iter().enumerate() {
         let disp = t.clone();
+        // 是否表情以雪碧图为准：ZWJ 组合（🧝‍♂️ 这类）用字符范围判断会漏，
+        // 漏了就走 Text 渲染，Slint 画不出彩色 emoji → 候选格一片空白
+        let emoji_img = emoji_image_for(&disp);
         // 表情走贴图，宽度固定，不用文字实测（Slint 量不到 emoji 字形）
-        let text_w = if is_emoji_text(&disp) {
+        let text_w = if emoji_img.is_some() {
             lay_px(20.0)
         } else {
             measure_w(&disp, font)
@@ -6675,14 +6660,9 @@ fn build_flow_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
         if y > lay_flow_top() + FLOW_MAX_ROWS * lay_row_h() {
             break; // 行数封顶，超出部分后续做滚动
         }
-        let (cell_text, cell_img, cell_has_img) = if is_emoji_text(&disp) {
-            match emoji_image_for(&disp) {
-                Some(img) => (String::new(), img, true),
-                // 雪碧图缺失：退回文字（可能显示成方块，但至少不是空白格）
-                None => (disp.clone(), slint::Image::default(), false),
-            }
-        } else {
-            (disp, slint::Image::default(), false)
+        let (cell_text, cell_img, cell_has_img) = match emoji_img {
+            Some(img) => (String::new(), img, true),
+            None => (disp, slint::Image::default(), false),
         };
         cells.push(CandCell {
             num: SharedString::from(num_str),
@@ -6745,14 +6725,9 @@ fn build_grid_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
             cap -= 1;
             disp = mid_ellipsis(t, cap);
         }
-        let (cell_text, cell_img, cell_has_img) = if is_emoji_text(&disp) {
-            match emoji_image_for(&disp) {
-                Some(img) => (String::new(), img, true),
-                // 雪碧图缺失：退回文字（可能显示成方块，但至少不是空白格）
-                None => (disp.clone(), slint::Image::default(), false),
-            }
-        } else {
-            (disp, slint::Image::default(), false)
+        let (cell_text, cell_img, cell_has_img) = match emoji_image_for(&disp) {
+            Some(img) => (String::new(), img, true),
+            None => (disp, slint::Image::default(), false),
         };
         cells.push(CandCell {
             nw,
