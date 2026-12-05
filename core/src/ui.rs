@@ -205,6 +205,18 @@ fn pass_soft_key(session: u64, ks: i32, mask: i32) {
     let _ = crate::capi::shell_handle_key(session, ks, mask);
 }
 
+/// 截屏热键（core 拦截后触发）：与软键盘「截屏」键（ks=-6）走同一条路。
+/// macOS 是自绘覆盖窗、Linux 是 xdg-desktop-portal、Windows 是同进程消息窗。
+pub fn ui_trigger_screenshot(session: u64) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = session; // Windows 走同进程消息窗，不需要会话号
+        win_backend::post_screenshot();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = crate::capi::shell_handle_key(session, -6, 0);
+}
+
 /// 上屏回调（C ABI 函数指针 + 外壳上下文），由外壳经
 /// `heng_set_commit_handler` 注册。UI 点击选词产生 commit 时**立即**回调，
 /// 不等外壳发起下一次请求。

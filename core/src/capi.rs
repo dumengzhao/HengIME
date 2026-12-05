@@ -449,6 +449,34 @@ pub extern "C" fn heng_end_session(session: HengSession) {
 
 // ---- 热路径 ----
 
+/// 截屏热键判定（不含副作用）：Ctrl+Shift+A / Ctrl+Alt+A / Ctrl+Alt+Shift+A。
+///
+/// 只认 Control 系：macOS 的 ⌘ 组合在应用菜单层就被处理，到不了输入法。
+/// keyup 不触发；带 Super 的组合放行（不抢系统键）。
+fn is_screenshot_hotkey(keysym: c_int, mask: c_int) -> bool {
+    const XK_A: c_int = 0x61;
+    const XK_A_UPPER: c_int = 0x41;
+    const RELEASE_MASK: c_int = 1 << 30;
+    const SHIFT: c_int = 1;
+    const CTRL: c_int = 4;
+    const ALT: c_int = 8;
+    const SUPER: c_int = 0x40;
+    if mask & RELEASE_MASK != 0 || (keysym != XK_A && keysym != XK_A_UPPER) {
+        return false;
+    }
+    // Ctrl 必须按、且至少再带 Shift/Alt 之一
+    mask & CTRL != 0 && mask & SUPER == 0 && mask & (SHIFT | ALT) != 0
+}
+
+/// 命中截屏热键：交给外壳（与软键盘 -6 同一条路）并吞掉按键。
+fn screenshot_hotkey(session: HengSession, keysym: c_int, mask: c_int) -> bool {
+    if !is_screenshot_hotkey(keysym, mask) {
+        return false;
+    }
+    crate::ui::ui_trigger_screenshot(session);
+    true
+}
+
 /// 处理一个按键。返回 TRUE=已处理（组合串或上屏有变化），FALSE=未处理。
 #[no_mangle]
 pub extern "C" fn heng_process_key(session: HengSession, keysym: c_int, mask: c_int) -> c_int {
@@ -468,6 +496,11 @@ pub extern "C" fn heng_process_key(session: HengSession, keysym: c_int, mask: c_
             return HENG_FALSE;
         };
         crate::global::SESSIONS.touch(session);
+        // 截屏热键要在 OP_LOCK 之前处理：外壳截屏会同步回调 UI（隐藏候选窗等），
+        // 拿着锁进去有自锁风险
+        if screenshot_hotkey(session, keysym, mask) {
+            return HENG_TRUE;
+        }
         let _guard = crate::global::OP_LOCK.lock().unwrap();
         match engine.process_key(rime_id, keysym, mask) {
             Ok(handled) => handled as c_int,
@@ -977,6 +1010,10 @@ pub extern "C" fn heng_process_key_ex(
             return HENG_FALSE;
         };
         crate::global::SESSIONS.touch(session);
+        // 截屏热键：和 heng_process_key 同一条判断，锁外触发（见那里的注释）
+        if screenshot_hotkey(session, keysym, mask) {
+            return HENG_TRUE;
+        }
         let _guard = crate::global::OP_LOCK.lock().unwrap();
         // 0. Caps Lock 开启时字母一律大写直出：不进组字流程，也就不会弹候选窗。
         //    锁定位沿用 librime/X 的 LockMask(1<<1)，外壳把 CapsLock 状态并入 mask。
@@ -2620,4 +2657,41 @@ fn ui_nav_key(
         }
     }
     ui_nav
+}
+
+#[cfg(test)]
+mod screenshot_hotkey_tests {
+    use super::is_screenshot_hotkey;
+
+    const A: i32 = 0x61;
+    const A_UPPER: i32 = 0x41;
+    const SHIFT: i32 = 1;
+    const CTRL: i32 = 4;
+    const ALT: i32 = 8;
+    const SUPER: i32 = 0x40;
+    const RELEASE: i32 = 1 << 30;
+
+    #[test]
+    fn three_combos_are_hotkeys() {
+        assert!(is_screenshot_hotkey(A, CTRL | SHIFT));
+        assert!(is_screenshot_hotkey(A, CTRL | ALT));
+        assert!(is_screenshot_hotkey(A, CTRL | ALT | SHIFT));
+        // Shift 下外壳可能给大写 keysym
+        assert!(is_screenshot_hotkey(A_UPPER, CTRL | SHIFT));
+    }
+
+    #[test]
+    fn plain_letters_and_other_modifiers_pass_through() {
+        assert!(!is_screenshot_hotkey(A, 0));
+        assert!(!is_screenshot_hotkey(A, SHIFT));
+        assert!(!is_screenshot_hotkey(A, CTRL)); // Ctrl+A 是应用的全选
+        assert!(!is_screenshot_hotkey(A, ALT | SHIFT));
+        assert!(!is_screenshot_hotkey(A, CTRL | SUPER)); // 不抢系统键
+    }
+
+    #[test]
+    fn keyup_and_other_keys_ignored() {
+        assert!(!is_screenshot_hotkey(A, CTRL | SHIFT | RELEASE));
+        assert!(!is_screenshot_hotkey(0x62, CTRL | SHIFT)); // b
+    }
 }
