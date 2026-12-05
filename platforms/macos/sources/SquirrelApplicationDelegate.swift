@@ -190,7 +190,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
         // 宿主在 marked text 非空时会把第一次点击拿去结束组合，点击落不到 widget
         //（HBuilderX 表现为文件树点两次只生效一次）。**不判断是哪个应用**。
         if type == .leftMouseDown {
-          SquirrelInputController.lastActive?.endCompositionBeforeClick()
+          // 点在我们自己的面板上（候选窗/表情窗/搜索框）时不动宿主组合态：
+          // 否则点一下斗图搜索框就会把宿主的输入/确认事件带出来。
+          if !HengWindowRenderer.shared.isMouseOverOwnPanel() {
+            SquirrelInputController.lastActive?.endCompositionBeforeClick()
+          }
         }
         return Unmanaged.passUnretained(event)
       },
@@ -232,6 +236,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
       _ = heng_set_service_handler({ _, action in
         SquirrelApplicationDelegate.handleService(action)
       }, nil)
+      // 文本动作：20 = 复制文本（取字面板），21 = 复制图片（斗图）
+      _ = heng_set_text_handler({ _, action, text in
+        guard let text else { return }
+        SquirrelApplicationDelegate.handleText(action, String(cString: text))
+      }, nil)
     }
   }
 
@@ -245,8 +254,48 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
       case 4:                                     // 打开程序目录
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
       case 5: pickDictionaryFile()                // 选择细胞词库
+      case 8: HengWindowRenderer.shared.showMemeSearchField()  // 切到斗图：显示原生搜索框
+      case 9: HengWindowRenderer.shared.hideMemeSearchField()  // 离开斗图：收起
       default: break
       }
+    }
+  }
+
+  /// core 抛上来的文本动作：20 = 复制文本，21 = 复制本地图片文件
+  fileprivate static func handleText(_ action: Int32, _ text: String) {
+    DispatchQueue.main.async {
+      switch action {
+      case 20: copyText(text)
+      case 21: copyImage(path: text)
+      default: break
+      }
+    }
+  }
+
+  fileprivate static func copyText(_ text: String) {
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+  }
+
+  /// 斗图：core 下载原图后给本地路径。GIF 按原 MIME 放进去保留动图；
+  /// webp 很多 App 不认，再补一份静态 TIFF。
+  fileprivate static func copyImage(path: String) {
+    let url = URL(fileURLWithPath: path)
+    guard let data = try? Data(contentsOf: url) else { return }
+    let ext = url.pathExtension.lowercased()
+    let type: NSPasteboard.PasteboardType
+    switch ext {
+    case "gif": type = NSPasteboard.PasteboardType("com.compuserve.gif")
+    case "jpg", "jpeg": type = NSPasteboard.PasteboardType("public.jpeg")
+    case "webp": type = NSPasteboard.PasteboardType("org.webmproject.webp")
+    default: type = .png
+    }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setData(data, forType: type)
+    if ext == "webp", let img = NSImage(data: data), let tiff = img.tiffRepresentation {
+      pb.setData(tiff, forType: .tiff)
     }
   }
 

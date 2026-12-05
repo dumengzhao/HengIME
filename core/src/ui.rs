@@ -151,6 +151,8 @@ enum UiCmd {
     PaneSearchClick(u8),
     /// 搜索框按键（外壳拦截后转来，参数 = keysym）
     PaneSearchKey(u8, i32),
+    /// 原生搜索框提交的查询串（macOS NSSearchField 回车）
+    PaneSearchQuery(u8, String),
     /// 搜索框失焦（点别处 / 鼠标离开窗口 / 切应用）
     PaneSearchBlur(u8),
     /// 点斗图（可见格号）
@@ -269,6 +271,9 @@ pub const SERVICE_QUIT: i32 = 3;
 pub const SERVICE_OPEN_INSTALL: i32 = 4;
 /// 弹出文件选择器挑 .scel/.qcel（core 没有 GUI 能力，交给外壳）
 pub const SERVICE_PICK_DICT: i32 = 5;
+/// 表情窗切到 / 离开「斗图」tab：macOS 外壳据此显示/隐藏原生搜索框
+pub const SERVICE_TOOLS_MEME_ON: i32 = 8;
+pub const SERVICE_TOOLS_MEME_OFF: i32 = 9;
 
 /// ctx 以 usize 存（不透明地址）：裸指针非 Send，跨线程静态存储需此包装。
 pub static SERVICE_HANDLER: LazyLock<Mutex<Option<(ServiceHandler, usize)>>> =
@@ -514,15 +519,34 @@ pub fn ui_tools_search_active() -> bool {
     TOOLS_SEARCH_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 外壳上报工具窗屏幕位置（左上原点）：[3]=符号窗、[4]=表情窗。
+/// 斗图搜索时候选窗以它为锚；X11 由后端在 ConfigureNotify 里更新，
+/// macOS/Windows 由外壳在 configure 之后调用这里。
+/// 单位跟平台锚点一致：macOS 点，Windows/Linux 设备像素。
+pub fn ui_tools_set_pos(win_id: i32, x: i32, y: i32) {
+    let idx = match win_id {
+        3 => 0,
+        4 => 1,
+        _ => return,
+    };
+    PANE_SCREEN_POS.lock().unwrap()[idx] = (x, y);
+}
+
 /// 外壳把搜索框的按键转给 UI（只处理 ASCII / 退格 / 回车 / Esc）。
 pub fn ui_tools_search_key(keysym: i32) {
     send_cmd(UiCmd::PaneSearchKey(0, keysym));
+}
+
+/// macOS 原生搜索框回车：直接把查询串交给 core 发起搜索。
+pub fn ui_tools_search_query(text: &str) {
+    send_cmd(UiCmd::PaneSearchQuery(0, text.to_string()));
 }
 
 /// 失焦（切应用 / 关窗）：取消搜索框键盘态。
 pub fn ui_tools_search_cancel() {
     send_cmd(UiCmd::PaneSearchBlur(0));
 }
+
 
 /// 取字结果：外壳识别完把 JSON（或错误文案）送回来
 pub fn ui_ocr_result(json: Option<String>, err: Option<String>) {
@@ -2758,6 +2782,8 @@ export component ToolsWindow inherits Window {
     in property <bool> tabbed;
     in property <int> tab-index;
     in property <bool> meme-mode;
+    // macOS 用原生 NSSearchField 盖在搜索框位置，这里就不再画假输入框
+    in property <bool> native-search: false;
     in property <string> search-text;
     in property <bool> search-focus;
     in-out property <bool> search-caret: true;
@@ -2899,7 +2925,7 @@ export component ToolsWindow inherits Window {
     }
 
     // ===== 斗图页：顶部搜索框 + 图片网格 =====
-    if root.tabbed && root.meme-mode: Rectangle {
+    if root.tabbed && root.meme-mode && !root.native-search: Rectangle {
         x: 16px; y: 48px; width: parent.width - 32px; height: 36px;
         border-radius: 8px;
         background: #ffffff;
@@ -2954,11 +2980,6 @@ export component ToolsWindow inherits Window {
         text: root.meme-status;
         color: #888d95; font-size: 14px;
         horizontal-alignment: center; vertical-alignment: center;
-    }
-    Timer {
-        interval: 500ms;
-        running: root.search-focus;
-        triggered => { root.search-caret = !root.search-caret; }
     }
 
     // 滚动条：纯指示器（滚轮负责滚动）
@@ -4720,11 +4741,8 @@ mod x11_backend {
                                 let ny = wy + (m.root_y as i32 - sy);
                                 // 工具窗拖动：同步候选窗用的屏幕位置（tag 4 = 表情窗）
                                 if tag == 3 || tag == 4 {
-                                    super::PANE_SCREEN_POS.with(|p| {
-                                        let mut a = p.get();
-                                        a[if tag == 4 { 1 } else { 0 }] = (nx, ny);
-                                        p.set(a);
-                                    });
+                                    super::PANE_SCREEN_POS.lock().unwrap()
+                                        [if tag == 4 { 1 } else { 0 }] = (nx, ny);
                                 }
                                 let aux = ConfigureWindowAux::new().x(nx).y(ny);
                                 let _ = self.conn.configure_window(win.unwrap_or(self.win), &aux);
@@ -4908,11 +4926,7 @@ mod x11_backend {
             if win == 3 || win == 4 {
                 let emoji = win == 4;
                 // 记下窗口当前位置：搜索框候选窗按它换算绝对坐标（拖动后也会更新）
-                super::PANE_SCREEN_POS.with(|p| {
-                    let mut a = p.get();
-                    a[if emoji { 1 } else { 0 }] = (x, y);
-                    p.set(a);
-                });
+                super::PANE_SCREEN_POS.lock().unwrap()[if emoji { 1 } else { 0 }] = (x, y);
                 let win_id = self.ensure_pane(emoji);
                 let (cw, ch) = if emoji {
                     (super::PANE_EMOJI.win_w, super::PANE_EMOJI.win_h)
@@ -7250,19 +7264,19 @@ pub const VKBD_WIN_W: f32 = 1028.0;
 pub const VKBD_WIN_H: f32 = 344.0;
 
 /// 表情窗：16 列，无分类栏，常用行与网格同宽。
-/// Linux 加高到 580 是为了斗图页（6 列 × 4 行），表情页顺手多显示 3 行；
-/// mac/Windows 没有斗图 tab，保持原来的 432 × 6 行，避免无谓的界面变化。
+/// Linux/macOS 加高到 580 是为了斗图页（6 列 × 4 行），表情页顺手多显示 3 行；
+/// Windows 没有斗图 tab，保持原来的 432 × 6 行。
 const PANE_EMOJI: PaneCfg = PaneCfg {
     kind: PaneKind::Emoji,
     cols: 16,
-    rows: if cfg!(target_os = "linux") { 9 } else { 6 },
+    rows: if cfg!(any(target_os = "linux", target_os = "macos")) { 9 } else { 6 },
     win_id: 4,
     win_w: 768.0,
-    win_h: if cfg!(target_os = "linux") { 580.0 } else { 432.0 },
+    win_h: if cfg!(any(target_os = "linux", target_os = "macos")) { 580.0 } else { 432.0 },
     grid_x: 25.0,
     grid_y: 100.0,
     grid_w: 718.0,
-    grid_h: if cfg!(target_os = "linux") { 432.0 } else { 288.0 },
+    grid_h: if cfg!(any(target_os = "linux", target_os = "macos")) { 432.0 } else { 288.0 },
     common_y: 48.0,
 };
 
@@ -7297,13 +7311,12 @@ const MEME_ROW_PITCH: f32 = MEME_CELL_H + MEME_GAP;
 /// 斗图每页条数（服务端 limit 上限 50；24 = 一屏 6×4，滚到底再取下一页）
 const MEME_PAGE: usize = 24;
 
-thread_local! {
-    /// 工具窗当前屏幕位置（设备 px）：[0] = 符号窗(win3)，[1] = 表情窗(win4)。
-    /// 顶栏拖动会直接移动 X 窗口、不经过 PaneState，所以搜索框候选窗定位
-    /// 必须读这里的最新值；只在 show() 时记一次的话，拖过窗口后候选窗就会
-    /// 停在旧位置（看起来「飘到右边/左边」）。
-    static PANE_SCREEN_POS: Cell<[(i32, i32); 2]> = const { Cell::new([(0, 0), (0, 0)]) };
-}
+/// 工具窗当前屏幕位置：[0] = 符号窗(win3)，[1] = 表情窗(win4)。
+/// 顶栏拖动会直接移动窗口、不经过 PaneState，所以搜索框候选窗定位必须读
+/// 最新值。用全局锁而不是 thread_local：macOS 外壳在主线程上报位置，
+/// 搜索候选窗却在 core 的 UI 线程读，thread_local 两边不是同一份。
+static PANE_SCREEN_POS: std::sync::Mutex<[(i32, i32); 2]> =
+    std::sync::Mutex::new([(0, 0), (0, 0)]);
 
 /// 视口边界（唯一真相源）：返回 (实际首行, 总行数, 起始下标, 结束下标)。
 /// 首行按「最后一屏正好铺到底」收敛，拉到底不留整屏空白。
@@ -7857,7 +7870,12 @@ impl PaneState {
         comp.set_grid_w(cfg.grid_w);
         comp.set_grid_h(cfg.grid_h);
         comp.set_common_y(cfg.common_y);
-        comp.set_tabbed(cfg!(target_os = "linux") && matches!(cfg.kind, PaneKind::Emoji));
+        comp.set_tabbed(
+            cfg!(any(target_os = "linux", target_os = "macos"))
+                && matches!(cfg.kind, PaneKind::Emoji),
+        );
+        // macOS：搜索框由外壳用原生 NSSearchField 画（焦点/光标/输入法都是系统行为）
+        comp.set_native_search(cfg!(target_os = "macos") && matches!(cfg.kind, PaneKind::Emoji));
         comp.set_tab_index(0);
         comp.set_meme_mode(false);
         comp.set_meme_cols(MEME_COLS as i32);
@@ -7902,7 +7920,8 @@ impl PaneState {
     /// 斗图页目前只接在 Linux 外壳上（mac/Windows 外壳没有转发搜索框按键），
     /// 其他平台保持原来的纯表情窗，避免出现一个点不动的 tab。
     fn is_tabbed(&self) -> bool {
-        cfg!(target_os = "linux") && matches!(self.cfg.kind, PaneKind::Emoji)
+        cfg!(any(target_os = "linux", target_os = "macos"))
+            && matches!(self.cfg.kind, PaneKind::Emoji)
     }
 
     fn set_user_dir(&self, dir: std::path::PathBuf) {
@@ -7924,11 +7943,31 @@ impl PaneState {
         // 切页时清掉上一页残留的悬浮含义（斗图页没有 emoji 网格）
         self.comp.set_tip_text(SharedString::from(""));
         self.tab.set(tab);
+        let _ = fire_service(if tab == 1 {
+            SERVICE_TOOLS_MEME_ON
+        } else {
+            SERVICE_TOOLS_MEME_OFF
+        });
         if tab == 1 && !self.recent_loaded.get() && self.meme_items.borrow().is_empty() {
             self.load_recent();
         }
         self.sync_meme();
         self.msw.window().request_redraw();
+    }
+
+    /// 只刷新搜索框文字/焦点：每敲一个字母都走这里。
+    /// 不走 sync_meme —— 那会把 24 张缩略图模型重设一遍，输入明显发卡。
+    fn sync_search_text(&self) {
+        if !self.is_tabbed() {
+            return;
+        }
+        let shown = format!(
+            "{}{}",
+            self.search_text.borrow(),
+            self.search_preedit.borrow()
+        );
+        self.comp.set_search_text(shown.into());
+        self.comp.set_search_focus(self.search_focus.get());
     }
 
     /// 把 tab / 搜索 / 斗图模型推给 Slint。
@@ -8043,7 +8082,7 @@ impl PaneState {
         }
         *self.search_preedit.borrow_mut() = snap.preedit;
         self.sync_search_candwin();
-        self.sync_meme();
+        self.sync_search_text();
         self.msw.window().request_redraw();
     }
 
@@ -8056,10 +8095,12 @@ impl PaneState {
         let Some(rid) = crate::global::SESSIONS.rime_id(self.search_sess.get()) else {
             return;
         };
-        let scale = ui_scale();
+        // 几何偏移的单位：macOS 的锚点/窗口坐标都是点（scale 已在 ui_scale 里报 2，
+        // 再乘一次会把候选窗推远）；Windows/Linux 是设备像素。
+        let s = if cfg!(target_os = "macos") { 1.0 } else { ui_scale() };
         // 窗口可能被顶栏拖动过：位置以 X 后端的实时记录为准，不能用 show() 时的缓存
         let idx = if self.cfg.win_id == 4 { 1 } else { 0 };
-        let (wx, wy) = PANE_SCREEN_POS.with(|p| p.get()[idx]);
+        let (wx, wy) = { PANE_SCREEN_POS.lock().unwrap()[idx] };
         let shown = format!(
             "{}{}",
             self.search_text.borrow(),
@@ -8070,9 +8111,9 @@ impl PaneState {
         // 不能用 text_width：那个走的是 CJK 字体，拉丁字母按全角推进，
         // 打几个字母就把插入点算偏几十像素，候选窗看起来「飘在右边」。
         let text_w = measure_w_weight(&shown, 13, 400) as f32;
-        let left = wx + ((16.0 + 12.0 + text_w) * scale).round() as i32;
-        let bottom = wy + (84.0 * scale).round() as i32;
-        let top = wy + (48.0 * scale).round() as i32;
+        let left = wx + ((16.0 + 12.0 + text_w) * s).round() as i32;
+        let bottom = wy + (84.0 * s).round() as i32;
+        let top = wy + (48.0 * s).round() as i32;
         crate::ui::ui_sync_ex(rid, left, bottom, top);
     }
 
@@ -8103,6 +8144,13 @@ impl PaneState {
     /// 搜索框按键（外壳 keyEvent 拦截后转来）。
     /// 可打印字符先进 rime 会话：拼音/中文由「衡」转，未组字时英文/数字/标点
     /// 会直接上屏；组字时数字、空格、方向键用来选候选。
+    /// 原生搜索框回车提交的查询串（macOS）
+    fn search_query(&self, text: &str) {
+        *self.search_text.borrow_mut() = text.trim().to_string();
+        self.sync_search_text();
+        self.start_search();
+    }
+
     fn search_key(&self, sym: i32) {
         if !self.search_focus.get() {
             return;
@@ -8128,7 +8176,7 @@ impl PaneState {
                 if composing {
                     self.search_feed(0xFF08);
                 } else if self.search_text.borrow_mut().pop().is_some() {
-                    self.sync_meme();
+                    self.sync_search_text();
                     self.msw.window().request_redraw();
                 }
             }
@@ -8148,12 +8196,12 @@ impl PaneState {
             self.load_recent();
             return;
         }
-        let Some(key) = meme::api_key(&user) else {
-            *self.meme_status.borrow_mut() =
-                "未配置 MEMECUB_API_KEY（环境变量或 ~/.heng/memecub.key）".into();
-            self.sync_meme();
+        // API Key 可选：没配也能匿名搜索（meme::search 会省略 Authorization）
+        let key = meme::api_key(&user).unwrap_or_default();
+        // 回车可能同时从 keyDown 和 didCommand 两条路进来：同一串还在搜就直接忽略
+        if self.meme_loading.get() && *self.meme_query.borrow() == q {
             return;
-        };
+        }
         let gen = self.meme_gen.get().wrapping_add(1);
         self.meme_gen.set(gen);
         *self.meme_query.borrow_mut() = q.clone();
@@ -8712,8 +8760,12 @@ impl PaneState {
     fn hide(&self, backend: &mut Box<dyn UiBackend>) {
         // 幂等：状态位可能已经失配（例如重复的关闭命令），只要窗口还映射着
         // 就必须真的 unmap，否则 HWND 会永久留在屏幕上且再也关不掉。
+        let was_meme = self.tab.get() == 1;
         self.set_search_focus(false);
         self.search_end();
+        if was_meme {
+            let _ = fire_service(SERVICE_TOOLS_MEME_OFF);
+        }
         self.comp.set_tip_text(SharedString::from(""));
         self.tab.set(0);
         // 让还在路上的搜索/翻页结果失效，避免关窗再开后追加到新列表
@@ -12830,10 +12882,22 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
     // 空闲时把「等下一条命令」交给 channel 阻塞（见循环末尾），
     // 这样窗口全隐藏时不必每 8ms 醒一次。
     let mut pending_cmd: Option<UiCmd> = None;
+    // 斗图搜索框光标闪烁：自己驱动，不依赖 Slint Timer（软件渲染 + 自定义
+    // 平台下 Timer 不一定触发，之前就表现成「光标一直不闪」）
+    let mut search_caret_at = std::time::Instant::now();
     loop {
         // 0. 动画/定时器心跳：自定义平台必须显式驱动，否则所有 animate
         //    （设置页开关白点等）永远停在初始值
         slint::platform::update_timers_and_animations();
+        if eui.get_search_focus() {
+            let now = std::time::Instant::now();
+            if now.duration_since(search_caret_at) >= Duration::from_millis(500) {
+                search_caret_at = now;
+                eui.set_search_caret(!eui.get_search_caret());
+            }
+        } else {
+            search_caret_at = std::time::Instant::now();
+        }
         // 1. 命令
         let mut cmd_opt = pending_cmd.take();
         loop {
@@ -13119,6 +13183,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 }
                 UiCmd::PaneSearchKey(p, sym) => {
                     panes[(p as usize).min(1)].search_key(sym);
+                }
+                UiCmd::PaneSearchQuery(p, text) => {
+                    panes[(p as usize).min(1)].search_query(&text);
                 }
                 UiCmd::PaneSearchBlur(p) => {
                     panes[(p as usize).min(1)].search_blur();

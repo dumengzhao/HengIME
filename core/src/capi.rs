@@ -1291,6 +1291,17 @@ pub extern "C" fn heng_shot_editor_key(code: c_int) -> c_int {
     })
 }
 
+/// 外壳上报工具窗屏幕位置（v17）：斗图搜索时候选窗贴着搜索框显示。
+/// win_id：3 = 符号窗，4 = 表情窗；坐标左上原点，单位与平台锚点一致
+/// （macOS 点，Windows/Linux 设备像素）。
+#[no_mangle]
+pub extern "C" fn heng_tools_set_pos(win_id: c_int, x: c_int, y: c_int) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        crate::ui::ui_tools_set_pos(win_id, x, y);
+        HENG_TRUE
+    })
+}
+
 /// 表情窗斗图搜索框是否正在接收键盘（外壳 keyEvent 据此拦截）。
 #[no_mangle]
 pub extern "C" fn heng_tools_search_active() -> c_int {
@@ -1308,6 +1319,18 @@ pub extern "C" fn heng_tools_search_active() -> c_int {
 pub extern "C" fn heng_tools_search_key(keysym: c_int) -> c_int {
     ffi_guard!(HENG_FALSE, {
         crate::ui::ui_tools_search_key(keysym);
+        HENG_TRUE
+    })
+}
+
+/// 原生搜索框（macOS NSSearchField）回车提交查询串。
+#[no_mangle]
+pub extern "C" fn heng_tools_search_query(text: *const c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        let Some(s) = (unsafe { cstr_to_string(text) }) else {
+            return HENG_FALSE;
+        };
+        crate::ui::ui_tools_search_query(&s);
         HENG_TRUE
     })
 }

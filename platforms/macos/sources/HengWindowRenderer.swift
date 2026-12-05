@@ -211,6 +211,14 @@ final class HengWindowRenderer: NSObject {
                width: CGFloat(geo.w) / sc,
                height: CGFloat(geo.h) / sc),
         display: false)
+      // 工具窗位置回报给 core：斗图搜索时候选窗要贴着搜索框显示。
+      // 坐标换成 core 的左上原点（点制）。
+      if win == Win.tools.rawValue || win == Win.emoji.rawValue {
+        let f = panel.frame
+        _ = heng_tools_set_pos(
+          Int32(win), Int32(f.minX.rounded()),
+          Int32((screenPt - f.maxY).rounded()))
+      }
       // contentView 建时是 .zero，必须跟着窗口拉一次，否则 frame 变了视图还是0×0。
       // 改完必须**重新取 layer 存回layers[win]**：contentView 从 .zero 变成实际尺寸时
       // AppKit 可能重建 backing layer，此时 layers[win] 指向的是已脱离视图树的孤儿
@@ -601,6 +609,67 @@ final class HengWindowRenderer: NSObject {
     }
   }
 
+  /// 鼠标当前是否落在我们自己的任一可见面板上（工具窗 / 候选窗 / 设置窗 / 软键盘）。
+  /// 全局鼠标 tap 用它判断「这次点击是不是点在我们自己的窗口上」——
+  /// 点自己的面板时绝不能去清宿主的组合态（否则会把宿主的输入确认掉）。
+  func isMouseOverOwnPanel() -> Bool {
+    let p = NSEvent.mouseLocation
+    return panels.values.contains { $0.isVisible && $0.frame.contains(p) }
+  }
+
+  // MARK: - 斗图搜索：原生 NSSearchField
+  //
+  // 搜索框用系统输入框，焦点、光标、输入法、回车/退格都由 AppKit 管，
+  // 不再让 core 画假输入框、也不再从宿主那里抢按键。
+
+  private var memeField: NSSearchField?
+  private var memePrevApp: NSRunningApplication?
+  private weak var memeFieldPanel: NSPanel?
+
+  func showMemeSearchField() {
+    guard memeField == nil else { return }
+    guard let panel = panels[Win.emoji.rawValue], let cv = panel.contentView else { return }
+    memePrevApp = NSWorkspace.shared.frontmostApplication
+    (panel as? HengOverlayPanel)?.allowsKey = true
+    panel.styleMask.remove(.nonactivatingPanel)
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+    panel.makeKey()
+
+    let field = NSSearchField(frame: .zero)
+    field.font = NSFont.systemFont(ofSize: 13)
+    field.placeholderString = "搜索斗图（拼音/英文，如 wuyu）"
+    field.focusRingType = .none
+    field.target = self
+    field.action = #selector(memeSearchSubmitted(_:))
+    let y = cv.isFlipped ? 48 : cv.bounds.height - 48 - 36
+    field.frame = NSRect(x: 16, y: y, width: cv.bounds.width - 32, height: 36)
+    cv.addSubview(field)
+    panel.makeFirstResponder(field)
+    memeField = field
+    memeFieldPanel = panel
+  }
+
+  func hideMemeSearchField() {
+    memeField?.removeFromSuperview()
+    memeField = nil
+    if let panel = memeFieldPanel {
+      (panel as? HengOverlayPanel)?.allowsKey = false
+      if panel.isKeyWindow { panel.resignKey() }
+      panel.styleMask.insert(.nonactivatingPanel)
+      memeFieldPanel = nil
+    }
+    if let app = memePrevApp {
+      app.activate(options: [.activateIgnoringOtherApps])
+      memePrevApp = nil
+    }
+  }
+
+  @objc private func memeSearchSubmitted(_ sender: Any?) {
+    guard let field = memeField else { return }
+    _ = heng_tools_search_query(field.stringValue)
+  }
+
   /// 把窗口记到最前（只维护顺序，不动窗口层级）。
   private func noteFront(_ win: Int) {
     zOrder.removeAll { $0 == win }
@@ -727,7 +796,9 @@ final class HengTrackingView: NSView {
 /// 点击选词不依赖 key 状态（nonactivatingPanel 本来就能不激活收点击），
 /// 所以这里直接封死。
 final class HengOverlayPanel: NSPanel {
-  override var canBecomeKey: Bool { false }
+  /// 斗图搜索时临时允许成为 key：此时宿主本来就不该收键盘，搜索结束即还原。
+  var allowsKey = false
+  override var canBecomeKey: Bool { allowsKey }
   override var canBecomeMain: Bool { false }
 }
 

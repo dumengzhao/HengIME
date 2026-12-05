@@ -92,9 +92,13 @@ pub fn search(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<MemeItem>, usize), String> {
-    let resp = agent()
-        .get(API)
-        .set("Authorization", &format!("Bearer {key}"))
+    // API Key 可选：memecub 的公开搜索不带 Authorization 也能用；
+    // 配了 key 就带上（额度/私有结果），没配也不该把功能锁死。
+    let mut req = agent().get(API);
+    if !key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {key}"));
+    }
+    let resp = req
         .query("q", q)
         .query("offset", &offset.to_string())
         .query("limit", &limit.to_string())

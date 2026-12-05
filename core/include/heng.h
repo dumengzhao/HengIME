@@ -374,11 +374,18 @@ HENG_API int heng_shot_editor_active(void);
 /* code：-1 退格 / -2 回车 / -3 Esc / -4 Tab / 其它 = 字符码 */
 HENG_API int heng_shot_editor_key(int code);
 
+/* 工具窗屏幕位置（v17）：斗图搜索时候选窗贴着搜索框显示。
+ * win_id：3 = 符号窗，4 = 表情窗；坐标左上原点，单位同平台锚点
+ * （macOS 点，Windows/Linux 设备像素）。外壳在窗口 configure/show 后调用。 */
+HENG_API int heng_tools_set_pos(int win_id, int x, int y);
+
 /* 表情窗「斗图」搜索框（v17）：active 非 0 时外壳把按键转给 core。
  * keysym：可打印 ASCII、BackSpace(0xFF08)、Return(0xFF0D)、Escape(0xFF1B)、
  * Tab(0xFF09)、Delete(0xFFFF)、方向键/翻页键(0xFF50–0xFF57)。 */
 HENG_API int heng_tools_search_active(void);
 HENG_API int heng_tools_search_key(int keysym);
+/* 原生搜索框（macOS NSSearchField）回车：把查询串交给 core 发起搜索。 */
+HENG_API int heng_tools_search_query(const char* text);
 /* 切应用 / 窗口失焦时取消搜索框键盘态（不清搜索内容）。 */
 HENG_API int heng_tools_search_cancel(void);
 
