@@ -249,7 +249,9 @@ final class SquirrelInputController: IMKInputController {
   /// 自己的 bundle id 不算：搜索框也在我们自己的窗口里，会把宿主覆盖掉。
   private(set) static var lastClientApp: String = ""
   private static func noteClientApp(_ id: String) {
-    if !id.isEmpty, id != Bundle.main.bundleIdentifier { lastClientApp = id }
+    // 自己家的一律不算：搜索框在本进程，设置助手是 im.heng.inputmethod.HengSettings，
+    // 让它们占住这里会把「点图填入」的目标带到自己窗口上。
+    if !id.isEmpty, !id.hasPrefix("im.heng.inputmethod.") { lastClientApp = id }
   }
   // 自绘候选窗（core slint 渲染，M-P4 起在 mac 上启用）：
   // 光标矩形锚点。core 无有效区域时沿用上次位置（对齐 fcitx5 端 last_x_/last_y_ 语义）。

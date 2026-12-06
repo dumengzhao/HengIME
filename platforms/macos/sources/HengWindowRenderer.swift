@@ -623,8 +623,6 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
   // 搜索框用系统输入框，焦点、光标、输入法、回车/退格都由 AppKit 管，
   // 不再让 core 画假输入框、也不再从宿主那里抢按键。
 
-  /// 辅助功能授权提示是否已经弹过（每次进程只弹一次）
-  private static var axPrompted = false
   private var memeField: NSSearchField?
   private var memePrevApp: NSRunningApplication?
   private weak var memeFieldPanel: NSPanel?
@@ -723,9 +721,13 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
 
   // MARK: - 斗图：点图直接填进宿主输入框
   //
-  // 原图已经在外壳的剪贴板里（copyImage），这里把它按一次 ⌘V 填进宿主
-  // （微信/QQ 的输入框）。宿主 = 最后真正在打字的那个 app：面板会把焦点抢
-  // 过来，点完图前台已经不是宿主了，必须按记录把焦点还回去再按键。
+  // 原图已经在外壳的剪贴板里（copyImage），这里再按一次 ⌘V 把它填进宿主
+  // （微信/QQ 的输入框）。正常路径是「用户点回输入框后再点图」—— 那时宿主
+  // 就在前台，按键直接落进去，焦点和面板都不动，可以接着点下一张。
+  // 只有搜索框还拿着焦点时才需要先把焦点还给宿主（按记录找）。
+
+  /// 辅助功能授权提示是否已经弹过（每次进程只弹一次）
+  private static var axPrompted = false
 
   /// 把剪贴板里的图填进宿主输入框。失败时什么都不做（图还在剪贴板里，可手动粘贴）。
   ///
@@ -780,18 +782,19 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
     }
   }
 
-  /// 目标宿主：搜索态记下的那个 → 输入法最后一个客户端 → 当前前台（不是自己）。
+  /// 目标宿主：搜索态记下的那个 → 输入法最后一个客户端。
+  /// 只在「前台还是我们自己」时调用（否则 pasteToHost 已经直接按键了）。
   private func pasteTarget() -> NSRunningApplication? {
-    if let app = memePrevApp, app.bundleIdentifier != Bundle.main.bundleIdentifier {
+    if let app = memePrevApp, let id = app.bundleIdentifier,
+       !id.hasPrefix("im.heng.inputmethod.") {
       return app
     }
     let last = SquirrelInputController.lastClientApp
-    if !last.isEmpty, last != Bundle.main.bundleIdentifier,
+    if !last.isEmpty, !last.hasPrefix("im.heng.inputmethod."),
        let app = NSRunningApplication.runningApplications(withBundleIdentifier: last).first {
       return app
     }
-    let front = NSWorkspace.shared.frontmostApplication
-    return front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
+    return nil
   }
 
   /// 把窗口记到最前（只维护顺序，不动窗口层级）。
