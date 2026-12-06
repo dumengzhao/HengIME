@@ -243,6 +243,14 @@ final class SquirrelInputController: IMKInputController {
   private var chordTimer: Timer?
   private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
+
+  /// 最近一次真正在打字的宿主（bundle id）。斗图「点击直接填入输入框」要按它
+  /// 把焦点还回去 —— 面板会把焦点抢过来，那时前台已经不是宿主了。
+  /// 自己的 bundle id 不算：搜索框也在我们自己的窗口里，会把宿主覆盖掉。
+  private(set) static var lastClientApp: String = ""
+  private static func noteClientApp(_ id: String) {
+    if !id.isEmpty, id != Bundle.main.bundleIdentifier { lastClientApp = id }
+  }
   // 自绘候选窗（core slint 渲染，M-P4 起在 mac 上启用）：
   // 光标矩形锚点。core 无有效区域时沿用上次位置（对齐 fcitx5 端 last_x_/last_y_ 语义）。
   private var caretAnchorX: Int32 = -1
@@ -276,6 +284,7 @@ final class SquirrelInputController: IMKInputController {
       currentApp = app
       updateAppOptions()
     }
+    if let app = client?.bundleIdentifier() { Self.noteClientApp(app) }
 
     switch event.type {
     case .flagsChanged:
@@ -465,6 +474,7 @@ final class SquirrelInputController: IMKInputController {
       currentApp = app
       updateAppOptions()
     }
+    if let app = (sender as? IMKTextInput)?.bundleIdentifier() { Self.noteClientApp(app) }
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
     if keyboardLayout == "last" || keyboardLayout == "" {
       keyboardLayout = ""

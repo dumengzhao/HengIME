@@ -266,7 +266,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     DispatchQueue.main.async {
       switch action {
       case 20: copyText(text)
-      case 21: copyImage(path: text)
+      case 21:
+        // 图进剪贴板后直接按 ⌘V 填进宿主输入框（微信/QQ），不再让用户手动粘贴
+        if copyImage(path: text) { HengWindowRenderer.shared.pasteToHost() }
       default: break
       }
     }
@@ -280,9 +282,10 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   /// 斗图：core 下载原图后给本地路径。GIF 按原 MIME 放进去保留动图；
   /// webp 很多 App 不认，再补一份静态 TIFF。
-  fileprivate static func copyImage(path: String) {
+  @discardableResult
+  fileprivate static func copyImage(path: String) -> Bool {
     let url = URL(fileURLWithPath: path)
-    guard let data = try? Data(contentsOf: url) else { return }
+    guard let data = try? Data(contentsOf: url) else { return false }
     let ext = url.pathExtension.lowercased()
     let type: NSPasteboard.PasteboardType
     switch ext {
@@ -297,6 +300,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     if ext == "webp", let img = NSImage(data: data), let tiff = img.tiffRepresentation {
       pb.setData(tiff, forType: .tiff)
     }
+    return true
   }
 
   /// 重启：等本进程退出后再拉起新实例（同一个 .app，走 open 让 LaunchServices 记住路径）

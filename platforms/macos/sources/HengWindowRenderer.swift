@@ -623,6 +623,8 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
   // 搜索框用系统输入框，焦点、光标、输入法、回车/退格都由 AppKit 管，
   // 不再让 core 画假输入框、也不再从宿主那里抢按键。
 
+  /// 辅助功能授权提示是否已经弹过（每次进程只弹一次）
+  private static var axPrompted = false
   private var memeField: NSSearchField?
   private var memePrevApp: NSRunningApplication?
   private weak var memeFieldPanel: NSPanel?
@@ -715,6 +717,71 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
   @objc private func memeSearchSubmitted(_ sender: Any?) {
     guard let field = memeField else { return }
     _ = heng_tools_search_query(field.stringValue)
+  }
+
+  // MARK: - 斗图：点图直接填进宿主输入框
+  //
+  // 原图已经在外壳的剪贴板里（copyImage），这里把它按一次 ⌘V 填进宿主
+  // （微信/QQ 的输入框）。宿主 = 最后真正在打字的那个 app：面板会把焦点抢
+  // 过来，点完图前台已经不是宿主了，必须按记录把焦点还回去再按键。
+
+  /// 把剪贴板里的图填进宿主输入框。失败时什么都不做（图还在剪贴板里，可手动粘贴）。
+  func pasteToHost() {
+    guard AXIsProcessTrusted() else {
+      Self.log("PASTE skip: no accessibility")
+      // 只提示一次：合成 ⌘V 需要「辅助功能」授权，没授权点了就是没反应，
+      // 系统弹窗至少告诉用户去哪儿开。
+      if !Self.axPrompted {
+        Self.axPrompted = true
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(opts as CFDictionary)
+      }
+      return
+    }
+    guard let target = pasteTarget(),
+          target.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+      Self.log("PASTE skip: no host app")
+      return
+    }
+    // 先收面板：它盖着输入框，粘贴结果也看不见。
+    _ = heng_tools_hide()
+    if !target.isActive {
+      target.activate(options: [.activateIgnoringOtherApps])
+    }
+    waitFrontmost(target, tries: 30)
+  }
+
+  /// 等宿主真的到前台再发 ⌘V —— 早了键会打进我们自己的窗口。
+  private func waitFrontmost(_ target: NSRunningApplication, tries: Int) {
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
+      // 再等一小会儿：app 刚激活时窗口可能还没拿到 key，这一下会被丢掉。
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        Self.log("PASTE cmd-v -> \(target.bundleIdentifier ?? "?")")
+        SoftKey.postShortcut(keycode: 9, flags: .maskCommand)  // 9 = V
+      }
+      return
+    }
+    guard tries > 0 else {
+      Self.log("PASTE give up: host never came front")
+      return
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+      self?.waitFrontmost(target, tries: tries - 1)
+    }
+  }
+
+  /// 目标宿主：搜索态记下的那个 → 输入法最后一个客户端 → 当前前台（不是自己）。
+  private func pasteTarget() -> NSRunningApplication? {
+    if let app = memePrevApp, app.bundleIdentifier != Bundle.main.bundleIdentifier {
+      return app
+    }
+    let last = SquirrelInputController.lastClientApp
+    if !last.isEmpty, last != Bundle.main.bundleIdentifier,
+       let app = NSRunningApplication.runningApplications(withBundleIdentifier: last).first {
+      return app
+    }
+    let front = NSWorkspace.shared.frontmostApplication
+    return front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
   }
 
   /// 把窗口记到最前（只维护顺序，不动窗口层级）。
