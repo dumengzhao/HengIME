@@ -182,8 +182,9 @@ final class HandwritingView: NSView {
     spinner.style = .spinning
     spinner.controlSize = .small
     spinner.isDisplayedWhenStopped = false
-    spinner.frame = NSRect(x: bounds.width - 34, y: 18, width: 20, height: 20)
-    spinner.autoresizingMask = [.minXMargin, .maxYMargin]
+    // 放标题栏里（关闭按钮左边），别压住最后一排候选
+    spinner.frame = NSRect(x: bounds.width - 64, y: bounds.height - titleH + 7, width: 18, height: 18)
+    spinner.autoresizingMask = [.minXMargin, .minYMargin]
     spinner.isHidden = true
     addSubview(spinner)
   }
