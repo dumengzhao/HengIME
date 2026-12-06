@@ -682,10 +682,12 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
       panel.styleMask.insert(.nonactivatingPanel)
       memeFieldPanel = nil
     }
-    if let app = memePrevApp {
+    // 只有焦点还在我们这儿才需要还回去：用户可能早就点回别的应用了
+    // （比如填完图接着在微信里打字），这时再去 activate 就是抢焦点。
+    if NSApp.isActive, let app = memePrevApp {
       app.activate(options: [.activateIgnoringOtherApps])
-      memePrevApp = nil
     }
+    memePrevApp = nil
   }
 
   /// 点在斗图搜索框上时补一次焦点（原因见 focusMemeSearchField）。
@@ -726,6 +728,9 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
   // 过来，点完图前台已经不是宿主了，必须按记录把焦点还回去再按键。
 
   /// 把剪贴板里的图填进宿主输入框。失败时什么都不做（图还在剪贴板里，可手动粘贴）。
+  ///
+  /// 面板**不收起**：填完可以接着点下一张（搜狗就是这样）。焦点也不动：
+  /// 用户点回输入框以后，点图时宿主本来就在前台，直接按 ⌘V 就行。
   func pasteToHost() {
     guard AXIsProcessTrusted() else {
       Self.log("PASTE skip: no accessibility")
@@ -738,13 +743,18 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
       }
       return
     }
-    guard let target = pasteTarget(),
-          target.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+    let front = NSWorkspace.shared.frontmostApplication
+    if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+      // 宿主已经在前台（用户点回了输入框）：这一下直接落进去，面板和焦点都不动
+      Self.log("PASTE cmd-v (front) -> \(front.bundleIdentifier ?? "?")")
+      SoftKey.postShortcut(keycode: 9, flags: .maskCommand)  // 9 = V
+      return
+    }
+    // 前台还是我们（搜索框拿着焦点）：把焦点还给宿主再按键，面板留着
+    guard let target = pasteTarget() else {
       Self.log("PASTE skip: no host app")
       return
     }
-    // 先收面板：它盖着输入框，粘贴结果也看不见。
-    _ = heng_tools_hide()
     if !target.isActive {
       target.activate(options: [.activateIgnoringOtherApps])
     }
