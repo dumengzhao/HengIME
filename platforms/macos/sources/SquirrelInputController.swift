@@ -823,18 +823,52 @@ final class SquirrelInputController: IMKInputController {
   /// 手写板：外壳自绘（AppKit），不走 core 的面板
   @objc func toggleHandwriting() {
     HandwritingPanel.shared.toggle()
+    // 从菜单打开会让我们变成前台，宿主的输入会话就断了（手写板是非激活窗口，
+    // 点它也不会抢焦点，但菜单会）。这里主动把焦点还给刚才的应用，
+    // 否则点候选时 lastActive 是 nil，字无处可上。
+    if HandwritingPanel.shared.isVisible, NSApp.isActive {
+      if #available(macOS 14.0, *) {
+        NSApp.deactivate()
+      }
+    }
   }
 
   /// 外壳自己产出的文本（手写板）→ 当前焦点会话上屏。
   /// 和表情/符号一样走 commit(string:)，marked-text / 组合态清理都复用。
+  ///
+  /// 从菜单打开手写板时我们会变成前台，宿主的输入会话随之失活（lastActive=nil）。
+  /// 这时不能直接放弃：按记录把焦点还给宿主，等 activateServer 回来再上屏。
   @discardableResult
   static func insertTextToActive(_ text: String) -> Bool {
-    guard let c = lastActive, c.client != nil else {
-      HengWindowRenderer.log("HW insert skip: no active client")
+    if let c = lastActive, c.client != nil {
+      c.commit(string: text)
+      return true
+    }
+    guard !lastClientApp.isEmpty,
+          let app = NSRunningApplication.runningApplications(withBundleIdentifier: lastClientApp).first,
+          app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+      HengWindowRenderer.log("HW insert skip: no host app")
       return false
     }
-    c.commit(string: text)
+    HengWindowRenderer.log("HW insert: activate \(lastClientApp) then commit '\(text)'")
+    app.activate(options: [.activateIgnoringOtherApps])
+    waitForClient(tries: 30) { ok in
+      guard ok, let c = lastActive, c.client != nil else {
+        HengWindowRenderer.log("HW insert timeout")
+        return
+      }
+      c.commit(string: text)
+    }
     return true
+  }
+
+  /// 等宿主重新把输入会话交回给我们（激活是异步的）
+  private static func waitForClient(tries: Int, _ done: @escaping (Bool) -> Void) {
+    if lastActive?.client != nil { done(true); return }
+    guard tries > 0 else { done(false); return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+      waitForClient(tries: tries - 1, done)
+    }
   }
 
   /// 简繁切换：翻转 rime-ice 的 traditionalization 开关（core 负责持久化）
