@@ -615,6 +615,7 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
   /// 点自己的面板时绝不能去清宿主的组合态（否则会把宿主的输入确认掉）。
   func isMouseOverOwnPanel() -> Bool {
     let p = NSEvent.mouseLocation
+    if HandwritingPanel.shared.isVisible, HandwritingPanel.shared.frame.contains(p) { return true }
     return panels.values.contains { $0.isVisible && $0.frame.contains(p) }
   }
 

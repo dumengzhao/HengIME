@@ -186,6 +186,29 @@
         }
       }
     },
+    "Handwriting" : {
+      "comment" : "Menu item",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Handwriting"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "手写"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "手寫"
+          }
+        }
+      }
+    },
     "Logs..." : {
       "comment" : "Menu item",
       "localizations" : {

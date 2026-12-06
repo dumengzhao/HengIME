@@ -16,6 +16,12 @@ struct OCRLine {
   let conf: Double
 }
 
+/// 手写板候选：一个字 + 概率
+struct HWCandidate {
+  let text: String
+  let p: Double
+}
+
 final class HengOCR {
   static let shared = HengOCR()
 
@@ -27,12 +33,14 @@ final class HengOCR {
   private typealias LoadFn = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Int32
   private typealias ReadyFn = @convention(c) () -> Int32
   private typealias RecognizeFn = @convention(c) (UnsafePointer<UInt8>?, Int) -> UnsafeMutablePointer<CChar>?
+  private typealias RecognizeLineFn = @convention(c) (UnsafePointer<UInt8>?, Int) -> UnsafeMutablePointer<CChar>?
   private typealias FreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
   private typealias UnloadFn = @convention(c) () -> Void
 
   private var fnLoad: LoadFn?
   private var fnReady: ReadyFn?
   private var fnRecognize: RecognizeFn?
+  private var fnRecognizeLine: RecognizeLineFn?
   private var fnFree: FreeFn?
   private var fnUnload: UnloadFn?
 
@@ -76,6 +84,7 @@ final class HengOCR {
       fnLoad = sym(h, "heng_ocr_load").map { unsafeBitCast($0, to: LoadFn.self) }
       fnReady = sym(h, "heng_ocr_ready").map { unsafeBitCast($0, to: ReadyFn.self) }
       fnRecognize = sym(h, "heng_ocr_recognize").map { unsafeBitCast($0, to: RecognizeFn.self) }
+      fnRecognizeLine = sym(h, "heng_ocr_recognize_line").map { unsafeBitCast($0, to: RecognizeLineFn.self) }
       fnFree = sym(h, "heng_ocr_free").map { unsafeBitCast($0, to: FreeFn.self) }
       fnUnload = sym(h, "heng_ocr_unload").map { unsafeBitCast($0, to: UnloadFn.self) }
     }
@@ -154,6 +163,35 @@ final class HengOCR {
       }
       self.touch()
       DispatchQueue.main.async { completion(json) }
+    }
+  }
+
+  /// 手写板：整图当一个字识别（跳过检测）。回调在主线程，失败返回 nil。
+  func recognizeLine(png: Data, completion: @escaping ([HWCandidate]?) -> Void) {
+    queue.async { [weak self] in
+      guard let self, self.isAvailable else {
+        DispatchQueue.main.async { completion(nil) }
+        return
+      }
+      guard self.loadIfNeeded(), let fn = self.fnRecognizeLine else {
+        DispatchQueue.main.async { completion(nil) }
+        return
+      }
+      let cands: [HWCandidate]? = png.withUnsafeBytes { buf -> [HWCandidate]? in
+        guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+        guard let out = fn(base, png.count) else { return nil }
+        defer { self.fnFree?(out) }
+        let s = String(cString: out)
+        guard let d = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let list = obj["cands"] as? [[String: Any]] else { return nil }
+        return list.compactMap { item in
+          guard let t = item["t"] as? String, !t.isEmpty else { return nil }
+          return HWCandidate(text: t, p: (item["p"] as? NSNumber)?.doubleValue ?? 0)
+        }
+      }
+      self.touch()
+      DispatchQueue.main.async { completion(cands) }
     }
   }
 }

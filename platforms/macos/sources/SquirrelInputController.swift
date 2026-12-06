@@ -735,6 +735,9 @@ final class SquirrelInputController: IMKInputController {
     let symbols = NSMenuItem(title: NSLocalizedString("Symbols", comment: "Menu item"),
                              action: #selector(openSymbols), keyEquivalent: "")
     symbols.target = self
+    let handwriting = NSMenuItem(title: NSLocalizedString("Handwriting", comment: "Menu item"),
+                                 action: #selector(toggleHandwriting), keyEquivalent: "")
+    handwriting.target = self
     let tradItem = NSMenuItem(title: NSLocalizedString("Switch to Traditional", comment: "Menu item"),
                               action: #selector(toggleTraditional), keyEquivalent: "")
     tradItem.target = self
@@ -763,6 +766,7 @@ final class SquirrelInputController: IMKInputController {
     menu.addItem(.separator())
     menu.addItem(emoji)
     menu.addItem(symbols)
+    menu.addItem(handwriting)
     menu.addItem(.separator())
     menu.addItem(tradItem)
     menu.addItem(.separator())
@@ -814,6 +818,23 @@ final class SquirrelInputController: IMKInputController {
 
   @objc func openSymbols() {
     _ = heng_symbols_show()
+  }
+
+  /// 手写板：外壳自绘（AppKit），不走 core 的面板
+  @objc func toggleHandwriting() {
+    HandwritingPanel.shared.toggle()
+  }
+
+  /// 外壳自己产出的文本（手写板）→ 当前焦点会话上屏。
+  /// 和表情/符号一样走 commit(string:)，marked-text / 组合态清理都复用。
+  @discardableResult
+  static func insertTextToActive(_ text: String) -> Bool {
+    guard let c = lastActive, c.client != nil else {
+      HengWindowRenderer.log("HW insert skip: no active client")
+      return false
+    }
+    c.commit(string: text)
+    return true
   }
 
   /// 简繁切换：翻转 rime-ice 的 traditionalization 开关（core 负责持久化）
