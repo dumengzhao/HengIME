@@ -36,6 +36,8 @@ final class HengOCR {
   private typealias RecognizeLineFn = @convention(c) (UnsafePointer<UInt8>?, Int) -> UnsafeMutablePointer<CChar>?
   private typealias FreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
   private typealias UnloadFn = @convention(c) () -> Void
+  private typealias HwLoadFn = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Int32
+  private typealias HwRecognizeFn = @convention(c) (UnsafePointer<UInt8>?, Int) -> UnsafeMutablePointer<CChar>?
 
   private var fnLoad: LoadFn?
   private var fnReady: ReadyFn?
@@ -43,6 +45,10 @@ final class HengOCR {
   private var fnRecognizeLine: RecognizeLineFn?
   private var fnFree: FreeFn?
   private var fnUnload: UnloadFn?
+  private var fnHwLoad: HwLoadFn?
+  private var fnHwRecognize: HwRecognizeFn?
+  private var fnHwUnload: UnloadFn?
+  private var hwLoaded = false
 
   private init() {}
 
@@ -59,6 +65,8 @@ final class HengOCR {
   }
 
   private var modelDir: String { contentsDir + "/SharedSupport/ocr" }
+  /// 手写模型（HCCR，MobileNetV2 3755 类）单独一个目录，与取字模型互不依赖
+  private var hwDir: String { contentsDir + "/SharedSupport/hw" }
   private var dylibPath: String { contentsDir + "/Frameworks/libheng_ocr.dylib" }
 
   var isAvailable: Bool {
@@ -73,21 +81,32 @@ final class HengOCR {
     queue.async { [weak self] in _ = self?.loadIfNeeded() }
   }
 
+  /// 手写板预热：只加载手写模型
+  func prepareHw() {
+    queue.async { [weak self] in _ = self?.loadHwIfNeeded() }
+  }
+
+  /// dlopen + 解析符号（取字与手写共用同一个 dylib，只开一次）
+  private func openDylib() -> Bool {
+    if handle != nil { return true }
+    guard let h = dlopen(dylibPath, RTLD_NOW) else { return false }
+    handle = h
+    fnLoad = sym(h, "heng_ocr_load").map { unsafeBitCast($0, to: LoadFn.self) }
+    fnReady = sym(h, "heng_ocr_ready").map { unsafeBitCast($0, to: ReadyFn.self) }
+    fnRecognize = sym(h, "heng_ocr_recognize").map { unsafeBitCast($0, to: RecognizeFn.self) }
+    fnRecognizeLine = sym(h, "heng_ocr_recognize_line").map { unsafeBitCast($0, to: RecognizeLineFn.self) }
+    fnFree = sym(h, "heng_ocr_free").map { unsafeBitCast($0, to: FreeFn.self) }
+    fnUnload = sym(h, "heng_ocr_unload").map { unsafeBitCast($0, to: UnloadFn.self) }
+    fnHwLoad = sym(h, "heng_ocr_hw_load").map { unsafeBitCast($0, to: HwLoadFn.self) }
+    fnHwRecognize = sym(h, "heng_ocr_hw_recognize").map { unsafeBitCast($0, to: HwRecognizeFn.self) }
+    fnHwUnload = sym(h, "heng_ocr_hw_unload").map { unsafeBitCast($0, to: UnloadFn.self) }
+    return true
+  }
+
   @discardableResult
   private func loadIfNeeded() -> Bool {
     if loaded { touch(); return true }
-    guard isAvailable else { return false }
-
-    if handle == nil {
-      guard let h = dlopen(dylibPath, RTLD_NOW) else { return false }
-      handle = h
-      fnLoad = sym(h, "heng_ocr_load").map { unsafeBitCast($0, to: LoadFn.self) }
-      fnReady = sym(h, "heng_ocr_ready").map { unsafeBitCast($0, to: ReadyFn.self) }
-      fnRecognize = sym(h, "heng_ocr_recognize").map { unsafeBitCast($0, to: RecognizeFn.self) }
-      fnRecognizeLine = sym(h, "heng_ocr_recognize_line").map { unsafeBitCast($0, to: RecognizeLineFn.self) }
-      fnFree = sym(h, "heng_ocr_free").map { unsafeBitCast($0, to: FreeFn.self) }
-      fnUnload = sym(h, "heng_ocr_unload").map { unsafeBitCast($0, to: UnloadFn.self) }
-    }
+    guard isAvailable, openDylib() else { return false }
     guard let load = fnLoad else { return false }
 
     let detPath = modelDir + "/det.onnx"
@@ -105,13 +124,30 @@ final class HengOCR {
     return loaded
   }
 
+  /// 手写模型：只加载 HCCR（~17MB），不碰取字的 det/rec
+  @discardableResult
+  private func loadHwIfNeeded() -> Bool {
+    if hwLoaded { touch(); return true }
+    guard FileManager.default.fileExists(atPath: hwDir + "/hw.onnx"),
+          FileManager.default.fileExists(atPath: hwDir + "/charset.json"),
+          openDylib(), let load = fnHwLoad else { return false }
+    let model = hwDir + "/hw.onnx"
+    let charset = hwDir + "/charset.json"
+    let rc = model.withCString { m in charset.withCString { c in load(m, c) } }
+    hwLoaded = (rc == 0)
+    if hwLoaded { touch() }
+    return hwLoaded
+  }
+
   private func sym(_ h: UnsafeMutableRawPointer, _ name: String) -> UnsafeMutableRawPointer? {
     dlsym(h, name)
   }
 
   private func unload() {
     fnUnload?()
+    fnHwUnload?()
     loaded = false
+    hwLoaded = false
   }
 
   /// 空闲 90 秒后释放模型（输入法不能常驻几十 MB）
@@ -166,32 +202,50 @@ final class HengOCR {
     }
   }
 
-  /// 手写板：整图当一个字识别（跳过检测）。回调在主线程，失败返回 nil。
-  func recognizeLine(png: Data, completion: @escaping ([HWCandidate]?) -> Void) {
+  /// 手写板：HCCR 单字分类（手写数据训练，比印刷体 rec 准得多）。
+  /// 回调在主线程；模型缺失或失败返回 nil。
+  func recognizeHW(png: Data, completion: @escaping ([HWCandidate]?) -> Void) {
     queue.async { [weak self] in
-      guard let self, self.isAvailable else {
+      guard let self, self.loadHwIfNeeded(), let fn = self.fnHwRecognize else {
         DispatchQueue.main.async { completion(nil) }
         return
       }
-      guard self.loadIfNeeded(), let fn = self.fnRecognizeLine else {
-        DispatchQueue.main.async { completion(nil) }
-        return
-      }
-      let cands: [HWCandidate]? = png.withUnsafeBytes { buf -> [HWCandidate]? in
+      let cands = png.withUnsafeBytes { buf -> [HWCandidate]? in
         guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return nil }
         guard let out = fn(base, png.count) else { return nil }
         defer { self.fnFree?(out) }
-        let s = String(cString: out)
-        guard let d = s.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-              let list = obj["cands"] as? [[String: Any]] else { return nil }
-        return list.compactMap { item in
-          guard let t = item["t"] as? String, !t.isEmpty else { return nil }
-          return HWCandidate(text: t, p: (item["p"] as? NSNumber)?.doubleValue ?? 0)
-        }
+        return Self.parseCandidates(String(cString: out))
       }
       self.touch()
       DispatchQueue.main.async { completion(cands) }
+    }
+  }
+
+  /// 兜底：手写模型没装时用印刷体 rec 顶一下（准确率差很多，但比没有强）
+  func recognizeLine(png: Data, completion: @escaping ([HWCandidate]?) -> Void) {
+    queue.async { [weak self] in
+      guard let self, self.isAvailable, self.loadIfNeeded(), let fn = self.fnRecognizeLine else {
+        DispatchQueue.main.async { completion(nil) }
+        return
+      }
+      let cands = png.withUnsafeBytes { buf -> [HWCandidate]? in
+        guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+        guard let out = fn(base, png.count) else { return nil }
+        defer { self.fnFree?(out) }
+        return Self.parseCandidates(String(cString: out))
+      }
+      self.touch()
+      DispatchQueue.main.async { completion(cands) }
+    }
+  }
+
+  private static func parseCandidates(_ s: String) -> [HWCandidate]? {
+    guard let d = s.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let list = obj["cands"] as? [[String: Any]] else { return nil }
+    return list.compactMap { item in
+      guard let t = item["t"] as? String, !t.isEmpty else { return nil }
+      return HWCandidate(text: t, p: (item["p"] as? NSNumber)?.doubleValue ?? 0)
     }
   }
 }

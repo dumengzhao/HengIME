@@ -430,6 +430,186 @@ fn rec_candidates(
     out
 }
 
+// ---------------------------------------------------------------- 手写（HCCR）
+//
+// 与上面的 OCR 完全是两套：手写用 MobileNetV2 单字分类（3755 类，输入 1×64×64
+// 灰度、白底黑字、笔画归一化到 56 居中），比「印刷体 CTC 行识别」准得多。
+// 模型来自 Ismantic/Handwritten（Apache-2.0，CASIA-HWDB1.1 训练，top-1 95.5%）。
+
+struct Hw {
+    plan: Plan,
+    /// idx → 字（charset.json 的 char_to_idx 反转）
+    chars: Vec<String>,
+}
+
+static HW: OnceLock<Mutex<Option<Hw>>> = OnceLock::new();
+
+fn hw_slot() -> &'static Mutex<Option<Hw>> {
+    HW.get_or_init(|| Mutex::new(None))
+}
+
+/// 加载手写模型（hw.onnx）与字符表（charset.json）。
+#[no_mangle]
+pub extern "C" fn heng_ocr_hw_load(
+    model_path: *const c_char,
+    charset_path: *const c_char,
+) -> c_int {
+    let (Some(model), Some(charset)) = (cstr(model_path), cstr(charset_path)) else {
+        set_error("手写模型路径为空");
+        return -1;
+    };
+    let r = (|| -> Result<Hw, String> {
+        let plan = load_plan(&model, [1, 1, 64, 64]).map_err(|e| format!("hw: {e}"))?;
+        let text = std::fs::read_to_string(&charset).map_err(|e| format!("charset: {e}"))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("charset json: {e}"))?;
+        let map = v
+            .get("char_to_idx")
+            .and_then(|m| m.as_object())
+            .ok_or("charset: 缺 char_to_idx")?;
+        let mut chars = vec![String::new(); map.len()];
+        for (ch, idx) in map {
+            if let Some(i) = idx.as_u64() {
+                if (i as usize) < chars.len() {
+                    chars[i as usize] = ch.clone();
+                }
+            }
+        }
+        Ok(Hw { plan, chars })
+    })();
+    match r {
+        Ok(hw) => {
+            if let Ok(mut g) = hw_slot().lock() { *g = Some(hw); }
+            0
+        }
+        Err(e) => { set_error(e); -1 }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn heng_ocr_hw_ready() -> c_int {
+    match hw_slot().lock() {
+        Ok(g) if g.is_some() => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn heng_ocr_hw_unload() {
+    if let Ok(mut g) = hw_slot().lock() { *g = None; }
+}
+
+/// 手写归一化（照抄上游 normalize.py）：阈值找笔画包围盒 → 长边缩到 56 →
+/// 居中放进 64×64 白底 → 反相成前景=1。
+fn hw_preprocess(img: &RgbImage) -> Option<Vec<f32>> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 { return None; }
+    let mut gray = image::GrayImage::new(w, h);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            let v = ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8;
+            gray.put_pixel(x, y, image::Luma([v]));
+            if v < 220 {
+                any = true;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if !any { return None; }
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let scale = 56.0 / cw.max(ch) as f32;
+    let nw = ((cw as f32 * scale).round() as u32).max(1).min(56);
+    let nh = ((ch as f32 * scale).round() as u32).max(1).min(56);
+    let crop = image::imageops::crop_imm(&gray, x0, y0, cw, ch).to_image();
+    let resized = image::imageops::resize(&crop, nw, nh, FilterType::Triangle);
+    let mut canvas = image::GrayImage::from_pixel(64, 64, image::Luma([255u8]));
+    let ox = ((64 - nw) / 2) as i64;
+    let oy = ((64 - nh) / 2) as i64;
+    image::imageops::overlay(&mut canvas, &resized, ox, oy);
+    let mut data = vec![0f32; 64 * 64];
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let v = canvas.get_pixel(x, y)[0];
+            data[(y * 64 + x) as usize] = (255.0 - v as f32) / 255.0;
+        }
+    }
+    Some(data)
+}
+
+/// 手写识别：PNG 字节 → {"cands":[{"t":"十","p":0.71},…]}（top-5）。
+#[no_mangle]
+pub extern "C" fn heng_ocr_hw_recognize(data: *const u8, len: usize) -> *mut c_char {
+    if data.is_null() || len == 0 {
+        set_error("空输入");
+        return std::ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let img = match image::load_from_memory(bytes) {
+        Ok(i) => i.to_rgb8(),
+        Err(e) => { set_error(format!("decode: {e}")); return std::ptr::null_mut(); }
+    };
+    let mut guard = match hw_slot().lock() { Ok(g) => g, Err(_) => return std::ptr::null_mut() };
+    let Some(hw) = guard.as_mut() else {
+        set_error("手写模型未加载");
+        return std::ptr::null_mut();
+    };
+    let Some(px) = hw_preprocess(&img) else {
+        set_error("没有笔迹");
+        return std::ptr::null_mut();
+    };
+    let input = match tract_ndarray::Array4::from_shape_vec((1, 1, 64, 64), px) {
+        Ok(a) => a.into_tensor(),
+        Err(e) => { set_error(format!("input: {e}")); return std::ptr::null_mut(); }
+    };
+    let out = match hw.plan.run(tvec!(input.into())) {
+        Ok(o) => o,
+        Err(e) => { set_error(format!("hw run: {e}")); return std::ptr::null_mut(); }
+    };
+    let view = match out[0].to_array_view::<f32>() {
+        Ok(v) => v,
+        Err(e) => { set_error(format!("output: {e}")); return std::ptr::null_mut(); }
+    };
+    let classes = view.shape()[1];
+    let mut probs = vec![0f32; classes];
+    let mut max = f32::NEG_INFINITY;
+    for c in 0..classes {
+        let v = view[[0, c]];
+        probs[c] = v;
+        if v > max { max = v; }
+    }
+    let mut sum = 0f32;
+    for p in probs.iter_mut() {
+        *p = (*p - max).exp();
+        sum += *p;
+    }
+    if sum > 0.0 { for p in probs.iter_mut() { *p /= sum; } }
+
+    let mut order: Vec<usize> = (0..classes).collect();
+    order.sort_by(|a, b| probs[*b].partial_cmp(&probs[*a]).unwrap_or(std::cmp::Ordering::Equal));
+    let cands: Vec<serde_json::Value> = order
+        .into_iter()
+        .take(5)
+        .filter(|c| !hw.chars.get(*c).map(|s| s.is_empty()).unwrap_or(true))
+        .map(|c| {
+            serde_json::json!({
+                "t": hw.chars[c],
+                "p": (probs[c] * 1000.0).round() / 1000.0,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({ "cands": cands });
+    match CString::new(payload.to_string()) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 // ---------------------------------------------------------------- C ABI
 
 fn cstr(p: *const c_char) -> Option<String> {

@@ -56,8 +56,8 @@ final class HandwritingPanel: NSPanel {
       setFrameOrigin(o)
     }
     hwView.reset()
-    // 模型预热：用户画字的时间足够把 onnx 加载完，第一次识别不用等
-    HengOCR.shared.prepare()
+    // 模型预热：用户画字的时间足够把手写模型加载完，第一次识别不用等
+    HengOCR.shared.prepareHw()
     orderFrontRegardless()
   }
 
@@ -207,7 +207,8 @@ final class HandwritingView: NSView {
 
   private func scheduleRecognize() {
     recTimer?.invalidate()
-    recTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+    // 手写模型单字 ~5ms，不用等太久；0.25s 既够多笔字收尾，也不至于觉得卡
+    recTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
       self?.recognizeNow()
     }
   }
@@ -219,15 +220,27 @@ final class HandwritingView: NSView {
     recognizing = true
     spinner.isHidden = false
     spinner.startAnimation(nil)
-    HengOCR.shared.recognizeLine(png: png) { [weak self] list in
+    HengOCR.shared.recognizeHW(png: png) { [weak self] list in
       guard let self, g == self.gen else { return }
-      self.recognizing = false
-      self.spinner.stopAnimation(nil)
-      self.spinner.isHidden = true
-      self.candidates = list ?? []
-      self.needsDisplay = true
-      HengWindowRenderer.log("HW rec \(self.candidates.map { "\($0.text):\($0.p)" }.joined(separator: " "))")
+      if let list {
+        self.finish(list)
+      } else {
+        // 手写模型没装（老包）：退回印刷体 rec，至少还能用
+        HengOCR.shared.recognizeLine(png: png) { [weak self] fb in
+          guard let self, g == self.gen else { return }
+          self.finish(fb ?? [])
+        }
+      }
     }
+  }
+
+  private func finish(_ list: [HWCandidate]) {
+    recognizing = false
+    spinner.stopAnimation(nil)
+    spinner.isHidden = true
+    candidates = list
+    needsDisplay = true
+    HengWindowRenderer.log("HW rec \(candidates.map { "\($0.text):\($0.p)" }.joined(separator: " "))")
   }
 
   /// 把笔迹渲染成白底黑字的 PNG（OCR 侧会自己裁墨迹、留白边）。

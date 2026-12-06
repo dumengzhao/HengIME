@@ -173,6 +173,13 @@ if [ -d "$REPO_ROOT/platforms/macos/data/ocr" ]; then
   /usr/bin/ditto "$REPO_ROOT/platforms/macos/data/ocr/." "$STAGING/Contents/SharedSupport/ocr/" \
     && echo "  ocr 模型 ok"
 fi
+
+# 手写板模型（HCCR，MobileNetV2 3755 类）与取字模型互不依赖
+if [ -d "$REPO_ROOT/platforms/macos/data/hw" ]; then
+  mkdir -p "$STAGING/Contents/SharedSupport/hw"
+  /usr/bin/ditto "$REPO_ROOT/platforms/macos/data/hw/." "$STAGING/Contents/SharedSupport/hw/" \
+    && echo "  hw 手写模型 ok"
+fi
 # 设置助手：wry + 内嵌 HTML 的独立 app，放进 Contents/Helpers
 if [ -d "$REPO_ROOT/settings-app" ]; then
   echo "  编译 heng-settings..."
