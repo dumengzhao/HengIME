@@ -25,7 +25,7 @@ import CoreGraphics
 import Foundation
 import ScreenCaptureKit
 
-final class HengWindowRenderer: NSObject {
+final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
   static let shared = HengWindowRenderer()
 
   ///窗口编号，与 core 的 win 参数一一对应
@@ -631,6 +631,8 @@ final class HengWindowRenderer: NSObject {
     guard memeField == nil else { return }
     guard let panel = panels[Win.emoji.rawValue], let cv = panel.contentView else { return }
     (panel as? HengOverlayPanel)?.allowsKey = true
+    // 去掉 nonactivatingPanel 只让窗口在搜索态算「普通窗口」；实测它**不会**让
+    // 系统在点击时激活本进程 —— 激活一律由 focusMemeSearchField 显式做。
     panel.styleMask.remove(.nonactivatingPanel)
 
     let field = MemeSearchField(frame: .zero)
@@ -639,6 +641,7 @@ final class HengWindowRenderer: NSObject {
     field.focusRingType = .none
     field.target = self
     field.action = #selector(memeSearchSubmitted(_:))
+    field.delegate = self
     let y = cv.isFlipped ? 48 : cv.bounds.height - 48 - 36
     field.frame = NSRect(x: 16, y: y, width: cv.bounds.width - 32, height: 36)
     cv.addSubview(field)
@@ -691,6 +694,22 @@ final class HengWindowRenderer: NSObject {
           let panel = panels[win], event.window === panel else { return }
     guard field.bounds.contains(field.convert(event.locationInWindow, from: nil)) else { return }
     focusMemeSearchField()
+  }
+
+  /// Esc：有内容就清空并回到「最近使用」，已经空了就关窗。
+  /// 原生框自己处理 Esc 只会清掉框里的字，core 的查询串和列表还停在旧结果上。
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+    guard let field = memeField, control === field,
+          commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+    // 正在用输入法组字：交给系统先取消组字，不动查询串。
+    if textView.hasMarkedText() { return false }
+    if field.stringValue.isEmpty {
+      _ = heng_tools_hide()
+    } else {
+      field.stringValue = ""
+      _ = heng_tools_search_query("")
+    }
+    return true
   }
 
   @objc private func memeSearchSubmitted(_ sender: Any?) {

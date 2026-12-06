@@ -7917,8 +7917,9 @@ impl PaneState {
         s
     }
 
-    /// 斗图页目前只接在 Linux 外壳上（mac/Windows 外壳没有转发搜索框按键），
-    /// 其他平台保持原来的纯表情窗，避免出现一个点不动的 tab。
+    /// 斗图页接在 Linux 与 macOS：Linux 外壳把搜索框按键转给 core，macOS 用原生
+    /// NSSearchField（不走按键转发，回车/清空由外壳直接调 heng_tools_search_query）。
+    /// Windows 保持原来的纯表情窗，避免出现一个点不动的 tab。
     fn is_tabbed(&self) -> bool {
         cfg!(any(target_os = "linux", target_os = "macos"))
             && matches!(self.cfg.kind, PaneKind::Emoji)
