@@ -602,6 +602,7 @@ final class HengWindowRenderer: NSObject {
         if event.type == .leftMouseDown {
           self.noteFront(win)
           self.panels[win]?.orderFrontRegardless()
+          self.focusMemeFieldIfClicked(event, win: win)
         }
         self.forward(event, win: win)
       }
@@ -629,14 +630,10 @@ final class HengWindowRenderer: NSObject {
   func showMemeSearchField() {
     guard memeField == nil else { return }
     guard let panel = panels[Win.emoji.rawValue], let cv = panel.contentView else { return }
-    memePrevApp = NSWorkspace.shared.frontmostApplication
     (panel as? HengOverlayPanel)?.allowsKey = true
     panel.styleMask.remove(.nonactivatingPanel)
-    NSApp.activate(ignoringOtherApps: true)
-    panel.makeKeyAndOrderFront(nil)
-    panel.makeKey()
 
-    let field = NSSearchField(frame: .zero)
+    let field = MemeSearchField(frame: .zero)
     field.font = NSFont.systemFont(ofSize: 13)
     field.placeholderString = "搜索斗图（拼音/英文，如 wuyu）"
     field.focusRingType = .none
@@ -645,9 +642,30 @@ final class HengWindowRenderer: NSObject {
     let y = cv.isFlipped ? 48 : cv.bounds.height - 48 - 36
     field.frame = NSRect(x: 16, y: y, width: cv.bounds.width - 32, height: 36)
     cv.addSubview(field)
-    panel.makeFirstResponder(field)
     memeField = field
     memeFieldPanel = panel
+    focusMemeSearchField()
+  }
+
+  /// 把「激活 app → 窗口成为 key → 输入框成为第一响应者」三件事一次做全。
+  ///
+  /// 打字要求这三条同时成立，而系统那条「点窗口自动激活」在我们这里不成立：
+  /// 表情窗是输入法的 nonactivating panel —— 它的存在意义就是点击不激活 app
+  /// （否则点一下候选词就把宿主的输入焦点抢走）。系统不为它做激活，窗口就
+  /// 拿不到 key，输入框也就拿不到焦点。所以「切到别的应用再点回来」这条
+  /// 路径必须由我们自己在点击时补齐这三步，不能指望系统的点击激活。
+  func focusMemeSearchField() {
+    guard let field = memeField, let panel = memeFieldPanel else { return }
+    if !NSApp.isActive {
+      // 记下用户真正离开的那个应用，收起搜索时还给它（打开时记的那份会过期）。
+      memePrevApp = NSWorkspace.shared.frontmostApplication
+    }
+    (panel as? HengOverlayPanel)?.allowsKey = true
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+    panel.makeKey()
+    panel.makeFirstResponder(field)
+    Self.log("MEME focus active=\(NSApp.isActive) key=\(panel.isKeyWindow) field=\(panel.firstResponder === field)")
   }
 
   func hideMemeSearchField() {
@@ -663,6 +681,16 @@ final class HengWindowRenderer: NSObject {
       app.activate(options: [.activateIgnoringOtherApps])
       memePrevApp = nil
     }
+  }
+
+  /// 点在斗图搜索框上时补一次焦点（原因见 focusMemeSearchField）。
+  /// 用 local monitor 而不是输入框自己的 mouseDown：monitor 一定能看到这一击，
+  /// 输入框的 mouseDown 可能被 AppKit 当成「激活用的第一击」吞掉。
+  private func focusMemeFieldIfClicked(_ event: NSEvent, win: Int) {
+    guard win == Win.emoji.rawValue, let field = memeField,
+          let panel = panels[win], event.window === panel else { return }
+    guard field.bounds.contains(field.convert(event.locationInWindow, from: nil)) else { return }
+    focusMemeSearchField()
   }
 
   @objc private func memeSearchSubmitted(_ sender: Any?) {
@@ -785,6 +813,12 @@ final class HengTrackingView: NSView {
   override func mouseMoved(with event: NSEvent) { onMove?(event) }
   override func mouseEntered(with event: NSEvent) { onMove?(event) }
   override func mouseExited(with event: NSEvent) { onExit?() }
+}
+
+/// 斗图搜索框：它所在的窗口是非激活面板，第一击可能只用于「让窗口拿到 key」
+/// 而不落到输入框里。返回 true 让这一击照常落到输入框，光标位置与正常输入框一致。
+final class MemeSearchField: NSSearchField {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// 候选窗/字母区专用面板：拒绝成为 key / main 窗口。
