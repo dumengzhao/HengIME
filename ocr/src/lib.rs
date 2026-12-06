@@ -594,7 +594,7 @@ pub extern "C" fn heng_ocr_hw_recognize(data: *const u8, len: usize) -> *mut c_c
     order.sort_by(|a, b| probs[*b].partial_cmp(&probs[*a]).unwrap_or(std::cmp::Ordering::Equal));
     let cands: Vec<serde_json::Value> = order
         .into_iter()
-        .take(5)
+        .take(15)
         .filter(|c| !hw.chars.get(*c).map(|s| s.is_empty()).unwrap_or(true))
         .map(|c| {
             serde_json::json!({
