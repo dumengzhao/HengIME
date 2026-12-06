@@ -52,17 +52,35 @@ final class HandwritingPanel: NSPanel {
     if let s = UserDefaults.standard.string(forKey: originKey) {
       setFrameOrigin(NSPointFromString(s))
     } else if let screen = NSScreen.main {
-      // 默认放在鼠标上方居中：写完一眼能看到，也不挡住光标行
+      // 默认放在鼠标上方居中：写完一眼能看到，也不挡住光标行；
+      // 上面放不下（鼠标贴近屏幕顶部）就翻到鼠标下方。
+      let vf = screen.visibleFrame
       let m = NSEvent.mouseLocation
       var o = NSPoint(x: m.x - frame.width / 2, y: m.y + 24)
-      o.x = min(max(o.x, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - frame.width - 8)
-      o.y = min(max(o.y, screen.visibleFrame.minY + 8), screen.visibleFrame.maxY - frame.height - 8)
+      if o.y + frame.height > vf.maxY - 8 {
+        o.y = m.y - frame.height - 24
+      }
       setFrameOrigin(o)
     }
+    // 记住的位置可能是旧版本（窗口更矮）或已拔掉的显示器：每次都夹回可见区域，
+    // 否则窗口上半截会跑到屏幕外，标题栏和画布都够不着。
+    clampToScreen()
     hwView.reset()
     // 模型预热：用户画字的时间足够把手写模型加载完，第一次识别不用等
     HengOCR.shared.prepareHw()
     orderFrontRegardless()
+  }
+
+  /// 把窗口夹回「它所在的屏幕」的可见区域（排除菜单栏 / Dock）
+  func clampToScreen() {
+    let f = frame
+    guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(f) }) ?? NSScreen.main,
+          screen.visibleFrame.width > 0 else { return }
+    let vf = screen.visibleFrame
+    var o = f.origin
+    o.x = min(max(o.x, vf.minX + 8), max(vf.minX + 8, vf.maxX - f.width - 8))
+    o.y = min(max(o.y, vf.minY + 8), max(vf.minY + 8, vf.maxY - f.height - 8))
+    if o != f.origin { setFrameOrigin(o) }
   }
 
   override func orderOut(_ sender: Any?) {
@@ -283,7 +301,12 @@ final class HandwritingView: NSView {
   }
 
   override func mouseUp(with event: NSEvent) {
-    dragOrigin = nil
+    if dragOrigin != nil {
+      // 拖完夹回屏幕内，别把标题栏拖到菜单栏上面找不回来
+      dragOrigin = nil
+      (window as? HandwritingPanel)?.clampToScreen()
+      return
+    }
     guard drawing else { return }
     drawing = false
     scheduleRecognize()
