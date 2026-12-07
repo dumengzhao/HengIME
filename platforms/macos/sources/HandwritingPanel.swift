@@ -34,6 +34,8 @@ final class HandwritingPanel: NSPanel {
     isOpaque = false
     backgroundColor = .clear
     hasShadow = true
+    // 手写板固定浅色：不跟系统深色模式（练字本、白纸黑字，浅色才对）
+    appearance = NSAppearance(named: .aqua)
     level = .init(Int(CGShieldingWindowLevel()))
     hidesOnDeactivate = false
     isReleasedWhenClosed = false
