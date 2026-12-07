@@ -445,10 +445,10 @@ function pageService() {
   // 设置窗口的打开方式：默认自有窗口，窗口起不来时无论开关都会退回浏览器
   const browser = (S && S.openMode) === "browser";
   rows.appendChild(row("设置打开方式", browser
-    ? "在浏览器标签页里打开（窗口起不来时的备选）"
-    : "自有窗口（打不开时自动改用浏览器）", {
-    pill: browser,
-    onPill: async () => {
+    ? "当前：浏览器标签页"
+    : "当前：自有窗口（窗口打不开时自动用浏览器）", {
+    tag: "点击切换",
+    click: async () => {
       const mode = browser ? "window" : "browser";
       const r = await ipc("shell.setOpenMode", { mode });
       if (!r.ok) return setToast("切换失败：" + r.error, true);
