@@ -33,7 +33,7 @@ function ipc(cmd, args) {
     })
       .then((r) => r.json())
       .then((j) => (j && j.payload) || { ok: false, error: "bad reply" })
-      .catch(() => ({ ok: false, error: "本地接口不可用" }));
+      .catch(() => ({ ok: false, error: "本地接口不可用（设置助手可能已退出，请重新打开设置）" }));
   }
   return new Promise((resolve) => {
     pending.set(id, resolve);
