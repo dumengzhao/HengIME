@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
 
 struct OCRLine {
@@ -69,6 +70,18 @@ final class HengOCR {
   private var hwDir: String { contentsDir + "/SharedSupport/hw" }
   private var dylibPath: String { contentsDir + "/Frameworks/libheng_ocr.dylib" }
 
+  /// 当前进程常驻内存（MB）——日志里用来核对「不用就不加载模型」
+  static func rssMB() -> Double {
+    var info = mach_task_basic_info()
+    var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) { p in
+      p.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { q in
+        task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), q, &count)
+      }
+    }
+    return kr == KERN_SUCCESS ? Double(info.resident_size) / 1_048_576 : -1
+  }
+
   var isAvailable: Bool {
     FileManager.default.fileExists(atPath: dylibPath)
       && FileManager.default.fileExists(atPath: modelDir + "/det.onnx")
@@ -106,8 +119,13 @@ final class HengOCR {
   @discardableResult
   private func loadIfNeeded() -> Bool {
     if loaded { touch(); return true }
-    guard isAvailable, openDylib() else { return false }
+    guard isAvailable, openDylib() else {
+      HengWindowRenderer.log("OCR model unavailable")
+      return false
+    }
     guard let load = fnLoad else { return false }
+    HengWindowRenderer.log(String(format: "OCR model load start rss=%.0fMB", Self.rssMB()))
+    let t0 = CFAbsoluteTimeGetCurrent()
 
     let detPath = modelDir + "/det.onnx"
     let recPath = modelDir + "/rec.onnx"
@@ -119,8 +137,14 @@ final class HengOCR {
         }
       }
     }
+    let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
     loaded = (rc == 0)
-    if loaded { touch() }
+    if loaded {
+      touch()
+      HengWindowRenderer.log(String(format: "OCR model loaded %dms rss=%.0fMB", ms, Self.rssMB()))
+    } else {
+      HengWindowRenderer.log("OCR model load FAILED")
+    }
     return loaded
   }
 
@@ -130,12 +154,23 @@ final class HengOCR {
     if hwLoaded { touch(); return true }
     guard FileManager.default.fileExists(atPath: hwDir + "/hw.onnx"),
           FileManager.default.fileExists(atPath: hwDir + "/charset.json"),
-          openDylib(), let load = fnHwLoad else { return false }
+          openDylib(), let load = fnHwLoad else {
+      HengWindowRenderer.log("HW model unavailable")
+      return false
+    }
+    HengWindowRenderer.log(String(format: "HW model load start rss=%.0fMB", Self.rssMB()))
+    let t0 = CFAbsoluteTimeGetCurrent()
     let model = hwDir + "/hw.onnx"
     let charset = hwDir + "/charset.json"
     let rc = model.withCString { m in charset.withCString { c in load(m, c) } }
+    let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
     hwLoaded = (rc == 0)
-    if hwLoaded { touch() }
+    if hwLoaded {
+      touch()
+      HengWindowRenderer.log(String(format: "HW model loaded %dms rss=%.0fMB", ms, Self.rssMB()))
+    } else {
+      HengWindowRenderer.log("HW model load FAILED")
+    }
     return hwLoaded
   }
 
@@ -144,10 +179,16 @@ final class HengOCR {
   }
 
   private func unload() {
+    let hadOcr = loaded
+    let hadHw = hwLoaded
     fnUnload?()
     fnHwUnload?()
     loaded = false
     hwLoaded = false
+    if hadOcr || hadHw {
+      HengWindowRenderer.log(String(format: "MODEL unload idle90s ocr=%d hw=%d rss=%.0fMB",
+                                    hadOcr ? 1 : 0, hadHw ? 1 : 0, Self.rssMB()))
+    }
   }
 
   /// 空闲 90 秒后释放模型（输入法不能常驻几十 MB）

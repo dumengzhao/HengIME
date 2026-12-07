@@ -63,6 +63,7 @@ final class HandwritingPanel: NSPanel {
     // 模型预热：用户画字的时间足够把手写模型加载完，第一次识别不用等
     HengOCR.shared.prepareHw()
     orderFrontRegardless()
+    HengWindowRenderer.log(String(format: "HW panel open rss=%.0fMB", HengOCR.rssMB()))
   }
 
   /// 把窗口夹回「它所在的屏幕」的可见区域（排除菜单栏 / Dock）
@@ -78,6 +79,7 @@ final class HandwritingPanel: NSPanel {
   }
 
   override func orderOut(_ sender: Any?) {
+    HengWindowRenderer.log(String(format: "HW panel close rss=%.0fMB", HengOCR.rssMB()))
     UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: originKey)
     super.orderOut(sender)
   }
