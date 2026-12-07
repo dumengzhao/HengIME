@@ -21,6 +21,8 @@ final class ColorPanel: NSPanel {
 
   private let colorView = ColorView(frame: NSRect(origin: .zero, size: colorPanelSize))
   private var sampler: NSColorSampler?
+  /// 辅助功能授权提示是否已经弹过（每次进程只弹一次）
+  private static var axPrompted = false
 
   private init() {
     super.init(contentRect: NSRect(origin: .zero, size: colorPanelSize),
@@ -71,9 +73,10 @@ final class ColorPanel: NSPanel {
     if isVisible { orderOut(nil) } else { show() }
   }
 
-  func show() {
+  /// keepOrigin = true：保留当前窗口位置（吸管取色时面板要暂时收起再回来）
+  func show(keepOrigin: Bool = false) {
     // 不记位置：每次都在右下角（记过的旧坐标在面板尺寸变化后会错位）
-    if let screen = NSScreen.main {
+    if !keepOrigin, let screen = NSScreen.main {
       let vf = screen.visibleFrame
       setFrameOrigin(NSPoint(x: vf.maxX - frame.width - 20, y: vf.minY + 20))
     }
@@ -120,6 +123,12 @@ final class ColorPanel: NSPanel {
     pb.clearContents()
     pb.setString(text, forType: .string)
     guard AXIsProcessTrusted() else {
+      // 只提示一次：合成 ⌘V 需要「辅助功能」授权，不弹窗的话用户不知道去哪儿开
+      if !Self.axPrompted {
+        Self.axPrompted = true
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(opts as CFDictionary)
+      }
       colorView.showToast("已复制（未授权辅助功能）")
       return
     }
@@ -168,6 +177,7 @@ final class ColorPanel: NSPanel {
   /// 取色时先收起面板：吸管是全屏放大镜，面板挡着会盖住目标区域
   private func pickColor() {
     let wasVisible = isVisible
+    let origin = frame.origin
     if wasVisible { orderOut(nil) }
     let s = NSColorSampler()
     sampler = s
@@ -175,7 +185,11 @@ final class ColorPanel: NSPanel {
       guard let self else { return }
       self.sampler = nil
       if let color { self.colorView.setColor(color, resetAlpha: true) }
-      if wasVisible { self.show() }
+      if wasVisible {
+        // 回到用户拖到的位置，而不是重新落回右下角
+        self.setFrameOrigin(origin)
+        self.show(keepOrigin: true)
+      }
     }
   }
 }
