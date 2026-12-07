@@ -93,7 +93,11 @@ final class HengOCR {
 
   /// 预热：截图覆盖窗打开后异步调用，用户拖选区的时间足够加载完
   func prepare() {
-    queue.async { [weak self] in _ = self?.loadIfNeeded() }
+    queue.async { [weak self] in
+      guard let self else { return }
+      HengWindowRenderer.log("OCR preheat（截图覆盖窗打开）")
+      _ = self.loadIfNeeded()
+    }
   }
 
   /// 手写板预热：只加载手写模型
@@ -232,9 +236,12 @@ final class HengOCR {
         return
       }
       guard self.loadIfNeeded(), let fn = self.fnRecognize else {
+        HengWindowRenderer.log("OCR rec skip: model unavailable")
         DispatchQueue.main.async { completion(nil) }
         return
       }
+      HengWindowRenderer.log(String(format: "OCR rec start bytes=%d rss=%.0fMB", png.count, Self.rssMB()))
+      let t0 = CFAbsoluteTimeGetCurrent()
       let json: [OCRLine]? = png.withUnsafeBytes { buf -> [OCRLine]? in
         guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return nil }
         guard let out = fn(base, png.count) else { return nil }
@@ -256,6 +263,9 @@ final class HengOCR {
         }
       }
       self.touch()
+      let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+      HengWindowRenderer.log(String(format: "OCR rec done %dms lines=%d rss=%.0fMB",
+                                    ms, json?.count ?? -1, Self.rssMB()))
       DispatchQueue.main.async { completion(json) }
     }
   }
