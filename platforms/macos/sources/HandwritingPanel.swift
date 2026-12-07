@@ -10,8 +10,9 @@
 
 import AppKit
 
-/// 面板尺寸：标题 36 + 画布 300 + 底部按钮；宽 = 12+300+12+217+12
-private let hwPanelSize = NSSize(width: 556, height: 400)
+/// 面板尺寸：标题 36 + 画布 300 + 底部按钮；
+/// 宽 = 12 + 画布 300 + 12 + 候选两列（58×2+4=120）+ 12
+private let hwPanelSize = NSSize(width: 456, height: 400)
 
 /// 手写板窗口：绝不能成为 key / main —— 否则宿主的输入焦点就丢了，
 /// 上屏会插到错误的位置（和候选窗同一个理由）。
@@ -101,7 +102,7 @@ final class HandwritingView: NSView {
   private let canvasSide: CGFloat = 300
   private let rows = 6          // 右侧候选：6 排 × 2 列 = 12 个
   private let cols = 2
-  private let cellW: CGFloat = 106
+  private let cellW: CGFloat = 58      // 容得下一个字 + 注音
   private let cellH: CGFloat = 44
   private let cellGap: CGFloat = 5
 
@@ -122,16 +123,18 @@ final class HandwritingView: NSView {
     let col = i % cols
     let top = bounds.height - titleH - 10
     let y = top - CGFloat(row + 1) * cellH - CGFloat(row) * cellGap
-    return NSRect(x: candX + CGFloat(col) * (cellW + cellGap), y: y, width: cellW, height: cellH)
+    return NSRect(x: candX + CGFloat(col) * (cellW + 4), y: y, width: cellW, height: cellH)
   }
 
   // 状态
+  /// 没有笔迹时显示的常用字（打开就能直接点）
+  private static let defaultChars = ["的", "一", "是", "不", "了", "在", "人", "有", "我", "他", "这", "个"]
+
   private var strokes: [[CGPoint]] = []
   private var drawing = false
   private var candidates: [HWCandidate] = []
   private var recTimer: Timer?
   private var gen = 0
-  private var recognizing = false
   private var dragOrigin: NSPoint?
   private let spinner = NSProgressIndicator()
   private var tracking: NSTrackingArea?
@@ -195,11 +198,10 @@ final class HandwritingView: NSView {
   func reset() {
     strokes.removeAll()
     drawing = false
-    candidates.removeAll()
+    showDefaults()
     recTimer?.invalidate()
     recTimer = nil
     gen += 1
-    recognizing = false
     spinner.isHidden = true
     spinner.stopAnimation(nil)
     needsDisplay = true
@@ -236,7 +238,7 @@ final class HandwritingView: NSView {
       // 后退：一次一笔
       if !strokes.isEmpty { strokes.removeLast() }
       if strokes.isEmpty {
-        candidates.removeAll()
+        showDefaults()
         recTimer?.invalidate()
         recTimer = nil
         gen += 1
@@ -248,7 +250,7 @@ final class HandwritingView: NSView {
     }
     if clearRect.contains(p) {
       strokes.removeAll()
-      candidates.removeAll()
+      showDefaults()
       recTimer?.invalidate()
       recTimer = nil
       gen += 1
@@ -325,7 +327,6 @@ final class HandwritingView: NSView {
     guard !strokes.isEmpty, let png = renderPNG() else { return }
     gen += 1
     let g = gen
-    recognizing = true
     spinner.isHidden = false
     spinner.startAnimation(nil)
     HengOCR.shared.recognizeHW(png: png) { [weak self] list in
@@ -342,8 +343,11 @@ final class HandwritingView: NSView {
     }
   }
 
+  private func showDefaults() {
+    candidates = Self.defaultChars.map { HWCandidate(text: $0, p: 0) }
+  }
+
   private func finish(_ list: [HWCandidate]) {
-    recognizing = false
     spinner.stopAnimation(nil)
     spinner.isHidden = true
     candidates = Array(list.prefix(rows * cols))
@@ -523,25 +527,13 @@ final class HandwritingView: NSView {
   }
 
   private func drawCandidates() {
-    if candidates.isEmpty {
-      let hint = strokes.isEmpty ? "手写一个字，抬笔自动识别"
-        : (recognizing ? "" : "没认出来，重写一次")
-      guard !hint.isEmpty else { return }
-      let attrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12),
-        .foregroundColor: NSColor.tertiaryLabelColor,
-      ]
-      let s = NSAttributedString(string: hint, attributes: attrs)
-      let size = s.size()
-      s.draw(at: NSPoint(x: candX + (cellW * 2 + cellGap - size.width) / 2,
-                         y: canvasRect.midY - size.height / 2))
-      return
-    }
     for (i, cand) in candidates.enumerated() {
       let r = candRect(i)
-      let bg = NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8)
-      NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
-      bg.fill()
+      // 格子：只描边、不填底色
+      let box = NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4)
+      NSColor.separatorColor.setStroke()
+      box.lineWidth = 1
+      box.stroke()
 
       let py = Self.pinyin(cand.text)
       if !py.isEmpty {
@@ -565,6 +557,9 @@ final class HandwritingView: NSView {
 
   private func drawIcon(_ name: String, in rect: NSRect, tint: NSColor) {
     guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return }
+    // 必须当模板图渲染，否则 draw 出来是固定色，sourceAtop 上不了色 ——
+    // 表现就是「字变淡了图标还是黑的」。
+    img.isTemplate = true
     let tinted = NSImage(size: rect.size, flipped: false) { r in
       img.draw(in: r)
       tint.set()
