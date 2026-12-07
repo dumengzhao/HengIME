@@ -4,15 +4,14 @@
 //
 //  手写板：非激活浮动窗，画完抬笔自动识别，点候选直接 insertText 上屏。
 //
-//  为什么不用 core 的 Slint 面板：手写要跟手（每帧重绘）和圆头笔画，AppKit 的
-//  NSBezierPath 直接就有；而且整块逻辑只在 macOS 外壳里，不需要新增 ABI。
-//  识别走 ocr/ 的 HCCR 单字分类（3755 类，跳过检测）。
+//  布局：标准标题栏（图标+「手写输入」/ 中间「衡」/ 右侧关闭）、左侧正方形米字格
+//  画布、左下「后退 / 重写」、右侧两列多排候选（带注音）。
 //
 
 import AppKit
 
-/// 面板尺寸（420×400：30 标题 + 190 画布 + 三排候选 48×3）
-private let hwPanelSize = NSSize(width: 420, height: 400)
+/// 面板尺寸：标题 36 + 画布 300 + 底部按钮；宽 = 12+300+12+217+12
+private let hwPanelSize = NSSize(width: 556, height: 400)
 
 /// 手写板窗口：绝不能成为 key / main —— 否则宿主的输入焦点就丢了，
 /// 上屏会插到错误的位置（和候选窗同一个理由）。
@@ -20,7 +19,8 @@ final class HandwritingPanel: NSPanel {
   static let shared = HandwritingPanel()
 
   private let hwView = HandwritingView(frame: NSRect(origin: .zero, size: hwPanelSize))
-  private let originKey = "heng.handwriting.origin"
+  // v2：面板尺寸和布局都变了，旧坐标不再适用 —— 换 key 让第一次打开落到右下角
+  private let originKey = "heng.handwriting.origin.v2"
 
   private init() {
     super.init(contentRect: NSRect(origin: .zero, size: hwPanelSize),
@@ -52,18 +52,11 @@ final class HandwritingPanel: NSPanel {
     if let s = UserDefaults.standard.string(forKey: originKey) {
       setFrameOrigin(NSPointFromString(s))
     } else if let screen = NSScreen.main {
-      // 默认放在鼠标上方居中：写完一眼能看到，也不挡住光标行；
-      // 上面放不下（鼠标贴近屏幕顶部）就翻到鼠标下方。
+      // 默认右下角
       let vf = screen.visibleFrame
-      let m = NSEvent.mouseLocation
-      var o = NSPoint(x: m.x - frame.width / 2, y: m.y + 24)
-      if o.y + frame.height > vf.maxY - 8 {
-        o.y = m.y - frame.height - 24
-      }
-      setFrameOrigin(o)
+      setFrameOrigin(NSPoint(x: vf.maxX - frame.width - 20, y: vf.minY + 20))
     }
-    // 记住的位置可能是旧版本（窗口更矮）或已拔掉的显示器：每次都夹回可见区域，
-    // 否则窗口上半截会跑到屏幕外，标题栏和画布都够不着。
+    // 记住的位置可能是旧版本（窗口尺寸变了）或已拔掉的显示器：每次都夹回可见区域
     clampToScreen()
     hwView.reset()
     // 模型预热：用户画字的时间足够把手写模型加载完，第一次识别不用等
@@ -96,41 +89,40 @@ final class HandwritingPanel: NSPanel {
   }
 }
 
-/// 画布 + 工具条 + 三排候选（带注音），全部自绘
+/// 标题栏 + 米字格画布 + 工具按钮 + 右侧候选，全部自绘
 /// （不装 NSButton，省得处理非 key 窗口的焦点）。
 final class HandwritingView: NSView {
   var onCommit: ((String) -> Void)?
   var onClose: (() -> Void)?
 
   // 布局（视图坐标，左下原点）
-  private let titleH: CGFloat = 30
-  private let pad: CGFloat = 10
-  private let canvasH: CGFloat = 190
-  private let rows = 3
-  private let cols = 5
-  private let cellH: CGFloat = 48
-  private let rowGap: CGFloat = 4
+  private let titleH: CGFloat = 36
+  private let pad: CGFloat = 12
+  private let canvasSide: CGFloat = 300
+  private let rows = 6          // 右侧候选：6 排 × 2 列 = 12 个
+  private let cols = 2
+  private let cellW: CGFloat = 106
+  private let cellH: CGFloat = 44
+  private let cellGap: CGFloat = 5
 
+  private var titleRect: NSRect {
+    NSRect(x: 0, y: bounds.height - titleH, width: bounds.width, height: titleH)
+  }
   private var canvasRect: NSRect {
-    NSRect(x: pad, y: bounds.height - titleH - 6 - canvasH,
-           width: bounds.width - pad * 2, height: canvasH)
+    NSRect(x: pad, y: bounds.height - titleH - 10 - canvasSide, width: canvasSide, height: canvasSide)
   }
-  private var candAreaTop: CGFloat { canvasRect.minY - 6 }
-  private var undoRect: NSRect { NSRect(x: 8, y: bounds.height - titleH + 3, width: 24, height: 24) }
-  private var clearRect: NSRect { NSRect(x: 38, y: bounds.height - titleH + 3, width: 24, height: 24) }
+  private var undoRect: NSRect { NSRect(x: pad, y: pad, width: 84, height: 30) }
+  private var clearRect: NSRect { NSRect(x: pad + 92, y: pad, width: 84, height: 30) }
   private var closeRect: NSRect {
-    NSRect(x: bounds.width - 32, y: bounds.height - titleH + 3, width: 24, height: 24)
+    NSRect(x: bounds.width - 34, y: bounds.height - titleH + 6, width: 24, height: 24)
   }
-  private var cellW: CGFloat {
-    (bounds.width - pad * 2 - CGFloat(cols - 1) * 6) / CGFloat(cols)
-  }
+  private var candX: CGFloat { pad + canvasSide + 12 }
   private func candRect(_ i: Int) -> NSRect {
     let row = i / cols
     let col = i % cols
-    let total = CGFloat(rows) * cellH + CGFloat(rows - 1) * rowGap
-    let top = candAreaTop
-    let y = top - total + CGFloat(rows - 1 - row) * (cellH + rowGap)
-    return NSRect(x: pad + CGFloat(col) * (cellW + 6), y: y, width: cellW, height: cellH)
+    let top = bounds.height - titleH - 10
+    let y = top - CGFloat(row + 1) * cellH - CGFloat(row) * cellGap
+    return NSRect(x: candX + CGFloat(col) * (cellW + cellGap), y: y, width: cellW, height: cellH)
   }
 
   // 状态
@@ -149,7 +141,6 @@ final class HandwritingView: NSView {
     let size = NSSize(width: 26, height: 26)
     let img = NSImage(size: size)
     img.lockFocus()
-    // 笔杆（指向右上），笔尖在左下 (2,2)
     let body = NSBezierPath()
     body.move(to: NSPoint(x: 4.5, y: 7.5))
     body.line(to: NSPoint(x: 19.5, y: 22.5))
@@ -182,8 +173,8 @@ final class HandwritingView: NSView {
     spinner.style = .spinning
     spinner.controlSize = .small
     spinner.isDisplayedWhenStopped = false
-    // 放标题栏里（关闭按钮左边），别压住最后一排候选
-    spinner.frame = NSRect(x: bounds.width - 64, y: bounds.height - titleH + 7, width: 18, height: 18)
+    // 标题栏里、关闭按钮左边
+    spinner.frame = NSRect(x: bounds.width - 64, y: bounds.height - titleH + 10, width: 16, height: 16)
     spinner.autoresizingMask = [.minXMargin, .minYMargin]
     spinner.isHidden = true
     addSubview(spinner)
@@ -280,10 +271,12 @@ final class HandwritingView: NSView {
       needsDisplay = true
       return
     }
-    // 其余区域（标题栏）拖动窗口：记鼠标与窗口原点的屏幕坐标差
-    let origin = window?.frame.origin ?? .zero
-    dragOrigin = NSPoint(x: NSEvent.mouseLocation.x - origin.x,
-                         y: NSEvent.mouseLocation.y - origin.y)
+    if titleRect.contains(p) {
+      // 标题栏拖动窗口：记鼠标与窗口原点的屏幕坐标差
+      let origin = window?.frame.origin ?? .zero
+      dragOrigin = NSPoint(x: NSEvent.mouseLocation.x - origin.x,
+                           y: NSEvent.mouseLocation.y - origin.y)
+    }
   }
 
   override func mouseDragged(with event: NSEvent) {
@@ -303,7 +296,6 @@ final class HandwritingView: NSView {
 
   override func mouseUp(with event: NSEvent) {
     if dragOrigin != nil {
-      // 拖完夹回屏幕内，别把标题栏拖到菜单栏上面找不回来
       dragOrigin = nil
       (window as? HandwritingPanel)?.clampToScreen()
       return
@@ -313,7 +305,7 @@ final class HandwritingView: NSView {
     scheduleRecognize()
   }
 
-  /// 视图坐标 → 画布坐标（0..w, 0..h）
+  /// 视图坐标 → 画布坐标（0..side, 0..side）
   private func canvasPoint(_ p: NSPoint) -> CGPoint {
     let r = canvasRect
     return CGPoint(x: min(max(p.x - r.minX, 0), r.width), y: min(max(p.y - r.minY, 0), r.height))
@@ -414,21 +406,84 @@ final class HandwritingView: NSView {
     card.lineWidth = 1
     card.stroke()
 
-    drawIcon("arrow.uturn.backward", in: undoRect, enabled: !strokes.isEmpty)
-    drawIcon("trash", in: clearRect, enabled: !strokes.isEmpty)
-    drawIcon("xmark", in: closeRect, enabled: true)
+    drawTitleBar()
+    drawCanvas()
+    drawButtons()
+    drawCandidates()
+  }
 
-    // 画布
-    let c = canvasRect
-    let canvasPath = NSBezierPath(roundedRect: c, xRadius: 8, yRadius: 8)
-    NSColor.white.setFill()
-    canvasPath.fill()
-    NSColor.separatorColor.setStroke()
-    canvasPath.lineWidth = 1
-    canvasPath.stroke()
-
+  private func drawTitleBar() {
+    let r = titleRect
     NSGraphicsContext.saveGraphicsState()
-    NSBezierPath(roundedRect: c, xRadius: 8, yRadius: 8).addClip()
+    NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).addClip()
+    NSColor.windowBackgroundColor.withAlphaComponent(0.65).setFill()
+    r.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    NSColor.separatorColor.setStroke()
+    let line = NSBezierPath()
+    line.lineWidth = 1
+    line.move(to: NSPoint(x: 0, y: r.minY))
+    line.line(to: NSPoint(x: r.maxX, y: r.minY))
+    line.stroke()
+
+    // 左：图标 + 标题
+    drawIcon("square.and.pencil", in: NSRect(x: 12, y: r.midY - 8, width: 16, height: 16),
+             tint: NSColor.secondaryLabelColor)
+    let title = NSAttributedString(string: "手写输入", attributes: [
+      .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+      .foregroundColor: NSColor.labelColor,
+    ])
+    title.draw(at: NSPoint(x: 34, y: r.midY - title.size().height / 2))
+
+    // 中：输入法名字
+    let name = NSAttributedString(string: "衡", attributes: [
+      .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+      .foregroundColor: NSColor.tertiaryLabelColor,
+    ])
+    name.draw(at: NSPoint(x: (bounds.width - name.size().width) / 2,
+                          y: r.midY - name.size().height / 2))
+
+    // 右：关闭（红圆底 + 白色 ×，跟系统标题栏一个观感）
+    let c = NSPoint(x: closeRect.midX, y: closeRect.midY)
+    let circle = NSBezierPath(ovalIn: NSRect(x: c.x - 9, y: c.y - 9, width: 18, height: 18))
+    NSColor.systemRed.withAlphaComponent(0.9).setFill()
+    circle.fill()
+    drawIcon("xmark", in: NSRect(x: c.x - 5, y: c.y - 5, width: 10, height: 10),
+             tint: .white)
+  }
+
+  private func drawCanvas() {
+    let c = canvasRect
+    let bg = NSBezierPath(roundedRect: c, xRadius: 6, yRadius: 6)
+    NSColor.white.setFill()
+    bg.fill()
+    NSColor.separatorColor.setStroke()
+    bg.lineWidth = 1
+    bg.stroke()
+
+    // 米字格：十字实线 + 两条虚线对角
+    NSGraphicsContext.saveGraphicsState()
+    NSBezierPath(rect: c.insetBy(dx: 0.5, dy: 0.5)).addClip()
+    let grid = NSColor.systemGray.withAlphaComponent(0.30)
+    grid.setStroke()
+    let cross = NSBezierPath()
+    cross.lineWidth = 1
+    cross.move(to: NSPoint(x: c.midX, y: c.minY))
+    cross.line(to: NSPoint(x: c.midX, y: c.maxY))
+    cross.move(to: NSPoint(x: c.minX, y: c.midY))
+    cross.line(to: NSPoint(x: c.maxX, y: c.midY))
+    cross.stroke()
+
+    let diag = NSBezierPath()
+    diag.lineWidth = 1
+    diag.setLineDash([5, 4], count: 2, phase: 0)
+    diag.move(to: NSPoint(x: c.minX, y: c.minY))
+    diag.line(to: NSPoint(x: c.maxX, y: c.maxY))
+    diag.move(to: NSPoint(x: c.minX, y: c.maxY))
+    diag.line(to: NSPoint(x: c.maxX, y: c.minY))
+    diag.stroke()
+
+    // 笔迹
     NSColor.black.setStroke()
     for s in strokes {
       let path = NSBezierPath()
@@ -446,53 +501,73 @@ final class HandwritingView: NSView {
       path.stroke()
     }
     NSGraphicsContext.restoreGraphicsState()
+  }
 
-    // 候选（三排，带注音）
+  private func drawButtons() {
+    drawButton(undoRect, symbol: "arrow.uturn.backward", title: "后退", enabled: !strokes.isEmpty)
+    drawButton(clearRect, symbol: "eraser", title: "重写", enabled: !strokes.isEmpty)
+  }
+
+  private func drawButton(_ r: NSRect, symbol: String, title: String, enabled: Bool) {
+    let bg = NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7)
+    NSColor.labelColor.withAlphaComponent(enabled ? 0.07 : 0.03).setFill()
+    bg.fill()
+    let tint = enabled ? NSColor.labelColor : NSColor.quaternaryLabelColor
+    let iconRect = NSRect(x: r.minX + 10, y: r.midY - 8, width: 16, height: 16)
+    drawIcon(symbol, in: iconRect, tint: tint)
+    let s = NSAttributedString(string: title, attributes: [
+      .font: NSFont.systemFont(ofSize: 12),
+      .foregroundColor: tint,
+    ])
+    s.draw(at: NSPoint(x: iconRect.maxX + 6, y: r.midY - s.size().height / 2))
+  }
+
+  private func drawCandidates() {
     if candidates.isEmpty {
       let hint = strokes.isEmpty ? "手写一个字，抬笔自动识别"
         : (recognizing ? "" : "没认出来，重写一次")
-      if !hint.isEmpty {
-        let attrs: [NSAttributedString.Key: Any] = [
-          .font: NSFont.systemFont(ofSize: 12),
-          .foregroundColor: NSColor.tertiaryLabelColor,
-        ]
-        let s = NSAttributedString(string: hint, attributes: attrs)
-        let size = s.size()
-        s.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: candAreaTop - 40))
-      }
-    } else {
-      for (i, cand) in candidates.enumerated() {
-        let r = candRect(i)
-        let bg = NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8)
-        NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
-        bg.fill()
+      guard !hint.isEmpty else { return }
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 12),
+        .foregroundColor: NSColor.tertiaryLabelColor,
+      ]
+      let s = NSAttributedString(string: hint, attributes: attrs)
+      let size = s.size()
+      s.draw(at: NSPoint(x: candX + (cellW * 2 + cellGap - size.width) / 2,
+                         y: canvasRect.midY - size.height / 2))
+      return
+    }
+    for (i, cand) in candidates.enumerated() {
+      let r = candRect(i)
+      let bg = NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8)
+      NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+      bg.fill()
 
-        let py = Self.pinyin(cand.text)
-        if !py.isEmpty {
-          let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 9),
-            .foregroundColor: NSColor.secondaryLabelColor,
-          ]
-          let s = NSAttributedString(string: py, attributes: attrs)
-          let size = s.size()
-          s.draw(at: NSPoint(x: r.midX - size.width / 2, y: r.maxY - size.height - 4))
-        }
+      let py = Self.pinyin(cand.text)
+      if !py.isEmpty {
         let attrs: [NSAttributedString.Key: Any] = [
-          .font: NSFont.systemFont(ofSize: 20),
-          .foregroundColor: NSColor.labelColor,
+          .font: NSFont.systemFont(ofSize: 9),
+          .foregroundColor: NSColor.secondaryLabelColor,
         ]
-        let s = NSAttributedString(string: cand.text, attributes: attrs)
+        let s = NSAttributedString(string: py, attributes: attrs)
         let size = s.size()
-        s.draw(at: NSPoint(x: r.midX - size.width / 2, y: r.minY + 6))
+        s.draw(at: NSPoint(x: r.midX - size.width / 2, y: r.maxY - size.height - 3))
       }
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 20),
+        .foregroundColor: NSColor.labelColor,
+      ]
+      let s = NSAttributedString(string: cand.text, attributes: attrs)
+      let size = s.size()
+      s.draw(at: NSPoint(x: r.midX - size.width / 2, y: r.minY + 4))
     }
   }
 
-  private func drawIcon(_ name: String, in rect: NSRect, enabled: Bool) {
+  private func drawIcon(_ name: String, in rect: NSRect, tint: NSColor) {
     guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return }
     let tinted = NSImage(size: rect.size, flipped: false) { r in
       img.draw(in: r)
-      (enabled ? NSColor.secondaryLabelColor : NSColor.quaternaryLabelColor).set()
+      tint.set()
       r.fill(using: .sourceAtop)
       return true
     }
