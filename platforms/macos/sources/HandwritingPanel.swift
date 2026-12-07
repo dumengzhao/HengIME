@@ -19,6 +19,10 @@ private let hwPanelSize = NSSize(width: 456, height: 400)
 final class HandwritingPanel: NSPanel {
   static let shared = HandwritingPanel()
 
+  /// 是否创建过。鼠标 tap 每次点击都要判「是不是点在我们自己的面板上」，
+  /// 直接摸 .shared 会为了判一下就把整棵视图建出来，这里先看这个标志。
+  private(set) static var exists = false
+
   private let hwView = HandwritingView(frame: NSRect(origin: .zero, size: hwPanelSize))
   // v2：面板尺寸和布局都变了，旧坐标不再适用 —— 换 key 让第一次打开落到右下角
   private let originKey = "heng.handwriting.origin.v2"
@@ -40,6 +44,7 @@ final class HandwritingPanel: NSPanel {
     contentView = hwView
     hwView.onCommit = { [weak self] text in self?.commit(text) }
     hwView.onClose = { [weak self] in self?.orderOut(nil) }
+    Self.exists = true
   }
 
   override var canBecomeKey: Bool { false }
@@ -109,7 +114,8 @@ final class HandwritingView: NSView {
   private let cols = 2
   private let cellW: CGFloat = 58      // 容得下一个字 + 注音
   private let cellH: CGFloat = 44
-  private let cellGap: CGFloat = 5
+  private let rowGap: CGFloat = 5
+  private let colGap: CGFloat = 4
 
   private var titleRect: NSRect {
     NSRect(x: 0, y: bounds.height - titleH, width: bounds.width, height: titleH)
@@ -127,8 +133,8 @@ final class HandwritingView: NSView {
     let row = i / cols
     let col = i % cols
     let top = bounds.height - titleH - 10
-    let y = top - CGFloat(row + 1) * cellH - CGFloat(row) * cellGap
-    return NSRect(x: candX + CGFloat(col) * (cellW + 4), y: y, width: cellW, height: cellH)
+    let y = top - CGFloat(row + 1) * cellH - CGFloat(row) * rowGap
+    return NSRect(x: candX + CGFloat(col) * (cellW + colGap), y: y, width: cellW, height: cellH)
   }
 
   // 状态
