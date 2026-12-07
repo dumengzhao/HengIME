@@ -617,6 +617,8 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
     let p = NSEvent.mouseLocation
     if HandwritingPanel.exists, HandwritingPanel.shared.isVisible,
        HandwritingPanel.shared.frame.contains(p) { return true }
+    if ColorPanel.exists, ColorPanel.shared.isVisible,
+       ColorPanel.shared.frame.contains(p) { return true }
     return panels.values.contains { $0.isVisible && $0.frame.contains(p) }
   }
 

@@ -738,6 +738,9 @@ final class SquirrelInputController: IMKInputController {
     let handwriting = NSMenuItem(title: NSLocalizedString("Handwriting", comment: "Menu item"),
                                  action: #selector(toggleHandwriting), keyEquivalent: "")
     handwriting.target = self
+    let color = NSMenuItem(title: NSLocalizedString("Color", comment: "Menu item"),
+                           action: #selector(toggleColor), keyEquivalent: "")
+    color.target = self
     let tradItem = NSMenuItem(title: NSLocalizedString("Switch to Traditional", comment: "Menu item"),
                               action: #selector(toggleTraditional), keyEquivalent: "")
     tradItem.target = self
@@ -767,6 +770,7 @@ final class SquirrelInputController: IMKInputController {
     menu.addItem(emoji)
     menu.addItem(symbols)
     menu.addItem(handwriting)
+    menu.addItem(color)
     menu.addItem(.separator())
     menu.addItem(tradItem)
     menu.addItem(.separator())
@@ -821,6 +825,11 @@ final class SquirrelInputController: IMKInputController {
   }
 
   /// 手写板：外壳自绘（AppKit），不走 core 的面板
+  /// 颜色面板（外壳自绘，不走 core）
+  @objc func toggleColor() {
+    ColorPanel.shared.toggle()
+  }
+
   @objc func toggleHandwriting() {
     HandwritingPanel.shared.toggle()
     // 从菜单打开会让我们变成前台，宿主的输入会话就断了（手写板是非激活窗口，

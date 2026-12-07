@@ -135,6 +135,7 @@
 		HENG0008000000000000000008 /* HengOCR.swift in Sources */ = {isa = PBXBuildFile; fileRef = HENG0007000000000000000007 /* HengOCR.swift */; };
 		HENG000A00000000000000000A /* TextResultPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = HENG0009000000000000000009 /* TextResultPanel.swift */; };
 		HENG000C00000000000000000C /* HandwritingPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = HENG000B00000000000000000B /* HandwritingPanel.swift */; };
+		HENG0010000000000000000010 /* ColorPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = HENG000F00000000000000000F /* ColorPanel.swift */; };
 		B38E9B952BEAFEFD0036ABEF /* SquirrelInputController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B38E9B942BEAFEFD0036ABEF /* SquirrelInputController.swift */; };
 		B39771232BECEA150093A49B /* MacOSKeyCodes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B39771222BECEA150093A49B /* MacOSKeyCodes.swift */; };
 		B39771252BED899F0093A49B /* SquirrelConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = B39771242BED899F0093A49B /* SquirrelConfig.swift */; };
@@ -385,6 +386,7 @@
 		HENG0007000000000000000007 /* HengOCR.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HengOCR.swift; path = sources/HengOCR.swift; sourceTree = "<group>"; };
 		HENG0009000000000000000009 /* TextResultPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TextResultPanel.swift; path = sources/TextResultPanel.swift; sourceTree = "<group>"; };
 		HENG000B00000000000000000B /* HandwritingPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HandwritingPanel.swift; path = sources/HandwritingPanel.swift; sourceTree = "<group>"; };
+		HENG000F00000000000000000F /* ColorPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ColorPanel.swift; path = sources/ColorPanel.swift; sourceTree = "<group>"; };
 		B38E9B942BEAFEFD0036ABEF /* SquirrelInputController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SquirrelInputController.swift; path = sources/SquirrelInputController.swift; sourceTree = "<group>"; };
 		B39771222BECEA150093A49B /* MacOSKeyCodes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MacOSKeyCodes.swift; path = sources/MacOSKeyCodes.swift; sourceTree = "<group>"; };
 		B39771242BED899F0093A49B /* SquirrelConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SquirrelConfig.swift; path = sources/SquirrelConfig.swift; sourceTree = "<group>"; };
@@ -426,6 +428,7 @@
 				HENG0007000000000000000007 /* HengOCR.swift */,
 				HENG0009000000000000000009 /* TextResultPanel.swift */,
 				HENG000B00000000000000000B /* HandwritingPanel.swift */,
+				HENG000F00000000000000000F /* ColorPanel.swift */,
 				B38E9B942BEAFEFD0036ABEF /* SquirrelInputController.swift */,
 				B39771222BECEA150093A49B /* MacOSKeyCodes.swift */,
 				B397712C2BEEB39D0093A49B /* InputSource.swift */,
@@ -712,6 +715,7 @@
 				HENG0008000000000000000008 /* HengOCR.swift in Sources */,
 				HENG000A00000000000000000A /* TextResultPanel.swift in Sources */,
 				HENG000C00000000000000000C /* HandwritingPanel.swift in Sources */,
+				HENG0010000000000000000010 /* ColorPanel.swift in Sources */,
 				B39771272BED9B250093A49B /* SquirrelTheme.swift in Sources */,
 				B35D2FE82BF00839009D156B /* BridgingFunctions.swift in Sources */,
 				B3A001022F260100009D156B /* ReservedProperty.swift in Sources */,
