@@ -165,6 +165,10 @@ if [ -n "$NEWEST_SRC" ]; then
   /usr/bin/echo "$NEWEST_SRC" | /usr/bin/sed 's/^/     /'
   exit 1
 fi
+# staging 必须每次重建：ditto 是合并，旧产物里的文件会留下来。
+# 实测踩过：某次构建把 pen-cursor.png 转成了 pen-cursor.tiff，之后即使构建产物
+# 只剩 PNG，staging 里那份 tiff 还在，装上去的包永远加载到旧图。
+rm -rf "$STAGING"
 /usr/bin/ditto "$APP_SRC" "$STAGING"
 
 # 取字：模型（15MB）与推理库都放在 bundle 里，随包签名
