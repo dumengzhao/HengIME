@@ -556,16 +556,12 @@ final class HandwritingView: NSView {
   }
 
   private func drawIcon(_ name: String, in rect: NSRect, tint: NSColor) {
-    guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return }
-    // 必须当模板图渲染，否则 draw 出来是固定色，sourceAtop 上不了色 ——
-    // 表现就是「字变淡了图标还是黑的」。
-    img.isTemplate = true
-    let tinted = NSImage(size: rect.size, flipped: false) { r in
-      img.draw(in: r)
-      tint.set()
-      r.fill(using: .sourceAtop)
-      return true
-    }
-    tinted.draw(in: rect)
+    // 用 paletteColors 直接着色。以前是「模板图 + sourceAtop」，实测在
+    // NSImage(size:flipped:drawingHandler:) 里 draw 出来是固定色，上色无效
+    // —— 字变淡了图标还是黑的，就是这个原因。
+    let cfg = NSImage.SymbolConfiguration(paletteColors: [tint])
+    guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+      .withSymbolConfiguration(cfg) else { return }
+    img.draw(in: rect)
   }
 }
