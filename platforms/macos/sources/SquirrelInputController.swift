@@ -770,6 +770,7 @@ final class SquirrelInputController: IMKInputController {
     menu.addItem(emoji)
     menu.addItem(symbols)
     menu.addItem(handwriting)
+    menu.addItem(.separator())
     menu.addItem(color)
     menu.addItem(.separator())
     menu.addItem(tradItem)

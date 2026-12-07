@@ -19,7 +19,6 @@ final class ColorPanel: NSPanel {
   private(set) static var exists = false
 
   private let colorView = ColorView(frame: NSRect(origin: .zero, size: colorPanelSize))
-  private let originKey = "heng.color.origin"
   private var sampler: NSColorSampler?
 
   private init() {
@@ -74,9 +73,8 @@ final class ColorPanel: NSPanel {
   }
 
   func show() {
-    if let s = UserDefaults.standard.string(forKey: originKey) {
-      setFrameOrigin(NSPointFromString(s))
-    } else if let screen = NSScreen.main {
+    // 不记位置：每次都在右下角（记过的旧坐标在面板尺寸变化后会错位）
+    if let screen = NSScreen.main {
       let vf = screen.visibleFrame
       setFrameOrigin(NSPoint(x: vf.maxX - frame.width - 20, y: vf.minY + 20))
     }
@@ -104,7 +102,6 @@ final class ColorPanel: NSPanel {
 
   override func orderOut(_ sender: Any?) {
     endFieldEditing()
-    UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: originKey)
     super.orderOut(sender)
   }
 
