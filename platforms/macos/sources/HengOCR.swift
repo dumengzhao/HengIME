@@ -50,6 +50,8 @@ final class HengOCR {
   private var fnHwRecognize: HwRecognizeFn?
   private var fnHwUnload: UnloadFn?
   private var hwLoaded = false
+  /// 面板开着 = 正在用：空闲计时只续期、不卸载（关了之后才走 90s 卸载）
+  private var pinned = false
 
   private init() {}
 
@@ -97,6 +99,16 @@ final class HengOCR {
   /// 手写板预热：只加载手写模型
   func prepareHw() {
     queue.async { [weak self] in _ = self?.loadHwIfNeeded() }
+  }
+
+  /// 面板开/关：开着的时候不按空闲卸载（关掉后再走 90s）
+  func setPinned(_ on: Bool) {
+    queue.async { [weak self] in
+      guard let self else { return }
+      self.pinned = on
+      // 开：续期；关：从关闭这一刻重新计 90s
+      self.touch()
+    }
   }
 
   /// dlopen + 解析符号（取字与手写共用同一个 dylib，只开一次）
@@ -198,6 +210,11 @@ final class HengOCR {
     t.schedule(deadline: .now() + 90)
     t.setEventHandler { [weak self] in
       guard let self else { return }
+      if self.pinned {
+        // 手写板还开着：继续续期，别让用户下一次落笔等重载
+        self.touch()
+        return
+      }
       self.unload()
       self.idleTimer = nil
     }

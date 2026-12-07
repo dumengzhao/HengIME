@@ -62,6 +62,7 @@ final class HandwritingPanel: NSPanel {
     hwView.reset()
     // 模型预热：用户画字的时间足够把手写模型加载完，第一次识别不用等
     HengOCR.shared.prepareHw()
+    HengOCR.shared.setPinned(true)
     orderFrontRegardless()
     HengWindowRenderer.log(String(format: "HW panel open rss=%.0fMB", HengOCR.rssMB()))
   }
@@ -80,6 +81,8 @@ final class HandwritingPanel: NSPanel {
 
   override func orderOut(_ sender: Any?) {
     HengWindowRenderer.log(String(format: "HW panel close rss=%.0fMB", HengOCR.rssMB()))
+    // 关掉之后才允许空闲卸载（90s）
+    HengOCR.shared.setPinned(false)
     UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: originKey)
     super.orderOut(sender)
   }
