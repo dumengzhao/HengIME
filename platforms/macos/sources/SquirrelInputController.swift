@@ -849,21 +849,24 @@ final class SquirrelInputController: IMKInputController {
   /// 这时不能直接放弃：按记录把焦点还给宿主，等 activateServer 回来再上屏。
   @discardableResult
   static func insertTextToActive(_ text: String) -> Bool {
-    if let c = lastActive, c.client != nil {
+    if let c = lastActive, c.client != nil, !isOwnClient(c) {
       c.commit(string: text)
       return true
+    }
+    if let c = lastActive, isOwnClient(c) {
+      HengWindowRenderer.log("INSERT: 焦点在自家输入框，改填 \(lastClientApp)")
     }
     guard !lastClientApp.isEmpty,
           let app = NSRunningApplication.runningApplications(withBundleIdentifier: lastClientApp).first,
           app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-      HengWindowRenderer.log("HW insert skip: no host app")
+      HengWindowRenderer.log("INSERT skip: no host app")
       return false
     }
-    HengWindowRenderer.log("HW insert: activate \(lastClientApp) then commit '\(text)'")
+    HengWindowRenderer.log("INSERT: activate \(lastClientApp) then commit '\(text)'")
     app.activate(options: [.activateIgnoringOtherApps])
     waitForClient(tries: 30) { ok in
-      guard ok, let c = lastActive, c.client != nil else {
-        HengWindowRenderer.log("HW insert timeout")
+      guard ok, let c = lastActive, c.client != nil, !isOwnClient(c) else {
+        HengWindowRenderer.log("INSERT timeout")
         return
       }
       c.commit(string: text)
@@ -871,9 +874,17 @@ final class SquirrelInputController: IMKInputController {
     return true
   }
 
+  /// 会话的客户端是不是我们自己的进程（手写板/颜色面板/设置助手的输入框）。
+  /// 自己的窗口也会成为输入法客户端：在颜色面板输入框里打过字之后，
+  /// lastActive 就指向它，这时点「使用」会把颜色值填进自己的输入框。
+  private static func isOwnClient(_ c: SquirrelInputController) -> Bool {
+    guard let id = c.client?.bundleIdentifier() else { return false }
+    return id.hasPrefix("im.heng.inputmethod.")
+  }
+
   /// 等宿主重新把输入会话交回给我们（激活是异步的）
   private static func waitForClient(tries: Int, _ done: @escaping (Bool) -> Void) {
-    if lastActive?.client != nil { done(true); return }
+    if let c = lastActive, c.client != nil, !isOwnClient(c) { done(true); return }
     guard tries > 0 else { done(false); return }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
       waitForClient(tries: tries - 1, done)
