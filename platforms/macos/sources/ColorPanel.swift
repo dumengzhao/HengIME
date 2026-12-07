@@ -390,6 +390,9 @@ final class ColorView: NSView {
   private var drag: DragTarget = .none
   private var flashUntil: Date?
   private var flashTimer: Timer?
+  /// 右下角的短提示（已复制 / 已填入），1.5s 后消失
+  private var toast: String?
+  private var toastTimer: Timer?
 
   private let field = ColorField()
   private let recentKey = "heng.color.recent"
@@ -405,6 +408,10 @@ final class ColorView: NSView {
   }
 
   override var isFlipped: Bool { false }
+
+  /// 面板打开时我们会主动让出焦点（app 变非活跃），这时第一次点击默认只用于
+  /// 「激活窗口」，会被 AppKit 吞掉 —— 表现就是点「使用」第一下没反应。
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
   override init(frame: NSRect) {
     super.init(frame: frame)
@@ -521,11 +528,13 @@ final class ColorView: NSView {
       if rowUseRect(i).contains(p) {
         onUse?(list[i].1)
         addRecent(currentColor)
+        showToast("已填入")
         return
       }
       if rowCopyRect(i).contains(p) {
         onCopy?(list[i].1)
         addRecent(currentColor)
+        showToast("已复制")
         return
       }
     }
@@ -616,6 +625,16 @@ final class ColorView: NSView {
     // 先结束编辑，syncFieldFromColor 才会把输入框规范成 #RRGGBB(AA)
     (window as? ColorPanel)?.endFieldEditing()
     setColor(c)
+  }
+
+  private func showToast(_ text: String) {
+    toast = text
+    needsDisplay = true
+    toastTimer?.invalidate()
+    toastTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+      self?.toast = nil
+      self?.needsDisplay = true
+    }
   }
 
   private func flashError() {
@@ -859,11 +878,13 @@ final class ColorView: NSView {
       p.lineWidth = 1
       p.stroke()
     }
-    let hint = NSAttributedString(string: "最近使用", attributes: [
-      .font: NSFont.systemFont(ofSize: 10),
-      .foregroundColor: NSColor.tertiaryLabelColor,
-    ])
-    hint.draw(at: NSPoint(x: bounds.width - pad - hint.size().width, y: 18))
+    if let toast {
+      let t = NSAttributedString(string: toast, attributes: [
+        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+        .foregroundColor: NSColor.secondaryLabelColor,
+      ])
+      t.draw(at: NSPoint(x: bounds.width - pad - t.size().width, y: 17))
+    }
   }
 
   /// 棋盘格（表示透明）
