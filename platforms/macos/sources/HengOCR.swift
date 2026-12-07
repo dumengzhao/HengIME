@@ -91,15 +91,6 @@ final class HengOCR {
 
   // MARK: 加载 / 卸载
 
-  /// 预热：截图覆盖窗打开后异步调用，用户拖选区的时间足够加载完
-  func prepare() {
-    queue.async { [weak self] in
-      guard let self else { return }
-      HengWindowRenderer.log("OCR preheat（截图覆盖窗打开）")
-      _ = self.loadIfNeeded()
-    }
-  }
-
   /// 手写板预热：只加载手写模型
   func prepareHw() {
     queue.async { [weak self] in _ = self?.loadHwIfNeeded() }

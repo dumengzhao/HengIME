@@ -1144,10 +1144,8 @@ final class ScreenshotOverlay: NSObject {
     watchdog = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
       self?.cancel()
     }
-    // 取字模型预热：错开窗口创建的 I/O 高峰，用户拖选区的时间足够加载完
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-      HengOCR.shared.prepare()
-    }
+    // 取字模型不在开窗时预热：只截图不取字的话这一轮加载是白花的
+    // （+200ms、峰值 +100~150MB）。改成点「取字」时才加载，见 HengOCR.recognize。
     if useSCK {
       // 先把界面亮出来（此时看到的是实时画面），再异步补底图，排除自己所有窗口
       for (screen, view) in captured {
