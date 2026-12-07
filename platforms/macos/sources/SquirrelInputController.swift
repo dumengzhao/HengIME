@@ -800,6 +800,16 @@ final class SquirrelInputController: IMKInputController {
     let mode = Self.openMode()
     let ready = Self.readyURL()
     let stamp = Date()
+
+    // 已经有实例在跑：浏览器模式直接用它的接口；窗口模式继续走启动（会去通知它显示）
+    if mode == "browser", Self.helperRunning(helper) {
+      if let info = Self.readReady() {
+        Self.openInBrowser(info, page: page)
+      } else {
+        Self.openFallbackPage(reason: "设置助手在运行，但没有可用的就绪信息")
+      }
+      return
+    }
     var args = [
       "--user", SquirrelApp.userDir.path,
       "--shared", Bundle.main.sharedSupportPath ?? "",
@@ -863,7 +873,7 @@ final class SquirrelInputController: IMKInputController {
   /// 浏览器模式：等新的一份就绪信息（文件是上一次实例留下的也算旧）
   private static func waitForNewReady(_ url: URL, since stamp: Date, tries: Int,
                                       _ done: @escaping (ReadyInfo?) -> Void) {
-    let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+    let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     if let mtime, mtime >= stamp, let info = readReady() { done(info); return }
     guard tries > 0 else { done(nil); return }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
