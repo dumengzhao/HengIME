@@ -534,8 +534,11 @@ final class ColorView: NSView {
       return
     }
     if titleRect.contains(p) {
-      dragOrigin = NSPoint(x: NSEvent.mouseLocation.x - frame.origin.x,
-                           y: NSEvent.mouseLocation.y - frame.origin.y)
+      // 必须用「窗口」的屏幕原点：frame 是视图在窗口里的位置（0,0），
+      // 拿它算出来的是鼠标的绝对坐标，一拖窗口就飞到屏幕左下角。
+      let origin = window?.frame.origin ?? .zero
+      dragOrigin = NSPoint(x: NSEvent.mouseLocation.x - origin.x,
+                           y: NSEvent.mouseLocation.y - origin.y)
     }
   }
 
