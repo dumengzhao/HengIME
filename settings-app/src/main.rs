@@ -115,7 +115,7 @@ fn main() -> wry::Result<()> {
     let http_dispatch: std::sync::Arc<http::Dispatch> = std::sync::Arc::new(move |cmd, args| {
         dispatch(cmd, args, &http_user, http_shared.as_deref(), None)
     });
-    let mut server = match http::start(http_dispatch, HTML, APP_JS) {
+    let mut server = match http::start(http_dispatch, HTML, APP_JS, user.clone()) {
         Ok(s) => Some(s),
         Err(e) => {
             eprintln!("[settings] 本地接口启动失败: {e}");

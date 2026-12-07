@@ -47,6 +47,7 @@ pub fn start(
   dispatch: Arc<Dispatch>,
   index_html: &'static str,
   app_js: &'static str,
+  user: std::path::PathBuf,
 ) -> std::io::Result<Server> {
   let listener = TcpListener::bind("127.0.0.1:0")?;
   let port = listener.local_addr()?.port();
@@ -61,8 +62,9 @@ pub fn start(
       let tok = tok.clone();
       let dispatch = dispatch.clone();
       let last = last.clone();
+      let user = user.clone();
       std::thread::spawn(move || {
-        let _ = handle(s, &tok, dispatch, last, index_html, app_js);
+        let _ = handle(s, &tok, dispatch, last, index_html, app_js, &user);
       });
     }
   });
@@ -77,6 +79,7 @@ fn handle(
   last: Arc<AtomicU64>,
   index_html: &'static str,
   app_js: &'static str,
+  user: &std::path::Path,
 ) -> std::io::Result<()> {
   last.store(now_secs(), Ordering::Relaxed);
   let mut buf = Vec::new();
@@ -118,9 +121,20 @@ fn handle(
   };
 
   let port = s.local_addr().map(|a| a.port()).unwrap_or(0);
+  let origin = hdr("origin").unwrap_or_else(|| "无".into());
+  let has_token = hdr("x-heng-token").is_some() || query_param(&query, "t").is_some();
+  log_req(
+    user,
+    &format!("{method} {path} origin={origin} token={has_token} ua={}", hdr("user-agent").unwrap_or_else(|| "-".into())),
+  );
+
   if let Some(o) = hdr("origin") {
-    let ok = o.is_empty() || o == format!("http://127.0.0.1:{port}");
+    // 只要求「来自本机页面」。Edge/Safari 的 Origin 有时省掉端口
+    //（实测发来的是 http://127.0.0.1 而不是 http://127.0.0.1:56304），
+    // 所以按主机名判断，不看端口。
+    let ok = o.is_empty() || origin_is_local(&o);
     if !ok {
+      log_req(user, &format!("  blocked origin={o}"));
       return respond(&mut s, 403, "text/plain", b"forbidden");
     }
   }
@@ -156,6 +170,28 @@ fn handle(
   }
 
   respond(&mut s, 404, "text/plain", b"not found")
+}
+
+/// 排查用：把每个请求记到 user/.heng/http.log（超过 1MB 清一次）
+fn log_req(user: &std::path::Path, line: &str) {
+  let dir = user.join(".heng");
+  let _ = std::fs::create_dir_all(&dir);
+  let path = dir.join("http.log");
+  if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+    let _ = std::fs::remove_file(&path);
+  }
+  use std::io::Write;
+  if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    let _ = writeln!(f, "{line}");
+  }
+}
+
+fn origin_is_local(origin: &str) -> bool {
+  let rest = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
+  let Some(rest) = rest else { return false };
+  let host = rest.split('/').next().unwrap_or(rest);
+  let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+  matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
 fn api(body: &str, dispatch: &Arc<Dispatch>) -> String {
