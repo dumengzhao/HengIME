@@ -44,7 +44,28 @@ final class HandwritingPanel: NSPanel {
     contentView = hwView
     hwView.onCommit = { [weak self] text in self?.commit(text) }
     hwView.onClose = { [weak self] in self?.orderOut(nil) }
+    Self.allowCursorInBackground()
     Self.exists = true
+  }
+
+  /// 输入法面板不能激活（激活就把宿主的输入焦点抢走了），但**非前台应用默认
+  /// 改不了系统光标** —— 笔形光标要生效只能打开 CGS 的「后台可设光标」开关。
+  /// 私有接口：拿不到就退回箭头，不影响其它功能。
+  private static func allowCursorInBackground() {
+    guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW) else {
+      HengWindowRenderer.log("HW cursor: SkyLight dlopen failed")
+      return
+    }
+    typealias DefaultConnFn = @convention(c) () -> UInt32
+    typealias SetPropFn = @convention(c) (UInt32, UInt32, CFString, CFTypeRef) -> Int32
+    guard let c = dlsym(h, "_CGSDefaultConnection"), let s = dlsym(h, "CGSSetConnectionProperty") else {
+      HengWindowRenderer.log("HW cursor: symbols missing")
+      return
+    }
+    let cid = unsafeBitCast(c, to: DefaultConnFn.self)()
+    let rc = unsafeBitCast(s, to: SetPropFn.self)(
+      cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    HengWindowRenderer.log("HW cursor background rc=\(rc)")
   }
 
   override var canBecomeKey: Bool { false }
@@ -86,6 +107,8 @@ final class HandwritingPanel: NSPanel {
 
   override func orderOut(_ sender: Any?) {
     HengWindowRenderer.log(String(format: "HW panel close rss=%.0fMB", HengOCR.rssMB()))
+    // 面板关掉时光标可能还停在笔形（没有 mouseExited），这里恢复一次
+    NSCursor.arrow.set()
     // 关掉之后才允许空闲卸载（90s）
     HengOCR.shared.setPinned(false)
     UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: originKey)
@@ -232,11 +255,18 @@ final class HandwritingView: NSView {
     NSCursor.arrow.set()
   }
 
+  private var cursorInsideLogged: Bool?
+
   private func updateCursor(_ p: NSPoint) {
-    if canvasRect.contains(p) {
+    let inside = canvasRect.contains(p)
+    if inside {
       Self.penCursor.set()
     } else {
       NSCursor.arrow.set()
+    }
+    if cursorInsideLogged != inside {
+      cursorInsideLogged = inside
+      HengWindowRenderer.log("HW cursor inside=\(inside) pen=\(NSCursor.current === Self.penCursor)")
     }
   }
 
