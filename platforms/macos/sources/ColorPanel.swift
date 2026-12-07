@@ -51,9 +51,23 @@ final class ColorPanel: NSPanel {
     Self.exists = true
   }
 
-  /// 输入框要能打字，窗口必须能成为 key；平时靠 nonactivatingPanel 不抢焦点
-  override var canBecomeKey: Bool { true }
+  /// 只有点输入框时才允许成为 key。
+  /// 之前一直返回 true，结果点「使用」之类的普通点击也会让窗口变 key，
+  /// AppKit 顺手把唯一的可聚焦视图（输入框）设成第一响应者 —— 光标就跳进去了。
+  private(set) var keyAllowed = false
+  override var canBecomeKey: Bool { keyAllowed }
   override var canBecomeMain: Bool { false }
+
+  /// 点输入框前调用：放开 key 限制
+  func beginFieldEditing() {
+    keyAllowed = true
+  }
+
+  /// 结束输入框编辑，并把 key 限制收回去
+  func endFieldEditing() {
+    if colorView.isEditingField { makeFirstResponder(nil) }
+    keyAllowed = false
+  }
 
   func toggle() {
     if isVisible { orderOut(nil) } else { show() }
@@ -67,6 +81,7 @@ final class ColorPanel: NSPanel {
       setFrameOrigin(NSPoint(x: vf.maxX - frame.width - 20, y: vf.minY + 20))
     }
     clampToScreen()
+    endFieldEditing()
     orderFrontRegardless()
     colorView.syncFieldFromColor()
     // 从菜单打开会让我们变成前台，宿主的输入会话就断了：还回去。
@@ -88,6 +103,7 @@ final class ColorPanel: NSPanel {
   }
 
   override func orderOut(_ sender: Any?) {
+    endFieldEditing()
     UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: originKey)
     super.orderOut(sender)
   }
@@ -114,10 +130,11 @@ final class ColorField: NSTextField {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
   override func mouseDown(with event: NSEvent) {
-    if let w = window {
+    if let panel = window as? ColorPanel {
+      panel.beginFieldEditing()   // 先放开 key 限制，否则 makeKey 不生效
       if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
-      if !w.isKeyWindow { w.makeKeyAndOrderFront(nil) }
-      w.makeFirstResponder(self)
+      if !panel.isKeyWindow { panel.makeKeyAndOrderFront(nil) }
+      panel.makeFirstResponder(self)
     }
     super.mouseDown(with: event)
   }
@@ -436,6 +453,9 @@ final class ColorView: NSView {
     needsDisplay = true
   }
 
+  /// 输入框是否正在编辑（有字段编辑器）
+  var isEditingField: Bool { field.currentEditor() != nil }
+
   /// 输入框显示当前色（正在编辑时不覆盖用户输入）
   func syncFieldFromColor() {
     guard field.currentEditor() == nil else { return }
@@ -485,6 +505,10 @@ final class ColorView: NSView {
 
   override func mouseDown(with event: NSEvent) {
     let p = convert(event.locationInWindow, from: nil)
+    // 点输入框以外的地方一律结束编辑：输入框只在自己被点时才有焦点
+    if !fieldRect.contains(p) {
+      (window as? ColorPanel)?.endFieldEditing()
+    }
     if closeRect.contains(p) { onClose?(); return }
     if pickRect.contains(p) { onPick?(); return }
     if applyRect.contains(p) { applyInput(); return }
@@ -598,7 +622,7 @@ final class ColorView: NSView {
       return
     }
     // 先结束编辑，syncFieldFromColor 才会把输入框规范成 #RRGGBB(AA)
-    window?.makeFirstResponder(nil)
+    (window as? ColorPanel)?.endFieldEditing()
     setColor(c)
   }
 
