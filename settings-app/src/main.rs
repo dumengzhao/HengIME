@@ -4,6 +4,7 @@
 //! 运行时选项（ascii_punct 等）与运维动作通过 user/.heng/cmd 交给输入法进程。
 
 mod config;
+mod http;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -74,6 +75,8 @@ fn main() -> wry::Result<()> {
     let mut user = default_user_dir();
     let mut shared: Option<PathBuf> = None;
     let mut start_page: Option<String> = None;
+    let mut serve_only = false;
+    let mut ready_file: Option<PathBuf> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -94,25 +97,73 @@ fn main() -> wry::Result<()> {
                     shared = Some(PathBuf::from(v));
                 }
             }
+            "--serve" => serve_only = true,
+            "--ready-file" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ready_file = Some(PathBuf::from(v));
+                }
+            }
             _ => {}
         }
         i += 1;
     }
 
+    // 本地 HTTP 接口：浏览器模式的主入口，窗口模式也开着（页面同一份）
+    let http_user = user.clone();
+    let http_shared = shared.clone();
+    let http_dispatch: std::sync::Arc<http::Dispatch> = std::sync::Arc::new(move |cmd, args| {
+        dispatch(cmd, args, &http_user, http_shared.as_deref(), None)
+    });
+    let server = match http::start(http_dispatch, HTML, APP_JS) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("[settings] 本地接口启动失败: {e}");
+            None
+        }
+    };
+
+    if serve_only {
+        // 无窗口：只等浏览器来取页面；30 分钟没请求就退出
+        let Some(s) = server.as_ref() else { std::process::exit(2) };
+        write_ready(&user, ready_file.as_deref(), s.port, &s.token, false);
+        println!("[settings] serve 模式 http://127.0.0.1:{}", s.port);
+        serve_loop(s);
+        cleanup(&user);
+        return Ok(());
+    }
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    // 先把端口发给外壳：窗口即使建不出来，外壳也能退回浏览器
+    if let Some(s) = server.as_ref() {
+        write_ready(&user, ready_file.as_deref(), s.port, &s.token, false);
+    }
 
     if notify_existing(&user, start_page.as_deref()) {
         return Ok(());
     }
     spawn_show_listener(&user, proxy.clone());
 
-    let window = WindowBuilder::new()
+    let window = match WindowBuilder::new()
         .with_title("衡 · 设置")
         .with_inner_size(LogicalSize::new(780.0, 580.0))
         .with_min_inner_size(LogicalSize::new(700.0, 500.0))
         .build(&event_loop)
-        .expect("创建窗口失败");
+    {
+        Ok(w) => w,
+        Err(e) => {
+            // 窗口建不出来（缺 WebView2 运行时、GTK 环境异常等）：
+            // 不退出，留着 HTTP 接口让外壳退回浏览器
+            eprintln!("[settings] 创建窗口失败: {e}");
+            if let Some(s) = server.as_ref() {
+                write_ready(&user, ready_file.as_deref(), s.port, &s.token, false);
+                serve_loop(s);
+            }
+            return Ok(());
+        }
+    };
 
     // 默认尺寸 = 屏幕的 50%，并居中（不同分辨率下比固定 780×580 合理）
     if let Some(mon) = window.current_monitor().or_else(|| event_loop.primary_monitor()) {
@@ -196,9 +247,17 @@ fn main() -> wry::Result<()> {
     // webview 挂不上去、页面永远不加载（表现就是空白）。
     #[cfg(target_os = "linux")]
     window.set_visible(true);
+    let ready_path = ready_file.clone();
+    let ready_user = user.clone();
+    let ready_port = server.as_ref().map(|s| s.port).unwrap_or(0);
+    let ready_token = server.as_ref().map(|s| s.token.clone()).unwrap_or_default();
     let builder = builder
         .with_on_page_load_handler(move |event, _url| {
             if matches!(event, wry::PageLoadEvent::Finished) {
+                // 页面真的加载出来了才告诉外壳「窗口可用」
+                if ready_port != 0 {
+                    write_ready(&ready_user, ready_path.as_deref(), ready_port, &ready_token, true);
+                }
                 #[cfg(not(target_os = "linux"))]
                 {
                     let _ = load_proxy.send_event(UserEvent::Eval(app_js.clone()));
@@ -341,18 +400,31 @@ fn default_user_dir() -> PathBuf {
 
 /// IPC：{ id, cmd, args } -> window.__reply(id, {ok,data|error})
 fn handle_ipc(body: &str, user: &Path, shared: Option<&Path>, proxy: &EventLoopProxy<UserEvent>) {
-    let Ok(v) = serde_json::from_str::<Value>(body) else { return };
+    let (id, payload) = ipc_reply(body, user, shared, Some(proxy));
+    let _ = proxy.send_event(UserEvent::Eval(format!(
+        "window.__reply({id}, {payload})"
+    )));
+}
+
+/// 纯逻辑版：HTTP 接口与窗口 IPC 共用。proxy 为 None 表示没有 UI 事件循环
+/// （浏览器模式），需要往页面推消息的命令会返回错误。
+fn ipc_reply(
+    body: &str,
+    user: &Path,
+    shared: Option<&Path>,
+    proxy: Option<&EventLoopProxy<UserEvent>>,
+) -> (u64, Value) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return (0, json!({ "ok": false, "error": "bad json" }));
+    };
     let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
     let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
     let args = v.get("args").cloned().unwrap_or(Value::Null);
-
     let payload = match dispatch(cmd, &args, user, shared, proxy) {
         Ok(data) => json!({ "ok": true, "data": data }),
         Err(e) => json!({ "ok": false, "error": e }),
     };
-    let _ = proxy.send_event(UserEvent::Eval(format!(
-        "window.__reply({id}, {payload})"
-    )));
+    (id, payload)
 }
 
 fn dispatch(
@@ -360,13 +432,18 @@ fn dispatch(
     args: &Value,
     user: &Path,
     shared: Option<&Path>,
-    proxy: &EventLoopProxy<UserEvent>,
+    proxy: Option<&EventLoopProxy<UserEvent>>,
 ) -> Result<Value, String> {
     let cfg = Config::new(user, shared);
     let pay = match cmd {
         "state.load" => Ok(state_json(user, shared, &cfg)),
         // 轻量轮询：只读 state.json + 登录结果，不扫词库、不解析 yaml
         "state.poll" => Ok(poll_json(user)),
+        "shell.setOpenMode" => {
+            let mode = args.get("mode").and_then(|x| x.as_str()).unwrap_or("window");
+            write_open_mode(user, mode)?;
+            Ok(json!({ "mode": mode }))
+        }
         "dict.toggle" => {
             let name = args.get("name").and_then(|x| x.as_str()).unwrap_or("");
             let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -391,7 +468,10 @@ fn dispatch(
             }
         }
         "dict.import" => {
-            let p = proxy.clone();
+            // 浏览器模式没有 UI 事件循环，文件选择框弹不出来
+            let Some(p) = proxy.cloned() else {
+                return Err("浏览器模式不支持文件选择：请用窗口模式导入，或把词库放进词库目录".into());
+            };
             std::thread::spawn(move || {
                 let picked = rfd::FileDialog::new()
                     .add_filter("细胞词库", &["scel", "qcel"])
@@ -603,6 +683,7 @@ fn state_json(user: &Path, shared: Option<&Path>, cfg: &Config) -> Value {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .unwrap_or(Value::Null);
     json!({
+        "openMode": read_open_mode(user),
         "runtime": runtime,
         "version": env!("CARGO_PKG_VERSION"),
         "user": user.display().to_string(),
@@ -629,6 +710,56 @@ fn import_js(user: &Path, shared: Option<&Path>, paths: &[PathBuf]) -> String {
     format!("window.__imported({payload})")
 }
 
+/// 设置打开方式：window（自有窗口，默认）/ browser（浏览器）
+fn open_mode_path(user: &Path) -> PathBuf {
+    user.join(".heng/open_mode")
+}
+
+fn read_open_mode(user: &Path) -> String {
+    std::fs::read_to_string(open_mode_path(user))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s == "window" || s == "browser")
+        .unwrap_or_else(|| "window".into())
+}
+
+fn write_open_mode(user: &Path, mode: &str) -> Result<(), String> {
+    if mode != "window" && mode != "browser" {
+        return Err("未知打开方式".into());
+    }
+    let dir = user.join(".heng");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(open_mode_path(user), mode).map_err(|e| e.to_string())
+}
+
+/// 把端口/token/窗口状态写给外壳（原子写：先写 .tmp 再 rename）
+fn write_ready(user: &Path, path: Option<&Path>, port: u16, token: &str, window: bool) {
+    let body = json!({ "port": port, "token": token, "window": window }).to_string();
+    let mut targets: Vec<PathBuf> = vec![user.join(".heng/settings.ready")];
+    if let Some(p) = path {
+        targets.push(p.to_path_buf());
+    }
+    for p in targets {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, &body).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// 没有窗口时保活：30 分钟无人访问就退出
+fn serve_loop(server: &http::Server) {
+    loop {
+        std::thread::sleep(Duration::from_secs(20));
+        if server.idle_secs() > 30 * 60 {
+            return;
+        }
+    }
+}
+
 fn touch_reload(user: &Path) {
     let dir = user.join(".heng");
     let _ = std::fs::create_dir_all(&dir);
@@ -647,6 +778,7 @@ fn open_dir(dir: &Path) {
 #[cfg(target_os = "linux")]
 fn cleanup(user: &Path) {
     remove_socket(user);
+    let _ = std::fs::remove_file(user.join(".heng/settings.ready"));
     let mut p = std::env::temp_dir();
     p.push(format!("heng-settings-{}.html", std::process::id()));
     let _ = std::fs::remove_file(p);
@@ -655,6 +787,8 @@ fn cleanup(user: &Path) {
 #[cfg(not(target_os = "linux"))]
 fn cleanup(user: &Path) {
     remove_socket(user);
+    // 就绪文件代表「窗口/接口还活着」：退出时删掉，否则外壳会把旧文件当成窗口已开
+    let _ = std::fs::remove_file(user.join(".heng/settings.ready"));
 }
 
 fn remove_socket(user: &Path) {

@@ -20,8 +20,22 @@ let seq = 0;
 const pending = new Map();
 
 function ipc(cmd, args) {
+  const id = ++seq;
+  if (window.__hengHttp) {
+    // 浏览器模式：没有 window.ipc，走本机 HTTP（同一套 {id,cmd,args} 协议）
+    return fetch("/api", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Heng-Token": window.__hengToken || "",
+      },
+      body: JSON.stringify({ id, cmd, args: args || null }),
+    })
+      .then((r) => r.json())
+      .then((j) => (j && j.payload) || { ok: false, error: "bad reply" })
+      .catch(() => ({ ok: false, error: "本地接口不可用" }));
+  }
   return new Promise((resolve) => {
-    const id = ++seq;
     pending.set(id, resolve);
     window.ipc.postMessage(JSON.stringify({ id, cmd, args: args || null }));
   });
@@ -426,7 +440,23 @@ function pageDict() {
 
 function pageService() {
   head("服务 · 运维动作");
-  document.getElementById("rows").innerHTML = "";
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  // 设置窗口的打开方式：默认自有窗口，窗口起不来时无论开关都会退回浏览器
+  const browser = (S && S.openMode) === "browser";
+  rows.appendChild(row("设置打开方式", browser
+    ? "在浏览器标签页里打开（窗口起不来时的备选）"
+    : "自有窗口（打不开时自动改用浏览器）", {
+    pill: browser,
+    onPill: async () => {
+      const mode = browser ? "window" : "browser";
+      const r = await ipc("shell.setOpenMode", { mode });
+      if (!r.ok) return setToast("切换失败：" + r.error, true);
+      if (S) S.openMode = mode;
+      setToast(mode === "browser" ? "下次打开设置会用浏览器" : "下次打开设置会用窗口", false);
+      pageService();
+    },
+  }));
   actions([
     { text: "重新部署", onClick: () => svc("redeploy", "已请求重新部署") },
     { text: "备份用户词典", onClick: () => svc("backup", "已请求备份") },

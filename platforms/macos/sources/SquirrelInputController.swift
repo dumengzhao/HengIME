@@ -789,25 +789,134 @@ final class SquirrelInputController: IMKInputController {
     openSettingsPage(nil)
   }
 
-  /// 打开 HTML 设置助手；page 为 nil = 默认页，否则落到指定页（如 "about"）。
-  /// 找不到助手就退回 Slint 内置设置（Linux/Windows 目前只有那套）。
+  /// 打开设置：默认自有窗口；窗口起不来（或开关选了浏览器）就开浏览器。
+  /// 不再有 Slint 原生页兜底。
   private func openSettingsPage(_ page: String?) {
-    let fallback = page == "about" ? SettingsPage.about : SettingsPage.service
-    if let helper = Self.settingsHelperURL() {
-      let cfg = NSWorkspace.OpenConfiguration()
-      var args = [
-        "--user", SquirrelApp.userDir.path,
-        "--shared", Bundle.main.sharedSupportPath ?? "",
-      ]
-      if let page { args += ["--page", page] }
-      cfg.arguments = args
-      cfg.activates = true
-      NSWorkspace.shared.openApplication(at: helper, configuration: cfg) { _, err in
-        if err != nil { _ = heng_settings_show(fallback.rawValue) }
-      }
+    guard let helper = Self.settingsHelperURL() else {
+      HengWindowRenderer.log("SETTINGS helper missing")
+      Self.openFallbackPage(reason: "找不到设置助手 HengSettings.app")
       return
     }
-    _ = heng_settings_show(fallback.rawValue)
+    let mode = Self.openMode()
+    let ready = Self.readyURL()
+    let stamp = Date()
+    var args = [
+      "--user", SquirrelApp.userDir.path,
+      "--shared", Bundle.main.sharedSupportPath ?? "",
+      "--ready-file", ready.path,
+    ]
+    if let page { args += ["--page", page] }
+    if mode == "browser" { args += ["--serve"] }
+
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.arguments = args
+    cfg.activates = true
+    NSWorkspace.shared.openApplication(at: helper, configuration: cfg) { _, err in
+      if let err {
+        HengWindowRenderer.log("SETTINGS launch failed: \(err.localizedDescription)")
+        Self.openFallbackPage(reason: "设置助手启动失败：\(err.localizedDescription)")
+        return
+      }
+      if mode == "browser" {
+        Self.waitForNewReady(ready, since: stamp, tries: 30) { info in
+          if let info { Self.openInBrowser(info, page: page) }
+          else { Self.openFallbackPage(reason: "设置助手没有写出就绪信息") }
+        }
+        return
+      }
+      Self.waitForWindow(ready, helper: helper, tries: 40) { info in
+        if let info, info.window { return }   // 窗口已经出来了
+        if let info { Self.openInBrowser(info, page: page) }
+        else { Self.openFallbackPage(reason: "设置窗口没能打开") }
+      }
+    }
+  }
+
+  // MARK: - 设置：打开方式与就绪文件
+
+  private struct ReadyInfo {
+    let port: Int
+    let token: String
+    let window: Bool
+  }
+
+  /// 与设置助手约定的固定位置：user/.heng/settings.ready
+  private static func readyURL() -> URL {
+    SquirrelApp.userDir.appendingPathComponent(".heng/settings.ready")
+  }
+
+  /// 打开方式开关（设置 → 服务 里切换）；默认窗口
+  private static func openMode() -> String {
+    let p = SquirrelApp.userDir.appendingPathComponent(".heng/open_mode")
+    let s = (try? String(contentsOf: p, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return s == "browser" ? "browser" : "window"
+  }
+
+  private static func readReady() -> ReadyInfo? {
+    guard let data = try? Data(contentsOf: readyURL()),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let port = obj["port"] as? Int, port > 0,
+          let token = obj["token"] as? String, !token.isEmpty else { return nil }
+    return ReadyInfo(port: port, token: token, window: (obj["window"] as? Bool) ?? false)
+  }
+
+  /// 浏览器模式：等新的一份就绪信息（文件是上一次实例留下的也算旧）
+  private static func waitForNewReady(_ url: URL, since stamp: Date, tries: Int,
+                                      _ done: @escaping (ReadyInfo?) -> Void) {
+    let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+    if let mtime, mtime >= stamp, let info = readReady() { done(info); return }
+    guard tries > 0 else { done(nil); return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+      waitForNewReady(url, since: stamp, tries: tries - 1, done)
+    }
+  }
+
+  /// 窗口模式：等 window:true。已经退出的助手留下的旧文件不能算数，
+  /// 所以还要确认进程在跑。
+  private static func waitForWindow(_ url: URL, helper: URL, tries: Int,
+                                    _ done: @escaping (ReadyInfo?) -> Void) {
+    if let info = readReady(), info.window, helperRunning(helper) { done(info); return }
+    guard tries > 0 else { done(readReady()); return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+      waitForWindow(url, helper: helper, tries: tries - 1, done)
+    }
+  }
+
+  private static func helperRunning(_ helper: URL) -> Bool {
+    let target = helper.standardizedFileURL
+    return NSWorkspace.shared.runningApplications.contains {
+      $0.bundleURL?.standardizedFileURL == target
+    }
+  }
+
+  private static func openInBrowser(_ info: ReadyInfo, page: String?) {
+    var s = "http://127.0.0.1:\(info.port)/?t=\(info.token)"
+    if let page { s += "&page=\(page)" }
+    guard let url = URL(string: s) else { return }
+    HengWindowRenderer.log("SETTINGS open browser \(s)")
+    NSWorkspace.shared.open(url)
+  }
+
+  /// 连助手都起不来时的最简兜底页（写到临时文件用默认浏览器打开）
+  private static func openFallbackPage(reason: String) {
+    let html = """
+    <!doctype html><meta charset="utf-8"><title>衡 · 设置</title>
+    <style>body{font:14px/1.7 -apple-system,"PingFang SC",sans-serif;margin:0;padding:40px;color:#1f2328;background:#f7f8fa}
+    .card{max-width:560px;margin:0 auto;background:#fff;border:1px solid #e6e8ec;border-radius:12px;padding:24px}
+    code{background:#f1f3f6;padding:1px 4px;border-radius:4px}</style>
+    <div class="card"><h2>设置没能打开</h2>
+    <p>\(reason)</p>
+    <p>可以手动检查：</p>
+    <ul>
+      <li>程序目录：<code>\(Bundle.main.bundlePath)</code></li>
+      <li>配置目录：<code>\(SquirrelApp.userDir.path)</code></li>
+    </ul>
+    <p>重新安装或重启输入法后再试。</p></div>
+    """
+    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+      .appendingPathComponent("heng-settings-fallback.html")
+    try? html.write(to: url, atomically: true, encoding: .utf8)
+    NSWorkspace.shared.open(url)
   }
 
   /// Contents/Helpers/HengSettings.app（安装脚本放进来的）
