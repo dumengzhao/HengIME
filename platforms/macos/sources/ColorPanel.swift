@@ -391,7 +391,6 @@ final class ColorView: NSView {
   private var alpha: CGFloat = 1.0
   private var recents: [NSColor] = []
   private var drag: DragTarget = .none
-  private var dragOrigin: NSPoint?
   private var flashUntil: Date?
   private var flashTimer: Timer?
 
@@ -534,20 +533,14 @@ final class ColorView: NSView {
       return
     }
     if titleRect.contains(p) {
-      // 必须用「窗口」的屏幕原点：frame 是视图在窗口里的位置（0,0），
-      // 拿它算出来的是鼠标的绝对坐标，一拖窗口就飞到屏幕左下角。
-      let origin = window?.frame.origin ?? .zero
-      dragOrigin = NSPoint(x: NSEvent.mouseLocation.x - origin.x,
-                           y: NSEvent.mouseLocation.y - origin.y)
+      // 交给 AppKit 自己拖：手算偏移在多屏/缩放/窗口刚移动过时容易错位，
+      // performDrag 内部按鼠标与窗口的真实关系走，按下即跟手。
+      window?.performDrag(with: event)
+      (window as? ColorPanel)?.clampToScreen()
     }
   }
 
   override func mouseDragged(with event: NSEvent) {
-    if let o = dragOrigin {
-      let m = NSEvent.mouseLocation
-      window?.setFrameOrigin(NSPoint(x: m.x - o.x, y: m.y - o.y))
-      return
-    }
     let p = convert(event.locationInWindow, from: nil)
     switch drag {
     case .sv: updateSV(p)
@@ -558,11 +551,6 @@ final class ColorView: NSView {
   }
 
   override func mouseUp(with event: NSEvent) {
-    if dragOrigin != nil {
-      dragOrigin = nil
-      (window as? ColorPanel)?.clampToScreen()
-      return
-    }
     drag = .none
   }
 
