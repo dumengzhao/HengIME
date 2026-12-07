@@ -173,32 +173,12 @@ final class HandwritingView: NSView {
   private let spinner = NSProgressIndicator()
   private var tracking: NSTrackingArea?
 
-  /// 手写笔光标：笔尖就是热点（鼠标坐标 = 落笔点）
+  /// 手写笔光标：SVG 图标（resources/pen-cursor.png，26pt/52px），热点在笔尖
   private static let penCursor: NSCursor = {
-    let size = NSSize(width: 26, height: 26)
-    let img = NSImage(size: size)
-    img.lockFocus()
-    let body = NSBezierPath()
-    body.move(to: NSPoint(x: 4.5, y: 7.5))
-    body.line(to: NSPoint(x: 19.5, y: 22.5))
-    body.line(to: NSPoint(x: 22.5, y: 19.5))
-    body.line(to: NSPoint(x: 7.5, y: 4.5))
-    body.close()
-    NSColor.black.setFill()
-    body.fill()
-    NSColor.white.setStroke()
-    body.lineWidth = 1
-    body.stroke()
-    let nib = NSBezierPath()
-    nib.move(to: NSPoint(x: 1.5, y: 1.5))
-    nib.line(to: NSPoint(x: 7.5, y: 4.5))
-    nib.line(to: NSPoint(x: 4.5, y: 7.5))
-    nib.close()
-    NSColor.black.setFill()
-    nib.fill()
-    img.unlockFocus()
-    // hotSpot 用左上原点：笔尖在左下 → (2, 24)
-    return NSCursor(image: img, hotSpot: NSPoint(x: 2, y: 24))
+    guard let img = NSImage(named: "pen-cursor") else { return NSCursor.crosshair }
+    img.size = NSSize(width: 26, height: 26)
+    // hotSpot 用左上原点：笔尖在图标左下角 → (0.5, 25.5)
+    return NSCursor(image: img, hotSpot: NSPoint(x: 0.5, y: 25.5))
   }()
 
   override var isFlipped: Bool { false }
