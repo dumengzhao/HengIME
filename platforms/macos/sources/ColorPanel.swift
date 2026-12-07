@@ -9,6 +9,7 @@
 //
 
 import AppKit
+import ApplicationServices
 
 private let colorPanelSize = NSSize(width: 420, height: 488)
 
@@ -37,9 +38,7 @@ final class ColorPanel: NSPanel {
     ignoresMouseEvents = false
     acceptsMouseMovedEvents = true
     contentView = colorView
-    colorView.onUse = { text in
-      SquirrelInputController.insertTextToActive(text)
-    }
+    colorView.onUse = { [weak self] text in self?.use(text) }
     colorView.onCopy = { text in
       let pb = NSPasteboard.general
       pb.clearContents()
@@ -103,6 +102,65 @@ final class ColorPanel: NSPanel {
   override func orderOut(_ sender: Any?) {
     endFieldEditing()
     super.orderOut(sender)
+  }
+
+  // MARK: - 使用（上屏）
+
+  /// 「使用」：优先走输入法会话直接上屏（快、不碰剪贴板）。
+  ///
+  /// 但面板是**非激活**的，打开时我们把焦点还给了宿主，输入法会话随之失效
+  /// （日志里 lastActive=nil）。这时没有任何会话可插，只能退回复制 + 合成 ⌘V。
+  /// 宿主 = 最后真正在打字的那个 app（没有就取当前前台，排除自己）。
+  private func use(_ text: String) {
+    if SquirrelInputController.insertTextToActive(text) {
+      colorView.showToast("已填入")
+      return
+    }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    guard AXIsProcessTrusted() else {
+      colorView.showToast("已复制（未授权辅助功能）")
+      return
+    }
+    guard let target = hostApplication() else {
+      colorView.showToast("已复制")
+      return
+    }
+    if !target.isActive { target.activate(options: [.activateIgnoringOtherApps]) }
+    waitFrontmost(target, tries: 30) { [weak self] in
+      self?.colorView.showToast("已填入")
+    }
+  }
+
+  private func hostApplication() -> NSRunningApplication? {
+    let own = ProcessInfo.processInfo.processIdentifier
+    let last = SquirrelInputController.lastClientApp
+    if !last.isEmpty, let app = NSRunningApplication.runningApplications(withBundleIdentifier: last).first,
+       app.processIdentifier != own {
+      return app
+    }
+    let front = NSWorkspace.shared.frontmostApplication
+    return front?.processIdentifier == own ? nil : front
+  }
+
+  /// 等宿主真的到前台再发 ⌘V（早了键会打进我们自己的窗口）
+  private func waitFrontmost(_ target: NSRunningApplication, tries: Int, done: @escaping () -> Void) {
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        HengWindowRenderer.log("COLOR paste cmd-v -> \(target.bundleIdentifier ?? "?")")
+        SoftKey.postShortcut(keycode: 9, flags: .maskCommand)
+        done()
+      }
+      return
+    }
+    guard tries > 0 else {
+      colorView.showToast("已复制")
+      return
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+      self?.waitFrontmost(target, tries: tries - 1, done: done)
+    }
   }
 
   // MARK: - 吸管
@@ -528,10 +586,10 @@ final class ColorView: NSView {
       if rowUseRect(i).contains(p) {
         onUse?(list[i].1)
         addRecent(currentColor)
-        showToast("已填入")
         return
       }
       if rowCopyRect(i).contains(p) {
+        HengWindowRenderer.log("COLOR click copy row=\(i) value=\(list[i].1)")
         onCopy?(list[i].1)
         addRecent(currentColor)
         showToast("已复制")
@@ -627,9 +685,10 @@ final class ColorView: NSView {
     setColor(c)
   }
 
-  private func showToast(_ text: String) {
+  func showToast(_ text: String) {
     toast = text
     needsDisplay = true
+    window?.displayIfNeeded()
     toastTimer?.invalidate()
     toastTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
       self?.toast = nil
