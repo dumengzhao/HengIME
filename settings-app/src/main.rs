@@ -115,7 +115,7 @@ fn main() -> wry::Result<()> {
     let http_dispatch: std::sync::Arc<http::Dispatch> = std::sync::Arc::new(move |cmd, args| {
         dispatch(cmd, args, &http_user, http_shared.as_deref(), None)
     });
-    let server = match http::start(http_dispatch, HTML, APP_JS) {
+    let mut server = match http::start(http_dispatch, HTML, APP_JS) {
         Ok(s) => Some(s),
         Err(e) => {
             eprintln!("[settings] 本地接口启动失败: {e}");
@@ -123,18 +123,40 @@ fn main() -> wry::Result<()> {
         }
     };
 
+    // 无窗口模式要先把 app 设成「配件」：否则程序坞里会出现一个跳动图标，
+    // 又没有窗口可点（用户看到的就是「图标一直跳、点了没反应」）。
+    let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        event_loop.set_activation_policy(if serve_only {
+            ActivationPolicy::Accessory
+        } else {
+            ActivationPolicy::Regular
+        });
+    }
+    let proxy = event_loop.create_proxy();
+
     if serve_only {
         // 无窗口：只等浏览器来取页面；30 分钟没请求就退出
-        let Some(s) = server.as_ref() else { std::process::exit(2) };
+        let Some(s) = server.take() else { std::process::exit(2) };
         write_ready(&user, ready_file.as_deref(), s.port, &s.token, false);
         println!("[settings] serve 模式 http://127.0.0.1:{}", s.port);
-        serve_loop(s);
-        cleanup(&user);
+        let idle_user = user.clone();
+        let mut next_check = Instant::now() + Duration::from_secs(20);
+        event_loop.run(move |_event, _, control_flow| {
+            *control_flow = ControlFlow::WaitUntil(next_check);
+            if Instant::now() >= next_check {
+                if s.idle_secs() > 30 * 60 {
+                    cleanup(&idle_user);
+                    *control_flow = ControlFlow::Exit;
+                } else {
+                    next_check = Instant::now() + Duration::from_secs(20);
+                }
+            }
+        });
         return Ok(());
     }
-
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
 
     // 先把端口发给外壳：窗口即使建不出来，外壳也能退回浏览器
     if let Some(s) = server.as_ref() {

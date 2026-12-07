@@ -820,7 +820,8 @@ final class SquirrelInputController: IMKInputController {
 
     let cfg = NSWorkspace.OpenConfiguration()
     cfg.arguments = args
-    cfg.activates = true
+    // 浏览器模式只是拉起一个本地接口，别把它拉到前台（会在程序坞里跳图标）
+    cfg.activates = mode != "browser"
     NSWorkspace.shared.openApplication(at: helper, configuration: cfg) { _, err in
       if let err {
         HengWindowRenderer.log("SETTINGS launch failed: \(err.localizedDescription)")
