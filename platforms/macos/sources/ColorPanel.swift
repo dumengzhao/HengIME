@@ -394,6 +394,10 @@ final class ColorView: NSView {
   private let field = ColorField()
   private let recentKey = "heng.color.recent"
 
+  /// 标题栏左侧的彩色图标与吸管图标（SVG 光栅化，见 resources/icon-color-*.png）
+  private static let titleIcon = NSImage(named: "icon-color-title")
+  private static let pickerIcon = NSImage(named: "icon-color-picker")
+
   private enum DragTarget { case none, sv, hue, alpha }
 
   private var currentColor: NSColor {
@@ -657,8 +661,7 @@ final class ColorView: NSView {
     line.line(to: NSPoint(x: r.maxX, y: r.minY))
     line.stroke()
 
-    drawIcon("paintpalette", in: NSRect(x: 12, y: r.midY - 8, width: 16, height: 16),
-             tint: NSColor.secondaryLabelColor)
+    Self.titleIcon?.draw(in: NSRect(x: 12, y: r.midY - 8, width: 16, height: 16))
     NSAttributedString(string: "颜色", attributes: [
       .font: NSFont.systemFont(ofSize: 13, weight: .medium),
       .foregroundColor: NSColor.labelColor,
@@ -671,9 +674,8 @@ final class ColorView: NSView {
     name.draw(at: NSPoint(x: (bounds.width - name.size().width) / 2,
                           y: r.midY - name.size().height / 2))
 
-    drawIcon("eyedropper", in: NSRect(x: pickRect.midX - 8, y: pickRect.midY - 8,
-                                      width: 16, height: 16),
-             tint: NSColor.secondaryLabelColor)
+    Self.pickerIcon?.draw(in: NSRect(x: pickRect.midX - 8, y: pickRect.midY - 8,
+                                    width: 16, height: 16))
 
     let c = NSPoint(x: closeRect.midX, y: closeRect.midY)
     let circle = NSBezierPath(ovalIn: NSRect(x: c.x - 9, y: c.y - 9, width: 18, height: 18))

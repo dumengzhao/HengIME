@@ -136,6 +136,8 @@
 		HENG000A00000000000000000A /* TextResultPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = HENG0009000000000000000009 /* TextResultPanel.swift */; };
 		HENG000C00000000000000000C /* HandwritingPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = HENG000B00000000000000000B /* HandwritingPanel.swift */; };
 		HENG0010000000000000000010 /* ColorPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = HENG000F00000000000000000F /* ColorPanel.swift */; };
+		HENG0012000000000000000012 /* icon-color-picker.png in Resources */ = {isa = PBXBuildFile; fileRef = HENG0011000000000000000011 /* icon-color-picker.png */; };
+		HENG0014000000000000000014 /* icon-color-title.png in Resources */ = {isa = PBXBuildFile; fileRef = HENG0013000000000000000013 /* icon-color-title.png */; };
 		B38E9B952BEAFEFD0036ABEF /* SquirrelInputController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B38E9B942BEAFEFD0036ABEF /* SquirrelInputController.swift */; };
 		B39771232BECEA150093A49B /* MacOSKeyCodes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B39771222BECEA150093A49B /* MacOSKeyCodes.swift */; };
 		B39771252BED899F0093A49B /* SquirrelConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = B39771242BED899F0093A49B /* SquirrelConfig.swift */; };
@@ -387,6 +389,8 @@
 		HENG0009000000000000000009 /* TextResultPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TextResultPanel.swift; path = sources/TextResultPanel.swift; sourceTree = "<group>"; };
 		HENG000B00000000000000000B /* HandwritingPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HandwritingPanel.swift; path = sources/HandwritingPanel.swift; sourceTree = "<group>"; };
 		HENG000F00000000000000000F /* ColorPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ColorPanel.swift; path = sources/ColorPanel.swift; sourceTree = "<group>"; };
+		HENG0011000000000000000011 /* icon-color-picker.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = "icon-color-picker.png"; path = "resources/icon-color-picker.png"; sourceTree = "<group>"; };
+		HENG0013000000000000000013 /* icon-color-title.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = "icon-color-title.png"; path = "resources/icon-color-title.png"; sourceTree = "<group>"; };
 		B38E9B942BEAFEFD0036ABEF /* SquirrelInputController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SquirrelInputController.swift; path = sources/SquirrelInputController.swift; sourceTree = "<group>"; };
 		B39771222BECEA150093A49B /* MacOSKeyCodes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MacOSKeyCodes.swift; path = sources/MacOSKeyCodes.swift; sourceTree = "<group>"; };
 		B39771242BED899F0093A49B /* SquirrelConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SquirrelConfig.swift; path = sources/SquirrelConfig.swift; sourceTree = "<group>"; };
@@ -500,6 +504,8 @@
 				44986A94184B421700B3278D /* README.md */,
 				B39771322BEEE4540093A49B /* Localizable.xcstrings */,
 				HENG000D00000000000000000D /* pen-cursor.png */,
+				HENG0011000000000000000011 /* icon-color-picker.png */,
+				HENG0013000000000000000013 /* icon-color-title.png */,
 				8D1107310486CEB800E47090 /* Info.plist */,
 				B32B80772BE7FAA200FCF3BC /* Squirrel.entitlements */,
 				B39771302BEEE4540093A49B /* InfoPlist.xcstrings */,
@@ -691,6 +697,8 @@
 				44986A95184B421700B3278D /* LICENSE.txt in Resources */,
 				B39771332BEEE4540093A49B /* Localizable.xcstrings in Resources */,
 				HENG000E00000000000000000E /* pen-cursor.png in Resources */,
+				HENG0012000000000000000012 /* icon-color-picker.png in Resources */,
+				HENG0014000000000000000014 /* icon-color-title.png in Resources */,
 				44986A96184B421700B3278D /* README.md in Resources */,
 				B3216E5C2BF438F800E292D2 /* rime.pdf in Resources */,
 			);
