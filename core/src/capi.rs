@@ -371,6 +371,12 @@ pub(crate) fn shot_text_feed(session: HengSession, keysym: c_int, mask: c_int) -
 /// 必须和 watcher 线程的 get_option / 会话遍历串行，否则 librime 会崩
 /// （实测直接调 heng_start_session 时 UI 线程与 watcher 竞争 → SIGSEGV）。
 pub(crate) fn shot_text_start() -> HengSession {
+    aux_text_start("heng-shot-text")
+}
+
+/// 自绘控件里的内嵌输入（截图文字、表情窗搜索框）共用的独立会话。
+/// app_id 只用于登记与按应用选项，不会碰宿主应用的输入状态。
+pub(crate) fn aux_text_start(app: &str) -> HengSession {
     let Ok(engine) = engine() else { return 0 };
     let _gate = crate::sync::SESSION_GATE.lock().unwrap();
     let _op = crate::global::OP_LOCK.lock().unwrap();
@@ -378,7 +384,7 @@ pub(crate) fn shot_text_start() -> HengSession {
         return 0;
     };
     let rime_id = session.into_raw();
-    let app = "heng-shot-text".to_string();
+    let app = app.to_string();
     let handle = SESSIONS.insert(rime_id, Some(app.clone()));
     crate::global::apply_session_initial_state(engine, rime_id, Some(&app));
     handle
@@ -449,6 +455,34 @@ pub extern "C" fn heng_end_session(session: HengSession) {
 
 // ---- 热路径 ----
 
+/// 截屏热键判定（不含副作用）：Ctrl+Shift+A / Ctrl+Alt+A / Ctrl+Alt+Shift+A。
+///
+/// 只认 Control 系：macOS 的 ⌘ 组合在应用菜单层就被处理，到不了输入法。
+/// keyup 不触发；带 Super 的组合放行（不抢系统键）。
+fn is_screenshot_hotkey(keysym: c_int, mask: c_int) -> bool {
+    const XK_A: c_int = 0x61;
+    const XK_A_UPPER: c_int = 0x41;
+    const RELEASE_MASK: c_int = 1 << 30;
+    const SHIFT: c_int = 1;
+    const CTRL: c_int = 4;
+    const ALT: c_int = 8;
+    const SUPER: c_int = 0x40;
+    if mask & RELEASE_MASK != 0 || (keysym != XK_A && keysym != XK_A_UPPER) {
+        return false;
+    }
+    // Ctrl 必须按、且至少再带 Shift/Alt 之一
+    mask & CTRL != 0 && mask & SUPER == 0 && mask & (SHIFT | ALT) != 0
+}
+
+/// 命中截屏热键：交给外壳（与软键盘 -6 同一条路）并吞掉按键。
+fn screenshot_hotkey(session: HengSession, keysym: c_int, mask: c_int) -> bool {
+    if !is_screenshot_hotkey(keysym, mask) {
+        return false;
+    }
+    crate::ui::ui_trigger_screenshot(session);
+    true
+}
+
 /// 处理一个按键。返回 TRUE=已处理（组合串或上屏有变化），FALSE=未处理。
 #[no_mangle]
 pub extern "C" fn heng_process_key(session: HengSession, keysym: c_int, mask: c_int) -> c_int {
@@ -468,6 +502,11 @@ pub extern "C" fn heng_process_key(session: HengSession, keysym: c_int, mask: c_
             return HENG_FALSE;
         };
         crate::global::SESSIONS.touch(session);
+        // 截屏热键要在 OP_LOCK 之前处理：外壳截屏会同步回调 UI（隐藏候选窗等），
+        // 拿着锁进去有自锁风险
+        if screenshot_hotkey(session, keysym, mask) {
+            return HENG_TRUE;
+        }
         let _guard = crate::global::OP_LOCK.lock().unwrap();
         match engine.process_key(rime_id, keysym, mask) {
             Ok(handled) => handled as c_int,
@@ -977,6 +1016,10 @@ pub extern "C" fn heng_process_key_ex(
             return HENG_FALSE;
         };
         crate::global::SESSIONS.touch(session);
+        // 截屏热键：和 heng_process_key 同一条判断，锁外触发（见那里的注释）
+        if screenshot_hotkey(session, keysym, mask) {
+            return HENG_TRUE;
+        }
         let _guard = crate::global::OP_LOCK.lock().unwrap();
         // 0. Caps Lock 开启时字母一律大写直出：不进组字流程，也就不会弹候选窗。
         //    锁定位沿用 librime/X 的 LockMask(1<<1)，外壳把 CapsLock 状态并入 mask。
@@ -1248,6 +1291,59 @@ pub extern "C" fn heng_shot_editor_key(code: c_int) -> c_int {
     })
 }
 
+/// 外壳上报工具窗屏幕位置（v17）：斗图搜索时候选窗贴着搜索框显示。
+/// win_id：3 = 符号窗，4 = 表情窗；坐标左上原点，单位与平台锚点一致
+/// （macOS 点，Windows/Linux 设备像素）。
+#[no_mangle]
+pub extern "C" fn heng_tools_set_pos(win_id: c_int, x: c_int, y: c_int) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        crate::ui::ui_tools_set_pos(win_id, x, y);
+        HENG_TRUE
+    })
+}
+
+/// 表情窗斗图搜索框是否正在接收键盘（外壳 keyEvent 据此拦截）。
+#[no_mangle]
+pub extern "C" fn heng_tools_search_active() -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if crate::ui::ui_tools_search_active() {
+            HENG_TRUE
+        } else {
+            HENG_FALSE
+        }
+    })
+}
+
+/// 把搜索框按键转给 core（keysym：ASCII / BackSpace / Return / Escape）。
+#[no_mangle]
+pub extern "C" fn heng_tools_search_key(keysym: c_int) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        crate::ui::ui_tools_search_key(keysym);
+        HENG_TRUE
+    })
+}
+
+/// 原生搜索框（macOS NSSearchField）回车提交查询串。
+#[no_mangle]
+pub extern "C" fn heng_tools_search_query(text: *const c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        let Some(s) = (unsafe { cstr_to_string(text) }) else {
+            return HENG_FALSE;
+        };
+        crate::ui::ui_tools_search_query(&s);
+        HENG_TRUE
+    })
+}
+
+/// 取消搜索框键盘态（切应用 / 窗口失焦时调用）。
+#[no_mangle]
+pub extern "C" fn heng_tools_search_cancel() -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        crate::ui::ui_tools_search_cancel();
+        HENG_TRUE
+    })
+}
+
 /// 取字请求（core → 外壳）：参数 = 选区 PNG 临时文件路径（外壳识别完调 heng_ocr_result）。
 pub type OcrHandler = extern "C" fn(ctx: *mut core::ffi::c_void, png_path: *const c_char);
 static OCR_HANDLER: std::sync::Mutex<Option<(OcrHandler, usize)>> =
@@ -1279,6 +1375,19 @@ pub(crate) fn fire_copy_text(text: &str) {
     if let Some((f, ctx)) = cb {
         if let Ok(c) = CString::new(text) {
             f(ctx as *mut core::ffi::c_void, 20, c.as_ptr());
+        }
+    }
+}
+
+/// 图片复制（action 21）：参数 = 本地图片文件路径，外壳按扩展名选 MIME。
+pub(crate) fn fire_copy_image(path: &str) {
+    let cb = match TEXT_HANDLER.lock() {
+        Ok(g) => *g,
+        Err(_) => None,
+    };
+    if let Some((f, ctx)) = cb {
+        if let Ok(c) = CString::new(path) {
+            f(ctx as *mut core::ffi::c_void, 21, c.as_ptr());
         }
     }
 }
@@ -2620,4 +2729,41 @@ fn ui_nav_key(
         }
     }
     ui_nav
+}
+
+#[cfg(test)]
+mod screenshot_hotkey_tests {
+    use super::is_screenshot_hotkey;
+
+    const A: i32 = 0x61;
+    const A_UPPER: i32 = 0x41;
+    const SHIFT: i32 = 1;
+    const CTRL: i32 = 4;
+    const ALT: i32 = 8;
+    const SUPER: i32 = 0x40;
+    const RELEASE: i32 = 1 << 30;
+
+    #[test]
+    fn three_combos_are_hotkeys() {
+        assert!(is_screenshot_hotkey(A, CTRL | SHIFT));
+        assert!(is_screenshot_hotkey(A, CTRL | ALT));
+        assert!(is_screenshot_hotkey(A, CTRL | ALT | SHIFT));
+        // Shift 下外壳可能给大写 keysym
+        assert!(is_screenshot_hotkey(A_UPPER, CTRL | SHIFT));
+    }
+
+    #[test]
+    fn plain_letters_and_other_modifiers_pass_through() {
+        assert!(!is_screenshot_hotkey(A, 0));
+        assert!(!is_screenshot_hotkey(A, SHIFT));
+        assert!(!is_screenshot_hotkey(A, CTRL)); // Ctrl+A 是应用的全选
+        assert!(!is_screenshot_hotkey(A, ALT | SHIFT));
+        assert!(!is_screenshot_hotkey(A, CTRL | SUPER)); // 不抢系统键
+    }
+
+    #[test]
+    fn keyup_and_other_keys_ignored() {
+        assert!(!is_screenshot_hotkey(A, CTRL | SHIFT | RELEASE));
+        assert!(!is_screenshot_hotkey(0x62, CTRL | SHIFT)); // b
+    }
 }

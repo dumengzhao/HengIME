@@ -22,6 +22,7 @@
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 
+#include <cctype>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <gio/gio.h>
@@ -658,9 +659,42 @@ void copy_text_to_clipboard(const std::string &text) {
     spawn_detached(argv);
 }
 
+// 图片复制：核心把原图下载到本地缓存后，把路径交过来。
+// wl-copy 按 MIME 保留 GIF 动图；没有 wl-copy 时退回 GTK 剪贴板（静态首帧）。
+void copy_image_to_clipboard(const std::string &path) {
+    std::string ext = path;
+    auto dot = ext.find_last_of('.');
+    ext = dot == std::string::npos ? std::string() : ext.substr(dot + 1);
+    for (auto &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string mime = ext == "gif" ? "image/gif"
+        : (ext == "jpg" || ext == "jpeg") ? "image/jpeg"
+        : ext == "webp" ? "image/webp"
+        : "image/png";
+    static const char *kScript =
+        "import os;os.environ['GDK_BACKEND']='x11';"
+        "import sys,gi;"
+        "gi.require_version('Gtk','3.0');"
+        "from gi.repository import Gtk,Gdk,GdkPixbuf,GLib;"
+        "Gtk.init([]);"
+        "p=GdkPixbuf.Pixbuf.new_from_file(sys.argv[1]);"
+        "c=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD);"
+        "c.set_image(p);c.store();"
+        "l=GLib.MainLoop();GLib.timeout_add_seconds(120,l.quit);l.run()";
+    std::string cmd =
+        "PATH=\"$HOME/.local/bin:$PATH\"; "
+        "if command -v wl-copy >/dev/null 2>&1; then "
+        "wl-copy --type " + mime + " < '" + path + "'; "
+        "else python3 -c \"" + std::string(kScript) + "\" '" + path + "'; fi";
+    char *const argv[] = {const_cast<char *>("sh"), const_cast<char *>("-c"),
+                          const_cast<char *>(cmd.c_str()), nullptr};
+    spawn_detached(argv);
+}
+
 void on_text_action(void *, int action, const char *text) {
     if (action == 20 && text) {
         copy_text_to_clipboard(text);
+    } else if (action == 21 && text) {
+        copy_image_to_clipboard(text);
     }
 }
 
@@ -1064,6 +1098,7 @@ HengEngine::HengEngine(Instance *instance)
         EventType::InputContextFocusOut, EventWatcherPhase::PreInputMethod,
         [](Event &) {
             heng_ui_set_active_session(0);
+            heng_tools_search_cancel();
             heng_ui_hide();
         });
     // 周期取走 UI 点击产生的提交（点击发生在引擎内部，无按键事件伴随）
@@ -1191,6 +1226,35 @@ void HengEngine::keyEvent(const InputMethodEntry &, KeyEvent &keyEvent) {
         if (code != -9) {
             std::fprintf(stderr, "[heng] shot 编辑器按键 code=%d\n", code);
             heng_shot_editor_key(code);
+        }
+        keyEvent.filterAndAccept();
+        return;
+    }
+
+    // 表情窗「斗图」搜索框：工具窗不抢焦点，键盘还在输入法这里，
+    // 由外壳把按键转给 core（ASCII / 退格 / 回车 / Esc），不再上屏给应用。
+    if (heng_tools_search_active()) {
+        if (key.isModifier()) {
+            return;
+        }
+        if (keyEvent.isRelease()) {
+            keyEvent.filterAndAccept();
+            return;
+        }
+        const auto st = key.states();
+        if (st.test(KeyState::Ctrl) || st.test(KeyState::Alt) ||
+            st.test(KeyState::Super)) {
+            return; // 组合键留给应用（复制/粘贴等）
+        }
+        const int sym = static_cast<int>(key.sym());
+        // 可打印 ASCII（含空格/数字）+ 退格/回车/Esc/Tab/Delete + 方向键
+        // 与翻页键：后面这些在组字时用于选候选，未组字时交给 rime 直接忽略。
+        const bool printable = sym >= 0x20 && sym <= 0x7e;
+        const bool editing = sym == 0xFF08 || sym == 0xFF0D || sym == 0xFF8D ||
+                             sym == 0xFF1B || sym == 0xFF09 || sym == 0xFFFF;
+        const bool nav = sym >= 0xFF50 && sym <= 0xFF57;
+        if (printable || editing || nav) {
+            heng_tools_search_key(sym);
         }
         keyEvent.filterAndAccept();
         return;

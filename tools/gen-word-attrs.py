@@ -28,6 +28,12 @@ OUT = os.path.join(ROOT, "core/src/engine/word_attrs.txt")
 
 HOT_WEIGHT = 300_000  # 与观测样本卡出来的阈值（116k 英文优先 / 501k 中文优先）
 
+# 人工覆盖：opencc 给的中文词表情有时性别不对（精灵 → 🧝‍♂️，看着就是个男的）。
+# 微信里「精灵」是 🧚‍♀️（仙女），照它来；值必须在雪碧图里（生成完会再校一遍）。
+WORD_EMOJI_OVERRIDES = {
+    "精灵": "🧚‍♀️",
+}
+
 # 微信输入法实测：ok/lol 有表情、yes 没有；只收常见口语词
 EN_KEYWORDS = {
     "ok": "👌",
@@ -155,6 +161,7 @@ def main():
     weights = load_weights()
     emoji, names = load_emoji()
     emoji = fix_emoji(emoji, names)
+    emoji.update(WORD_EMOJI_OVERRIDES)
     if not weights:
         sys.exit("找不到 cn_dicts，先跑一次部署或检查 runtime/rime-shared")
 

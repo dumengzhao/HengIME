@@ -8,6 +8,9 @@
 - 都找不到时才回落到 core 内置的 Slint 设置窗（`heng_settings_show`）。
 - 拉起参数：`--user <HENG_USER_DIR> --shared <HENG_SHARED_DIR>`，
   「关于」额外带 `--page about`。
+- 「个人中心」可配置「图片表情接口API Key」（斗图搜索）：保存到
+  `<user>/.heng/memecub.key`（0600），不写进配置文件；core 优先读
+  `MEMECUB_API_KEY` 环境变量，其次读该文件。
 
 ## 构建与安装
 

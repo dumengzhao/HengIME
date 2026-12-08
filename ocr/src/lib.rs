@@ -308,7 +308,17 @@ fn run_rec(plan: &Plan, img: &RgbImage, b: &BBox, keys: &[String]) -> TractResul
 fn run_rec_raw(
     plan: &Plan, img: &RgbImage, rect: (u32, u32, u32, u32), keys: &[String],
 ) -> TractResult<(String, f32)> {
-    let Some((data, _)) = rec_preprocess(img, rect) else { return Ok((String::new(), 0.0)); };
+    let Some((logits, steps, classes)) = rec_logits(plan, img, rect)? else {
+        return Ok((String::new(), 0.0));
+    };
+    Ok(decode_ctc(&logits, steps, classes, keys))
+}
+
+/// rec 的原始输出（[steps, classes] 展平），decode 与候选都要用。
+fn rec_logits(
+    plan: &Plan, img: &RgbImage, rect: (u32, u32, u32, u32),
+) -> TractResult<Option<(Vec<f32>, usize, usize)>> {
+    let Some((data, _)) = rec_preprocess(img, rect) else { return Ok(None); };
     let input = tract_ndarray::Array4::from_shape_vec((1, 3, REC_H, REC_W), data)?.into_tensor();
     let out = plan.run(tvec!(input.into()))?;
     let view = out[0].to_array_view::<f32>()?;
@@ -320,7 +330,284 @@ fn run_rec_raw(
             logits[t * classes + c] = view[[0, t, c]];
         }
     }
-    Ok(decode_ctc(&logits, steps, classes, keys))
+    Ok(Some((logits, steps, classes)))
+}
+
+/// 图里的墨迹包围盒（白底黑字；阈值放宽到 200，手写的细线也抓得到）。
+fn ink_bbox(img: &RgbImage) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = img.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            let v = (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3;
+            if v < 200 {
+                any = true;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if !any { return None; }
+    Some((x0, y0, x1, y1))
+}
+
+/// 四周留一点白边：rec 对贴边的字识别率明显差。
+fn pad_rect(rect: (u32, u32, u32, u32), w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let (x0, y0, x1, y1) = rect;
+    let pad_x = ((x1 - x0) as f32 * 0.06).max(2.0) as u32;
+    let pad_y = ((y1 - y0) as f32 * 0.06).max(2.0) as u32;
+    (x0.saturating_sub(pad_x), y0.saturating_sub(pad_y),
+     (x1 + pad_x).min(w), (y1 + pad_y).min(h))
+}
+
+/// 单字/单行的 top-k 候选。
+///
+/// rec 是 CTC 行模型，本来只给一串字。这里把「非空白帧」的输出按时间平均，
+/// 再取概率最高的 k 类当候选 —— 手写板要的是「一个字 + 几个备选」。
+fn rec_candidates(
+    logits: &[f32], steps: usize, classes: usize, keys: &[String], k: usize,
+) -> Vec<(String, f32)> {
+    let row = |t: usize| &logits[t * classes..(t + 1) * classes];
+    let argmax = |r: &[f32]| -> usize {
+        let mut best = 0usize;
+        let mut bv = f32::NEG_INFINITY;
+        for (c, v) in r.iter().enumerate() {
+            if *v > bv { bv = *v; best = c; }
+        }
+        best
+    };
+    // 模型有的版本输出 logits、有的直接输出 softmax 概率，统一成概率
+    let to_prob = |r: &[f32]| -> Vec<f32> {
+        let max = r.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        if max <= 1.0 && r.iter().all(|v| *v >= 0.0) {
+            r.to_vec()
+        } else {
+            let mut e: Vec<f32> = r.iter().map(|v| (v - max).exp()).collect();
+            let s: f32 = e.iter().sum::<f32>().max(1e-6);
+            for v in e.iter_mut() { *v /= s; }
+            e
+        }
+    };
+
+    let mut sum = vec![0f32; classes];
+    let mut n = 0usize;
+    for t in 0..steps {
+        let r = row(t);
+        if argmax(r) == 0 { continue; } // 0 = CTC blank
+        let p = to_prob(r);
+        for c in 0..classes { sum[c] += p[c]; }
+        n += 1;
+    }
+    if n == 0 {
+        // 整行都是 blank（几乎不可能）：退回所有帧平均，至少给点东西
+        for t in 0..steps {
+            let p = to_prob(row(t));
+            for c in 0..classes { sum[c] += p[c]; }
+            n += 1;
+        }
+    }
+    let n = n.max(1) as f32;
+    let mut order: Vec<usize> = (1..classes).collect();
+    order.sort_by(|a, b| (sum[*b] / n).partial_cmp(&(sum[*a] / n)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<(String, f32)> = Vec::new();
+    for c in order.into_iter().take(k.max(1) * 2) {
+        let text = if c <= keys.len() {
+            keys[c - 1].clone()
+        } else if c == keys.len() + 1 {
+            " ".to_string()
+        } else {
+            continue;
+        };
+        if text.trim().is_empty() { continue; }
+        if out.iter().any(|(t, _)| *t == text) { continue; }
+        out.push((text, sum[c] / n));
+        if out.len() >= k { break; }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- 手写（HCCR）
+//
+// 与上面的 OCR 完全是两套：手写用 MobileNetV2 单字分类（3755 类，输入 1×64×64
+// 灰度、白底黑字、笔画归一化到 56 居中），比「印刷体 CTC 行识别」准得多。
+// 模型来自 Ismantic/Handwritten（Apache-2.0，CASIA-HWDB1.1 训练，top-1 95.5%）。
+
+struct Hw {
+    plan: Plan,
+    /// idx → 字（charset.json 的 char_to_idx 反转）
+    chars: Vec<String>,
+}
+
+static HW: OnceLock<Mutex<Option<Hw>>> = OnceLock::new();
+
+fn hw_slot() -> &'static Mutex<Option<Hw>> {
+    HW.get_or_init(|| Mutex::new(None))
+}
+
+/// 加载手写模型（hw.onnx）与字符表（charset.json）。
+#[no_mangle]
+pub extern "C" fn heng_ocr_hw_load(
+    model_path: *const c_char,
+    charset_path: *const c_char,
+) -> c_int {
+    let (Some(model), Some(charset)) = (cstr(model_path), cstr(charset_path)) else {
+        set_error("手写模型路径为空");
+        return -1;
+    };
+    let r = (|| -> Result<Hw, String> {
+        let plan = load_plan(&model, [1, 1, 64, 64]).map_err(|e| format!("hw: {e}"))?;
+        let text = std::fs::read_to_string(&charset).map_err(|e| format!("charset: {e}"))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("charset json: {e}"))?;
+        let map = v
+            .get("char_to_idx")
+            .and_then(|m| m.as_object())
+            .ok_or("charset: 缺 char_to_idx")?;
+        let mut chars = vec![String::new(); map.len()];
+        for (ch, idx) in map {
+            if let Some(i) = idx.as_u64() {
+                if (i as usize) < chars.len() {
+                    chars[i as usize] = ch.clone();
+                }
+            }
+        }
+        Ok(Hw { plan, chars })
+    })();
+    match r {
+        Ok(hw) => {
+            if let Ok(mut g) = hw_slot().lock() { *g = Some(hw); }
+            0
+        }
+        Err(e) => { set_error(e); -1 }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn heng_ocr_hw_ready() -> c_int {
+    match hw_slot().lock() {
+        Ok(g) if g.is_some() => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn heng_ocr_hw_unload() {
+    if let Ok(mut g) = hw_slot().lock() { *g = None; }
+}
+
+/// 手写归一化（照抄上游 normalize.py）：阈值找笔画包围盒 → 长边缩到 56 →
+/// 居中放进 64×64 白底 → 反相成前景=1。
+fn hw_preprocess(img: &RgbImage) -> Option<Vec<f32>> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 { return None; }
+    let mut gray = image::GrayImage::new(w, h);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            let v = ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8;
+            gray.put_pixel(x, y, image::Luma([v]));
+            if v < 220 {
+                any = true;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if !any { return None; }
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let scale = 56.0 / cw.max(ch) as f32;
+    let nw = ((cw as f32 * scale).round() as u32).max(1).min(56);
+    let nh = ((ch as f32 * scale).round() as u32).max(1).min(56);
+    let crop = image::imageops::crop_imm(&gray, x0, y0, cw, ch).to_image();
+    let resized = image::imageops::resize(&crop, nw, nh, FilterType::Triangle);
+    let mut canvas = image::GrayImage::from_pixel(64, 64, image::Luma([255u8]));
+    let ox = ((64 - nw) / 2) as i64;
+    let oy = ((64 - nh) / 2) as i64;
+    image::imageops::overlay(&mut canvas, &resized, ox, oy);
+    let mut data = vec![0f32; 64 * 64];
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let v = canvas.get_pixel(x, y)[0];
+            data[(y * 64 + x) as usize] = (255.0 - v as f32) / 255.0;
+        }
+    }
+    Some(data)
+}
+
+/// 手写识别：PNG 字节 → {"cands":[{"t":"十","p":0.71},…]}（top-5）。
+#[no_mangle]
+pub extern "C" fn heng_ocr_hw_recognize(data: *const u8, len: usize) -> *mut c_char {
+    if data.is_null() || len == 0 {
+        set_error("空输入");
+        return std::ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let img = match image::load_from_memory(bytes) {
+        Ok(i) => i.to_rgb8(),
+        Err(e) => { set_error(format!("decode: {e}")); return std::ptr::null_mut(); }
+    };
+    let mut guard = match hw_slot().lock() { Ok(g) => g, Err(_) => return std::ptr::null_mut() };
+    let Some(hw) = guard.as_mut() else {
+        set_error("手写模型未加载");
+        return std::ptr::null_mut();
+    };
+    let Some(px) = hw_preprocess(&img) else {
+        set_error("没有笔迹");
+        return std::ptr::null_mut();
+    };
+    let input = match tract_ndarray::Array4::from_shape_vec((1, 1, 64, 64), px) {
+        Ok(a) => a.into_tensor(),
+        Err(e) => { set_error(format!("input: {e}")); return std::ptr::null_mut(); }
+    };
+    let out = match hw.plan.run(tvec!(input.into())) {
+        Ok(o) => o,
+        Err(e) => { set_error(format!("hw run: {e}")); return std::ptr::null_mut(); }
+    };
+    let view = match out[0].to_array_view::<f32>() {
+        Ok(v) => v,
+        Err(e) => { set_error(format!("output: {e}")); return std::ptr::null_mut(); }
+    };
+    let classes = view.shape()[1];
+    let mut probs = vec![0f32; classes];
+    let mut max = f32::NEG_INFINITY;
+    for c in 0..classes {
+        let v = view[[0, c]];
+        probs[c] = v;
+        if v > max { max = v; }
+    }
+    let mut sum = 0f32;
+    for p in probs.iter_mut() {
+        *p = (*p - max).exp();
+        sum += *p;
+    }
+    if sum > 0.0 { for p in probs.iter_mut() { *p /= sum; } }
+
+    let mut order: Vec<usize> = (0..classes).collect();
+    order.sort_by(|a, b| probs[*b].partial_cmp(&probs[*a]).unwrap_or(std::cmp::Ordering::Equal));
+    let cands: Vec<serde_json::Value> = order
+        .into_iter()
+        .take(15)
+        .filter(|c| !hw.chars.get(*c).map(|s| s.is_empty()).unwrap_or(true))
+        .map(|c| {
+            serde_json::json!({
+                "t": hw.chars[c],
+                "p": (probs[c] * 1000.0).round() / 1000.0,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({ "cands": cands });
+    match CString::new(payload.to_string()) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 // ---------------------------------------------------------------- C ABI
@@ -418,6 +705,62 @@ pub extern "C" fn heng_ocr_recognize(data: *const u8, len: usize) -> *mut c_char
         "width": img.width(),
         "height": img.height(),
         "lines": lines,
+    });
+    match CString::new(payload.to_string()) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// 手写板：整图当一个字/一行识别，**跳过检测**。
+///
+/// 检测（DBNet）是按「文本行」训练的，单字会被拆成部件（警→誉、是→旦、
+/// 龘→龍龍）。画板的字在哪儿本来就知道，直接喂 rec 才准。
+/// 返回 JSON：{"text":"我","conf":0.98,"cands":[{"t":"我","p":0.97},…]}
+#[no_mangle]
+pub extern "C" fn heng_ocr_recognize_line(data: *const u8, len: usize) -> *mut c_char {
+    if data.is_null() || len == 0 {
+        set_error("空输入");
+        return std::ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let img = match image::load_from_memory(bytes) {
+        Ok(i) => i.to_rgb8(),
+        Err(e) => { set_error(format!("decode: {e}")); return std::ptr::null_mut(); }
+    };
+
+    let mut guard = match slot().lock() { Ok(g) => g, Err(_) => return std::ptr::null_mut() };
+    let Some(ocr) = guard.as_mut() else {
+        set_error("模型未加载");
+        return std::ptr::null_mut();
+    };
+
+    let (w, h) = img.dimensions();
+    let rect = ink_bbox(&img).map(|r| pad_rect(r, w, h)).unwrap_or((0, 0, w, h));
+    let logits = match rec_logits(&ocr.rec, &img, rect) {
+        Ok(Some(v)) => v,
+        Ok(None) => { set_error("空区域"); return std::ptr::null_mut(); }
+        Err(e) => { set_error(format!("rec run: {e}")); return std::ptr::null_mut(); }
+    };
+    let (logits, steps, classes) = logits;
+
+    let (text, conf) = decode_ctc(&logits, steps, classes, &ocr.keys);
+    // 候选只对「一个字」有意义：CTC 行模型识别出多个字时（复杂字被拆开、
+    // 或者真写了两个字），按时间平均的类别分布已经混在一起，给出来全是噪音。
+    let cands = if text.chars().count() == 1 {
+        rec_candidates(&logits, steps, classes, &ocr.keys, 5)
+    } else if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![(text.clone(), conf)]
+    };
+    let payload = serde_json::json!({
+        "text": text,
+        "conf": (conf * 1000.0).round() / 1000.0,
+        "cands": cands.iter().map(|(t, p)| serde_json::json!({
+            "t": t,
+            "p": (p * 1000.0).round() / 1000.0,
+        })).collect::<Vec<_>>(),
     });
     match CString::new(payload.to_string()) {
         Ok(s) => s.into_raw(),

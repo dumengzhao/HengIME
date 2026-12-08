@@ -510,6 +510,33 @@ function pageProfile() {
     },
   }));
 
+  // 斗图搜索 API Key：单独存 .heng/memecub.key，不进配置文件
+  {
+    const wrap = el("div", "apikey");
+    const inp = el("input");
+    inp.type = "password";
+    inp.placeholder = "mb_...";
+    inp.spellcheck = false;
+    const show = el("label", "apikey-show");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.onchange = () => { inp.type = cb.checked ? "text" : "password"; };
+    show.appendChild(cb);
+    show.appendChild(document.createTextNode("显示"));
+    const save = el("button", "", "保存");
+    save.onclick = async () => {
+      const r = await ipc("meme.key.set", { key: inp.value.trim() });
+      setToast(r.ok ? "API Key 已保存" : "保存失败：" + r.error, !r.ok);
+    };
+    wrap.appendChild(inp);
+    wrap.appendChild(show);
+    wrap.appendChild(save);
+    rows.appendChild(row("图片表情接口API Key", "", { extra: wrap }));
+    ipc("meme.key.get").then((r) => {
+      if (r.ok) inp.value = r.data.key || "";
+    });
+  }
+
   // 快捷入口
   const packCount = (S.packs || []).length;
   rows.appendChild(row("我的词库", packCount + " 个词库 · " + ((S.phrase && S.phrase.entries) || 0) + " 条短语", {

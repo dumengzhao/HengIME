@@ -243,6 +243,16 @@ final class SquirrelInputController: IMKInputController {
   private var chordTimer: Timer?
   private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
+
+  /// 最近一次真正在打字的宿主（bundle id）。斗图「点击直接填入输入框」要按它
+  /// 把焦点还回去 —— 面板会把焦点抢过来，那时前台已经不是宿主了。
+  /// 自己的 bundle id 不算：搜索框也在我们自己的窗口里，会把宿主覆盖掉。
+  private(set) static var lastClientApp: String = ""
+  private static func noteClientApp(_ id: String) {
+    // 自己家的一律不算：搜索框在本进程，设置助手是 im.heng.inputmethod.HengSettings，
+    // 让它们占住这里会把「点图填入」的目标带到自己窗口上。
+    if !id.isEmpty, !id.hasPrefix("im.heng.inputmethod.") { lastClientApp = id }
+  }
   // 自绘候选窗（core slint 渲染，M-P4 起在 mac 上启用）：
   // 光标矩形锚点。core 无有效区域时沿用上次位置（对齐 fcitx5 端 last_x_/last_y_ 语义）。
   private var caretAnchorX: Int32 = -1
@@ -276,6 +286,7 @@ final class SquirrelInputController: IMKInputController {
       currentApp = app
       updateAppOptions()
     }
+    if let app = client?.bundleIdentifier() { Self.noteClientApp(app) }
 
     switch event.type {
     case .flagsChanged:
@@ -465,6 +476,7 @@ final class SquirrelInputController: IMKInputController {
       currentApp = app
       updateAppOptions()
     }
+    if let app = (sender as? IMKTextInput)?.bundleIdentifier() { Self.noteClientApp(app) }
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
     if keyboardLayout == "last" || keyboardLayout == "" {
       keyboardLayout = ""
@@ -723,6 +735,12 @@ final class SquirrelInputController: IMKInputController {
     let symbols = NSMenuItem(title: NSLocalizedString("Symbols", comment: "Menu item"),
                              action: #selector(openSymbols), keyEquivalent: "")
     symbols.target = self
+    let handwriting = NSMenuItem(title: NSLocalizedString("Handwriting", comment: "Menu item"),
+                                 action: #selector(toggleHandwriting), keyEquivalent: "")
+    handwriting.target = self
+    let color = NSMenuItem(title: NSLocalizedString("Color", comment: "Menu item"),
+                           action: #selector(toggleColor), keyEquivalent: "")
+    color.target = self
     let tradItem = NSMenuItem(title: NSLocalizedString("Switch to Traditional", comment: "Menu item"),
                               action: #selector(toggleTraditional), keyEquivalent: "")
     tradItem.target = self
@@ -751,6 +769,9 @@ final class SquirrelInputController: IMKInputController {
     menu.addItem(.separator())
     menu.addItem(emoji)
     menu.addItem(symbols)
+    menu.addItem(handwriting)
+    menu.addItem(.separator())
+    menu.addItem(color)
     menu.addItem(.separator())
     menu.addItem(tradItem)
     menu.addItem(.separator())
@@ -802,6 +823,73 @@ final class SquirrelInputController: IMKInputController {
 
   @objc func openSymbols() {
     _ = heng_symbols_show()
+  }
+
+  /// 手写板：外壳自绘（AppKit），不走 core 的面板
+  /// 颜色面板（外壳自绘，不走 core）
+  @objc func toggleColor() {
+    ColorPanel.shared.toggle()
+  }
+
+  @objc func toggleHandwriting() {
+    HandwritingPanel.shared.toggle()
+    // 从菜单打开会让我们变成前台，宿主的输入会话就断了（手写板是非激活窗口，
+    // 点它也不会抢焦点，但菜单会）。这里主动把焦点还给刚才的应用，
+    // 否则点候选时 lastActive 是 nil，字无处可上。
+    if HandwritingPanel.shared.isVisible, NSApp.isActive {
+      if #available(macOS 14.0, *) {
+        NSApp.deactivate()
+      }
+    }
+  }
+
+  /// 外壳自己产出的文本（手写板）→ 当前焦点会话上屏。
+  /// 和表情/符号一样走 commit(string:)，marked-text / 组合态清理都复用。
+  ///
+  /// 从菜单打开手写板时我们会变成前台，宿主的输入会话随之失活（lastActive=nil）。
+  /// 这时不能直接放弃：按记录把焦点还给宿主，等 activateServer 回来再上屏。
+  @discardableResult
+  static func insertTextToActive(_ text: String) -> Bool {
+    if let c = lastActive, c.client != nil, !isOwnClient(c) {
+      c.commit(string: text)
+      return true
+    }
+    if let c = lastActive, isOwnClient(c) {
+      HengWindowRenderer.log("INSERT: 焦点在自家输入框，改填 \(lastClientApp)")
+    }
+    guard !lastClientApp.isEmpty,
+          let app = NSRunningApplication.runningApplications(withBundleIdentifier: lastClientApp).first,
+          app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+      HengWindowRenderer.log("INSERT skip: no host app")
+      return false
+    }
+    HengWindowRenderer.log("INSERT: activate \(lastClientApp) then commit '\(text)'")
+    app.activate(options: [.activateIgnoringOtherApps])
+    waitForClient(tries: 30) { ok in
+      guard ok, let c = lastActive, c.client != nil, !isOwnClient(c) else {
+        HengWindowRenderer.log("INSERT timeout")
+        return
+      }
+      c.commit(string: text)
+    }
+    return true
+  }
+
+  /// 会话的客户端是不是我们自己的进程（手写板/颜色面板/设置助手的输入框）。
+  /// 自己的窗口也会成为输入法客户端：在颜色面板输入框里打过字之后，
+  /// lastActive 就指向它，这时点「使用」会把颜色值填进自己的输入框。
+  private static func isOwnClient(_ c: SquirrelInputController) -> Bool {
+    guard let id = c.client?.bundleIdentifier() else { return false }
+    return id.hasPrefix("im.heng.inputmethod.")
+  }
+
+  /// 等宿主重新把输入会话交回给我们（激活是异步的）
+  private static func waitForClient(tries: Int, _ done: @escaping (Bool) -> Void) {
+    if let c = lastActive, c.client != nil, !isOwnClient(c) { done(true); return }
+    guard tries > 0 else { done(false); return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+      waitForClient(tries: tries - 1, done)
+    }
   }
 
   /// 简繁切换：翻转 rime-ice 的 traditionalization 开关（core 负责持久化）

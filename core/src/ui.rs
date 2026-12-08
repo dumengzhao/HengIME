@@ -32,6 +32,7 @@ use slint::{LogicalPosition, ModelRc, PhysicalSize, SharedString, VecModel};
 
 use crate::engine::RimeSessionId;
 use crate::global::{engine, SESSIONS, OP_LOCK};
+use crate::meme;
 use crate::settings::{
     build_bindings, parse_bindings, Settings, FULL_PRESETS, PATCH_WEASEL, PUNCT_PRESETS,
     SIMP_PRESETS,
@@ -144,6 +145,27 @@ enum UiCmd {
     PaneCommon(u8, usize),
     PaneCell(u8, usize),
     PaneScroll(u8, f32),
+    /// 表情窗底部 tab：0 表情 / 1 斗图
+    PaneTab(u8, i32),
+    /// 斗图搜索框点击（进入键盘输入态）
+    PaneSearchClick(u8),
+    /// 搜索框按键（外壳拦截后转来，参数 = keysym）
+    PaneSearchKey(u8, i32),
+    /// 原生搜索框提交的查询串（macOS NSSearchField 回车）
+    PaneSearchQuery(u8, String),
+    /// 搜索框失焦（点别处 / 鼠标离开窗口 / 切应用）
+    PaneSearchBlur(u8),
+    /// 点斗图（可见格号）
+    PaneMeme(u8, usize),
+    /// 斗图搜索结果 / 失败
+    /// 斗图一页结果：gen、条目、命中总数、错误、是否追加（翻页）
+    MemeResults(u64, Vec<crate::meme::MemeItem>, usize, Option<String>, bool),
+    /// 斗图缩略图：下标 + RGBA
+    MemeThumbs(u64, Vec<(usize, Option<(u32, u32, Vec<u8>)>)>),
+    /// 原图下载并交给外壳复制后的结果
+    MemeCopied(u64, Option<String>),
+    /// 复制提示自动消失
+    MemeCopiedClear(u64),
     /// 软键盘：显示 / 隐藏 / 按键（keysym, mask）
     VkbdShow,
     VkbdHide,
@@ -205,6 +227,18 @@ fn pass_soft_key(session: u64, ks: i32, mask: i32) {
     let _ = crate::capi::shell_handle_key(session, ks, mask);
 }
 
+/// 截屏热键（core 拦截后触发）：与软键盘「截屏」键（ks=-6）走同一条路。
+/// macOS 是自绘覆盖窗、Linux 是 xdg-desktop-portal、Windows 是同进程消息窗。
+pub fn ui_trigger_screenshot(session: u64) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = session; // Windows 走同进程消息窗，不需要会话号
+        win_backend::post_screenshot();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = crate::capi::shell_handle_key(session, -6, 0);
+}
+
 /// 上屏回调（C ABI 函数指针 + 外壳上下文），由外壳经
 /// `heng_set_commit_handler` 注册。UI 点击选词产生 commit 时**立即**回调，
 /// 不等外壳发起下一次请求。
@@ -237,6 +271,9 @@ pub const SERVICE_QUIT: i32 = 3;
 pub const SERVICE_OPEN_INSTALL: i32 = 4;
 /// 弹出文件选择器挑 .scel/.qcel（core 没有 GUI 能力，交给外壳）
 pub const SERVICE_PICK_DICT: i32 = 5;
+/// 表情窗切到 / 离开「斗图」tab：macOS 外壳据此显示/隐藏原生搜索框
+pub const SERVICE_TOOLS_MEME_ON: i32 = 8;
+pub const SERVICE_TOOLS_MEME_OFF: i32 = 9;
 
 /// ctx 以 usize 存（不透明地址）：裸指针非 Send，跨线程静态存储需此包装。
 pub static SERVICE_HANDLER: LazyLock<Mutex<Option<(ServiceHandler, usize)>>> =
@@ -462,6 +499,10 @@ pub fn ui_shot_begin(path: String) {
 /// 为什么走外壳：覆盖窗是 XWayland 的 override-redirect 窗口，合成器不给它
 /// Wayland 键盘焦点，X 侧的 grab 也收不到物理按键（XTest 能过是因为绕过了
 /// 合成器）。而 fcitx5 引擎本来就能拿到焦点应用的按键 —— 用这条路最可靠。
+/// 表情窗斗图搜索框是否正在接收键盘（外壳 keyEvent 据此拦截按键）
+static TOOLS_SEARCH_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 static SHOT_EDIT_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -472,6 +513,40 @@ pub fn ui_shot_editor_active() -> bool {
 pub fn ui_shot_editor_key(code: i32) {
     send_cmd(UiCmd::ShotEditKey(code));
 }
+
+/// 表情窗斗图搜索框是否正在接收键盘。
+pub fn ui_tools_search_active() -> bool {
+    TOOLS_SEARCH_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 外壳上报工具窗屏幕位置（左上原点）：[3]=符号窗、[4]=表情窗。
+/// 斗图搜索时候选窗以它为锚；X11 由后端在 ConfigureNotify 里更新，
+/// macOS/Windows 由外壳在 configure 之后调用这里。
+/// 单位跟平台锚点一致：macOS 点，Windows/Linux 设备像素。
+pub fn ui_tools_set_pos(win_id: i32, x: i32, y: i32) {
+    let idx = match win_id {
+        3 => 0,
+        4 => 1,
+        _ => return,
+    };
+    PANE_SCREEN_POS.lock().unwrap()[idx] = (x, y);
+}
+
+/// 外壳把搜索框的按键转给 UI（只处理 ASCII / 退格 / 回车 / Esc）。
+pub fn ui_tools_search_key(keysym: i32) {
+    send_cmd(UiCmd::PaneSearchKey(0, keysym));
+}
+
+/// macOS 原生搜索框回车：直接把查询串交给 core 发起搜索。
+pub fn ui_tools_search_query(text: &str) {
+    send_cmd(UiCmd::PaneSearchQuery(0, text.to_string()));
+}
+
+/// 失焦（切应用 / 关窗）：取消搜索框键盘态。
+pub fn ui_tools_search_cancel() {
+    send_cmd(UiCmd::PaneSearchBlur(0));
+}
+
 
 /// 取字结果：外壳识别完把 JSON（或错误文案）送回来
 pub fn ui_ocr_result(json: Option<String>, err: Option<String>) {
@@ -2747,10 +2822,32 @@ export component ToolsWindow inherits Window {
     // 悬浮含义：为空表示光标不在有含义的字符上
     in property <string> tip-text;
 
+    // ---- 表情窗底部 tab / 斗图页（符号窗 tabbed=false，全部隐藏）----
+    in property <bool> tabbed;
+    in property <int> tab-index;
+    in property <bool> meme-mode;
+    // macOS 用原生 NSSearchField 盖在搜索框位置，这里就不再画假输入框
+    in property <bool> native-search: false;
+    in property <string> search-text;
+    in property <bool> search-focus;
+    in-out property <bool> search-caret: true;
+    in property <string> meme-status;
+    // 正在拉下一页（底栏显示「加载中…」）
+    in property <bool> meme-loading;
+    // 复制图片等临时提示：显示在底栏，不遮网格
+    in property <string> meme-note;
+    in property <[[image]]> meme-rows;
+    in property <[bool]> meme-valid;
+    // 每行图片数（Rust 侧 MEME_COLS，两处必须一致）
+    in property <int> meme-cols: 6;
+
     callback cell_clicked(int);             // 网格可见格号 = r*cols + c
     callback common_clicked(int);           // 常用行第 i 格
     callback cat_clicked(int);
     callback close_clicked();
+    callback tab_clicked(int);
+    callback search_clicked();
+    callback meme_clicked(int);
     // 单元格字族：软件渲染每段文本只用一个字族、不做逐字回退，缺字形画成
     // 空白格。字族按字形是否真的存在来选，由 Rust 侧回答。
     pure callback cell_font(string) -> string;
@@ -2781,8 +2878,8 @@ export component ToolsWindow inherits Window {
         }
     }
 
-    // 常用：固定一行，不随网格滚动
-    if root.show-common: Rectangle {
+    // 常用：固定一行，不随网格滚动（斗图页没有）
+    if root.show-common && !root.meme-mode: Rectangle {
         x: 16px; y: root.common-y; width: parent.width - 32px; height: 46px;
         HorizontalLayout {
             spacing: 2px;
@@ -2840,7 +2937,7 @@ export component ToolsWindow inherits Window {
     }
 
     // 字符网格
-    if !root.empty: Rectangle {
+    if !root.empty && !root.meme-mode: Rectangle {
         x: root.grid-x; y: root.grid-y; width: root.grid-w; height: root.grid-h;
         VerticalLayout {
             spacing: 2px;
@@ -2865,9 +2962,67 @@ export component ToolsWindow inherits Window {
             }
         }
     }
-    if root.empty: Text {
+    if root.empty && !root.meme-mode: Text {
         x: root.grid-x; y: root.grid-y; width: root.grid-w; height: root.grid-h;
         text: "暂无数据"; font-size: 14px; color: #888d95;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+
+    // ===== 斗图页：顶部搜索框 + 图片网格 =====
+    if root.tabbed && root.meme-mode && !root.native-search: Rectangle {
+        x: 16px; y: 48px; width: parent.width - 32px; height: 36px;
+        border-radius: 8px;
+        background: #ffffff;
+        border-width: 1px;
+        border-color: root.search-focus ? #2164f1 : #d8dce2;
+        Text {
+            x: 12px; y: 0; width: parent.width - 24px; height: parent.height;
+            text: root.search-text == "" && !root.search-focus
+                ? "搜索斗图（拼音/英文，如 wuyu）"
+                : root.search-text + (root.search-focus && root.search-caret ? "|" : "");
+            color: root.search-text == "" && !root.search-focus ? #a6adb8 : #1f2328;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.search_clicked(); }
+        }
+    }
+
+    if root.tabbed && root.meme-mode: Rectangle {
+        // 6 列 × 4 行：6*116 + 5*6 = 726 宽，4*104 + 3*6 = 434 高
+        x: 21px; y: 92px; width: 726px; height: 434px;
+        background: transparent;
+        VerticalLayout {
+            spacing: 6px;
+            for mrow[ri] in root.meme-rows: HorizontalLayout {
+                spacing: 6px;
+                for mcell[ci] in mrow: Rectangle {
+                    width: 116px; height: 104px;
+                    border-radius: 8px;
+                    background: root.meme-valid[ri * root.meme-cols + ci]
+                        ? (mta.has-hover ? #eef2fb : #ffffff)
+                        : transparent;
+                    border-width: root.meme-valid[ri * root.meme-cols + ci] ? 1px : 0px;
+                    border-color: #e3e7ee;
+                    if root.meme-valid[ri * root.meme-cols + ci]: Image {
+                        x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px;
+                        source: mcell;
+                        image-fit: contain;
+                    }
+                    mta := TouchArea {
+                        mouse-cursor: root.meme-valid[ri * root.meme-cols + ci] ? pointer : default;
+                        clicked => { root.meme_clicked(ri * root.meme-cols + ci); }
+                    }
+                }
+            }
+        }
+    }
+    if root.tabbed && root.meme-mode && root.meme-status != "": Text {
+        x: 21px; y: 92px; width: 726px; height: 434px;
+        text: root.meme-status;
+        color: #888d95; font-size: 14px;
         horizontal-alignment: center; vertical-alignment: center;
     }
 
@@ -2882,8 +3037,8 @@ export component ToolsWindow inherits Window {
         }
     }
 
-    // 底栏：显示区间而不是页码
-    Rectangle {
+    // 底栏：符号窗沿用「区间 + 提示」
+    if !root.tabbed: Rectangle {
         x: 0; y: parent.height - 44px; width: parent.width; height: 44px;
         background: #eef0f4;
         Text {
@@ -2895,6 +3050,91 @@ export component ToolsWindow inherits Window {
             x: parent.width - 280px; y: 0; width: 264px; height: parent.height;
             text: root.tip-text != "" ? root.tip-text
                 : (root.scrollable ? "滚轮浏览" : "");
+            font-size: 12px;
+            color: root.tip-text != "" ? #1f2328 : #a6adb8;
+            horizontal-alignment: right; vertical-alignment: center;
+        }
+    }
+
+    // 表情窗底栏：底部 tab（表情 / 斗图）
+    if root.tabbed: Rectangle {
+        x: 0; y: parent.height - 44px; width: parent.width; height: 44px;
+        background: #eef0f4;
+        Text {
+            x: 16px; y: 0; width: 240px; height: parent.height;
+            text: root.range-text; font-size: 12px; color: #6b7480;
+            vertical-alignment: center;
+        }
+        // 表情 tab
+        Rectangle {
+            x: parent.width * 0.5 - 92px; y: 6px; width: 88px; height: 32px;
+            border-radius: 8px;
+            background: root.tab-index == 0 ? #ffffff : transparent;
+            border-width: root.tab-index == 0 ? 1px : 0px;
+            border-color: #d8dce2;
+            Rectangle {
+                x: 12px; y: 8px; width: 16px; height: 16px;
+                border-radius: 8px; border-width: 1.6px;
+                border-color: root.tab-index == 0 ? #1f2328 : #6b7480;
+                background: transparent;
+            }
+            Rectangle { x: 15px; y: 12px; width: 2px; height: 2px; border-radius: 1px;
+                background: root.tab-index == 0 ? #1f2328 : #6b7480; }
+            Rectangle { x: 23px; y: 12px; width: 2px; height: 2px; border-radius: 1px;
+                background: root.tab-index == 0 ? #1f2328 : #6b7480; }
+            Path {
+                viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 6;
+                x: 14px; y: 16px; width: 12px; height: 6px;
+                commands: "M 1 1 L 6 5 L 11 1";
+                stroke: root.tab-index == 0 ? #1f2328 : #6b7480;
+                stroke-width: 1.4px;
+            }
+            Text {
+                x: 34px; y: 0; width: 50px; height: 32px;
+                text: "表情"; font-size: 11px;
+                color: root.tab-index == 0 ? #1f2328 : #6b7480;
+                vertical-alignment: center;
+            }
+            TouchArea { mouse-cursor: pointer; clicked => { root.tab_clicked(0); } }
+        }
+        // 斗图 tab
+        Rectangle {
+            x: parent.width * 0.5 + 4px; y: 6px; width: 88px; height: 32px;
+            border-radius: 8px;
+            background: root.tab-index == 1 ? #ffffff : transparent;
+            border-width: root.tab-index == 1 ? 1px : 0px;
+            border-color: #d8dce2;
+            Rectangle {
+                x: 12px; y: 9px; width: 16px; height: 13px;
+                border-radius: 2px; border-width: 1.4px;
+                border-color: root.tab-index == 1 ? #1f2328 : #6b7480;
+                background: transparent;
+            }
+            Rectangle { x: 15px; y: 12px; width: 3px; height: 3px; border-radius: 1.5px;
+                background: root.tab-index == 1 ? #1f2328 : #6b7480; }
+            Path {
+                viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 6;
+                x: 14px; y: 15px; width: 12px; height: 6px;
+                commands: "M 1 5 L 4 2 L 7 4 L 10 1 L 11 3";
+                stroke: root.tab-index == 1 ? #1f2328 : #6b7480;
+                stroke-width: 1.3px;
+            }
+            Text {
+                x: 34px; y: 0; width: 50px; height: 32px;
+                text: "斗图"; font-size: 11px;
+                color: root.tab-index == 1 ? #1f2328 : #6b7480;
+                vertical-alignment: center;
+            }
+            TouchArea { mouse-cursor: pointer; clicked => { root.tab_clicked(1); } }
+        }
+        Text {
+            x: parent.width - 256px; y: 0; width: 240px; height: parent.height;
+            text: root.tip-text != "" ? root.tip-text
+                : (root.meme-mode
+                    ? (root.meme-loading ? "加载中…"
+                        : (root.meme-note != "" ? root.meme-note
+                            : "滚到底加载更多 · 点击复制图片"))
+                    : "滚轮浏览");
             font-size: 12px;
             color: root.tip-text != "" ? #1f2328 : #a6adb8;
             horizontal-alignment: right; vertical-alignment: center;
@@ -4578,6 +4818,11 @@ mod x11_backend {
                             if let Some((sx, sy, wx, wy)) = drag {
                                 let nx = wx + (m.root_x as i32 - sx);
                                 let ny = wy + (m.root_y as i32 - sy);
+                                // 工具窗拖动：同步候选窗用的屏幕位置（tag 4 = 表情窗）
+                                if tag == 3 || tag == 4 {
+                                    super::PANE_SCREEN_POS.lock().unwrap()
+                                        [if tag == 4 { 1 } else { 0 }] = (nx, ny);
+                                }
                                 let aux = ConfigureWindowAux::new().x(nx).y(ny);
                                 let _ = self.conn.configure_window(win.unwrap_or(self.win), &aux);
                                 self.conn.flush().ok();
@@ -4759,6 +5004,8 @@ mod x11_backend {
             }
             if win == 3 || win == 4 {
                 let emoji = win == 4;
+                // 记下窗口当前位置：搜索框候选窗按它换算绝对坐标（拖动后也会更新）
+                super::PANE_SCREEN_POS.lock().unwrap()[if emoji { 1 } else { 0 }] = (x, y);
                 let win_id = self.ensure_pane(emoji);
                 let (cw, ch) = if emoji {
                     (super::PANE_EMOJI.win_w, super::PANE_EMOJI.win_h)
@@ -6587,6 +6834,12 @@ thread_local! {
 /// 漂移的估算系数表（估算偏窄 = slint elide = 全员省略号事故）。
 /// 探针未登记（UI 线程外/启动早期）时退回估算表。
 fn measure_w(text: &str, font: i32) -> i32 {
+    measure_w_weight(text, font, 800)
+}
+
+/// 同 measure_w，但可指定字重：候选格按最粗量，搜索框等普通正文按 400 量，
+/// 否则粗体宽度会把插入点算偏。
+fn measure_w_weight(text: &str, font: i32, weight: i32) -> i32 {
     if text.is_empty() {
         return 0;
     }
@@ -6595,6 +6848,7 @@ fn measure_w(text: &str, font: i32) -> i32 {
         if let Some(ui) = p.borrow().as_ref() {
             ui.set_probe_text(text.into());
             ui.set_probe_font(font);
+            ui.set_probe_weight(weight);
             ui.get_probe_width().ceil() as i32 + 1
         } else {
             estimate_w(text)
@@ -6628,24 +6882,6 @@ fn ensure_emoji_sheet(dir: Option<&std::path::Path>) {
     if let Some(sheet) = crate::tools_data::load_emoji_sheet(d) {
         EMOJI_SHEET.with(|s| *s.borrow_mut() = Some(std::rc::Rc::new(sheet)));
     }
-}
-
-/// 纯表情文本（单个表情基字符 + 可选变体选择符/ZWJ/肤色）
-fn is_emoji_text(t: &str) -> bool {
-    let mut it = t.chars();
-    let Some(c) = it.next() else { return false };
-    let u = c as u32;
-    let base = (0x1F000..=0x1FAFF).contains(&u)
-        || (0x2600..=0x27BF).contains(&u)
-        || (0x2B00..=0x2BFF).contains(&u)
-        || u == 0x2764;
-    if !base {
-        return false;
-    }
-    it.all(|c| {
-        let u = c as u32;
-        (0xFE00..=0xFE0F).contains(&u) || u == 0x200D || (0x1F3FB..=0x1F3FF).contains(&u)
-    })
 }
 
 /// 取 emoji 贴图（按需裁剪并缓存）
@@ -6713,8 +6949,11 @@ fn build_flow_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
     let mut num = 0i32;
     for (i, t) in all.iter().enumerate() {
         let disp = t.clone();
+        // 是否表情以雪碧图为准：ZWJ 组合（🧝‍♂️ 这类）用字符范围判断会漏，
+        // 漏了就走 Text 渲染，Slint 画不出彩色 emoji → 候选格一片空白
+        let emoji_img = emoji_image_for(&disp);
         // 表情走贴图，宽度固定，不用文字实测（Slint 量不到 emoji 字形）
-        let text_w = if is_emoji_text(&disp) {
+        let text_w = if emoji_img.is_some() {
             lay_px(20.0)
         } else {
             measure_w(&disp, font)
@@ -6751,14 +6990,9 @@ fn build_flow_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
         if y > lay_flow_top() + FLOW_MAX_ROWS * lay_row_h() {
             break; // 行数封顶，超出部分后续做滚动
         }
-        let (cell_text, cell_img, cell_has_img) = if is_emoji_text(&disp) {
-            match emoji_image_for(&disp) {
-                Some(img) => (String::new(), img, true),
-                // 雪碧图缺失：退回文字（可能显示成方块，但至少不是空白格）
-                None => (disp.clone(), slint::Image::default(), false),
-            }
-        } else {
-            (disp, slint::Image::default(), false)
+        let (cell_text, cell_img, cell_has_img) = match emoji_img {
+            Some(img) => (String::new(), img, true),
+            None => (disp, slint::Image::default(), false),
         };
         cells.push(CandCell {
             num: SharedString::from(num_str),
@@ -6821,14 +7055,9 @@ fn build_grid_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32) {
             cap -= 1;
             disp = mid_ellipsis(t, cap);
         }
-        let (cell_text, cell_img, cell_has_img) = if is_emoji_text(&disp) {
-            match emoji_image_for(&disp) {
-                Some(img) => (String::new(), img, true),
-                // 雪碧图缺失：退回文字（可能显示成方块，但至少不是空白格）
-                None => (disp.clone(), slint::Image::default(), false),
-            }
-        } else {
-            (disp, slint::Image::default(), false)
+        let (cell_text, cell_img, cell_has_img) = match emoji_image_for(&disp) {
+            Some(img) => (String::new(), img, true),
+            None => (disp, slint::Image::default(), false),
         };
         cells.push(CandCell {
             nw,
@@ -7122,18 +7351,20 @@ struct PaneCfg {
 pub const VKBD_WIN_W: f32 = 1028.0;
 pub const VKBD_WIN_H: f32 = 344.0;
 
-/// 表情窗：16 列 × 6 行，无分类栏，常用行与网格同宽
+/// 表情窗：16 列，无分类栏，常用行与网格同宽。
+/// Linux/macOS 加高到 580 是为了斗图页（6 列 × 4 行），表情页顺手多显示 3 行；
+/// Windows 没有斗图 tab，保持原来的 432 × 6 行。
 const PANE_EMOJI: PaneCfg = PaneCfg {
     kind: PaneKind::Emoji,
     cols: 16,
-    rows: 6,
+    rows: if cfg!(any(target_os = "linux", target_os = "macos")) { 9 } else { 6 },
     win_id: 4,
     win_w: 768.0,
-    win_h: 432.0,
+    win_h: if cfg!(any(target_os = "linux", target_os = "macos")) { 580.0 } else { 432.0 },
     grid_x: 25.0,
     grid_y: 100.0,
     grid_w: 718.0,
-    grid_h: 288.0,
+    grid_h: if cfg!(any(target_os = "linux", target_os = "macos")) { 432.0 } else { 288.0 },
     common_y: 48.0,
 };
 
@@ -7156,6 +7387,24 @@ const PANE_SYMBOLS: PaneCfg = PaneCfg {
 const TOOLS_ROW_PITCH: f32 = 48.0;
 /// 列宽步长（格 43 + 间距 2），两个窗口一致，所以位图贴图共用一套算法
 const TOOLS_COL_PITCH: f32 = 45.0;
+
+/// 斗图页网格：6 列 × 4 行（窗口 768×580，格子 116×104、间距 6）。
+/// Slint 侧的格子尺寸/索引基数与这里必须一致。
+const MEME_COLS: usize = 6;
+const MEME_ROWS: usize = 4;
+const MEME_CELL_H: f32 = 104.0;
+const MEME_GAP: f32 = 6.0;
+/// 滚动一步 = 一行的实际高度（格子 + 间距）
+const MEME_ROW_PITCH: f32 = MEME_CELL_H + MEME_GAP;
+/// 斗图每页条数（服务端 limit 上限 50；24 = 一屏 6×4，滚到底再取下一页）
+const MEME_PAGE: usize = 24;
+
+/// 工具窗当前屏幕位置：[0] = 符号窗(win3)，[1] = 表情窗(win4)。
+/// 顶栏拖动会直接移动窗口、不经过 PaneState，所以搜索框候选窗定位必须读
+/// 最新值。用全局锁而不是 thread_local：macOS 外壳在主线程上报位置，
+/// 搜索候选窗却在 core 的 UI 线程读，thread_local 两边不是同一份。
+static PANE_SCREEN_POS: std::sync::Mutex<[(i32, i32); 2]> =
+    std::sync::Mutex::new([(0, 0), (0, 0)]);
 
 /// 视口边界（唯一真相源）：返回 (实际首行, 总行数, 起始下标, 结束下标)。
 /// 首行按「最后一屏正好铺到底」收敛，拉到底不留整屏空白。
@@ -7657,6 +7906,40 @@ struct PaneState {
     recent: RefCell<Option<crate::tools_data::RecentStore>>,
     visible: Cell<bool>,
     positioned: Cell<bool>,
+    // ---- 表情窗底部 tab / 斗图页（符号窗不用）----
+    /// 0 = 表情，1 = 斗图
+    tab: Cell<i32>,
+    /// 当前展示的斗图（最近使用或搜索结果）
+    meme_items: RefCell<Vec<meme::MemeItem>>,
+    meme_thumbs: RefCell<Vec<Option<slint::Image>>>,
+    meme_row: Cell<usize>,
+    meme_scroll: Cell<f32>,
+    /// 搜索中 / 无结果 / 错误提示；空 = 正常显示网格
+    meme_status: RefCell<String>,
+    /// 搜索框已上屏的内容（中文/英文/数字；拼音组合串另存 search_preedit）
+    search_text: RefCell<String>,
+    search_focus: Cell<bool>,
+    /// 每次搜索/加载最近递增，旧 worker 的结果直接丢弃
+    meme_gen: Cell<u64>,
+    /// 最近使用是否已经加载过（避免每次切 tab 都读盘）
+    recent_loaded: Cell<bool>,
+    /// 当前搜索词（空 = 最近使用，不翻页）
+    meme_query: RefCell<String>,
+    /// 下一页的 offset（服务端按 offset + limit 分页）
+    meme_offset: Cell<usize>,
+    /// 命中总数（服务端 total，上限 5000）
+    meme_total: Cell<usize>,
+    /// 正在拉下一页（防重复请求）
+    meme_loading: Cell<bool>,
+    /// 复制图片等临时提示（显示在底栏，不遮图片网格）
+    meme_note: RefCell<String>,
+    /// 用户数据目录（缓存 / 最近使用 / API key 都在这里）
+    user_dir: RefCell<Option<std::path::PathBuf>>,
+    /// 搜索框的独立 rime 会话（懒创建）：拼音/中文由「衡」自己转，
+    /// 候选走标准候选窗，和截图文字工具同一套做法。
+    search_sess: Cell<u64>,
+    /// 搜索框当前的组合串（未上屏部分），和已提交内容一起内联显示
+    search_preedit: RefCell<String>,
 }
 
 impl PaneState {
@@ -7675,7 +7958,16 @@ impl PaneState {
         comp.set_grid_w(cfg.grid_w);
         comp.set_grid_h(cfg.grid_h);
         comp.set_common_y(cfg.common_y);
-        Self {
+        comp.set_tabbed(
+            cfg!(any(target_os = "linux", target_os = "macos"))
+                && matches!(cfg.kind, PaneKind::Emoji),
+        );
+        // macOS：搜索框由外壳用原生 NSSearchField 画（焦点/光标/输入法都是系统行为）
+        comp.set_native_search(cfg!(target_os = "macos") && matches!(cfg.kind, PaneKind::Emoji));
+        comp.set_tab_index(0);
+        comp.set_meme_mode(false);
+        comp.set_meme_cols(MEME_COLS as i32);
+        let s = Self {
             cfg,
             comp,
             msw,
@@ -7690,7 +7982,615 @@ impl PaneState {
             recent: RefCell::new(None),
             visible: Cell::new(false),
             positioned: Cell::new(false),
+            tab: Cell::new(0),
+            meme_items: RefCell::new(Vec::new()),
+            meme_thumbs: RefCell::new(Vec::new()),
+            meme_row: Cell::new(0),
+            meme_scroll: Cell::new(0.0),
+            meme_status: RefCell::new(String::new()),
+            search_text: RefCell::new(String::new()),
+            search_focus: Cell::new(false),
+            meme_gen: Cell::new(0),
+            recent_loaded: Cell::new(false),
+            meme_query: RefCell::new(String::new()),
+            meme_offset: Cell::new(0),
+            meme_total: Cell::new(0),
+            meme_loading: Cell::new(false),
+            meme_note: RefCell::new(String::new()),
+            user_dir: RefCell::new(None),
+            search_sess: Cell::new(0),
+            search_preedit: RefCell::new(String::new()),
+        };
+        s.sync_meme();
+        s
+    }
+
+    /// 斗图页接在 Linux 与 macOS：Linux 外壳把搜索框按键转给 core，macOS 用原生
+    /// NSSearchField（不走按键转发，回车/清空由外壳直接调 heng_tools_search_query）。
+    /// Windows 保持原来的纯表情窗，避免出现一个点不动的 tab。
+    fn is_tabbed(&self) -> bool {
+        cfg!(any(target_os = "linux", target_os = "macos"))
+            && matches!(self.cfg.kind, PaneKind::Emoji)
+    }
+
+    fn set_user_dir(&self, dir: std::path::PathBuf) {
+        *self.user_dir.borrow_mut() = Some(dir);
+    }
+
+    /// 切 tab：0 表情 / 1 斗图。切到斗图首次会读最近使用。
+    fn set_tab(&self, tab: i32) {
+        if !self.is_tabbed() {
+            return;
         }
+        let tab = tab.clamp(0, 1);
+        if self.tab.get() == tab {
+            return;
+        }
+        if tab == 0 {
+            self.set_search_focus(false);
+        }
+        // 切页时清掉上一页残留的悬浮含义（斗图页没有 emoji 网格）
+        self.comp.set_tip_text(SharedString::from(""));
+        self.tab.set(tab);
+        let _ = fire_service(if tab == 1 {
+            SERVICE_TOOLS_MEME_ON
+        } else {
+            SERVICE_TOOLS_MEME_OFF
+        });
+        if tab == 1 && !self.recent_loaded.get() && self.meme_items.borrow().is_empty() {
+            self.load_recent();
+        }
+        self.sync_meme();
+        self.msw.window().request_redraw();
+    }
+
+    /// 只刷新搜索框文字/焦点：每敲一个字母都走这里。
+    /// 不走 sync_meme —— 那会把 24 张缩略图模型重设一遍，输入明显发卡。
+    fn sync_search_text(&self) {
+        if !self.is_tabbed() {
+            return;
+        }
+        let shown = format!(
+            "{}{}",
+            self.search_text.borrow(),
+            self.search_preedit.borrow()
+        );
+        self.comp.set_search_text(shown.into());
+        self.comp.set_search_focus(self.search_focus.get());
+    }
+
+    /// 把 tab / 搜索 / 斗图模型推给 Slint。
+    fn sync_meme(&self) {
+        if !self.is_tabbed() {
+            return;
+        }
+        let meme = self.tab.get() == 1;
+        self.comp.set_tab_index(self.tab.get());
+        self.comp.set_meme_mode(meme);
+        // 已提交内容 + 组合串一起显示：拼音在输入法里，看起来就是即时输入
+        let shown = format!(
+            "{}{}",
+            self.search_text.borrow(),
+            self.search_preedit.borrow()
+        );
+        self.comp.set_search_text(shown.into());
+        self.comp.set_search_focus(self.search_focus.get());
+        self.comp
+            .set_meme_status(self.meme_status.borrow().clone().into());
+        self.comp.set_meme_loading(self.meme_loading.get());
+        self.comp
+            .set_meme_note(self.meme_note.borrow().clone().into());
+
+        let items = self.meme_items.borrow();
+        let thumbs = self.meme_thumbs.borrow();
+        let cols = MEME_COLS;
+        let rows = MEME_ROWS;
+        let (r, _total, start, end) = view_bounds(items.len(), self.meme_row.get(), cols, rows);
+        self.meme_row.set(r);
+        let mut img_rows: Vec<ModelRc<slint::Image>> = Vec::with_capacity(rows);
+        let mut valid = vec![false; cols * rows];
+        for vr in 0..rows {
+            let mut row: Vec<slint::Image> = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let idx = start + vr * cols + c;
+                let img = if idx < items.len() {
+                    thumbs.get(idx).cloned().flatten()
+                } else {
+                    None
+                };
+                valid[vr * cols + c] = img.is_some();
+                row.push(img.unwrap_or_default());
+            }
+            img_rows.push(ModelRc::new(VecModel::from(row)));
+        }
+        self.comp
+            .set_meme_rows(ModelRc::new(VecModel::from(img_rows)));
+        self.comp
+            .set_meme_valid(ModelRc::new(VecModel::from(valid)));
+        if meme {
+            let range = if items.is_empty() {
+                String::new()
+            } else {
+                format!("{}–{} / 共 {} 张", start + 1, end, items.len())
+            };
+            self.comp.set_range_text(range.into());
+            // 斗图没有共用 emoji 网格的滚动条，隐藏它避免错位
+            self.comp.set_scrollable(false);
+        }
+        self.msw.window().request_redraw();
+    }
+
+    fn set_search_focus(&self, on: bool) {
+        let want = on && self.is_tabbed() && self.tab.get() == 1;
+        if self.search_focus.get() == want {
+            return;
+        }
+        if !want {
+            // 退出前取消未上屏的组合串，否则会残留到下一次输入
+            self.search_cancel_compose();
+        }
+        self.search_focus.set(want);
+        TOOLS_SEARCH_ACTIVE.store(want, std::sync::atomic::Ordering::Relaxed);
+        self.comp.set_search_focus(want);
+        self.comp.set_search_caret(true);
+        if want {
+            // 重新聚焦时把上一轮提示清掉，避免挡住空网格
+            self.meme_status.borrow_mut().clear();
+        }
+        self.sync_meme();
+        self.msw.window().request_redraw();
+    }
+
+    /// 搜索框的独立 rime 会话（懒创建）：用「衡」自己的输入法转中文，
+    /// 与宿主会话隔离，候选走标准候选窗。
+    fn search_session(&self) -> u64 {
+        let s = self.search_sess.get();
+        if s != 0 {
+            return s;
+        }
+        let s = crate::capi::aux_text_start("heng-meme-search");
+        self.search_sess.set(s);
+        s
+    }
+
+    /// 喂一个按键给搜索会话：上屏内容并进搜索框，组合串内联显示。
+    fn search_feed(&self, sym: i32) {
+        let sess = self.search_session();
+        if sess == 0 {
+            return;
+        }
+        // 字母统一小写：拼音解析和搜索接口都不区分大小写
+        let sym = if (0x41..=0x5A).contains(&sym) {
+            sym + 0x20
+        } else {
+            sym
+        };
+        let snap = crate::capi::shot_text_feed(sess, sym, 0);
+        if let Some(c) = snap.commit {
+            self.search_text.borrow_mut().push_str(&c);
+        }
+        *self.search_preedit.borrow_mut() = snap.preedit;
+        self.sync_search_candwin();
+        self.sync_search_text();
+        self.msw.window().request_redraw();
+    }
+
+    /// 把标准候选窗定位到搜索框文字末尾（屏幕坐标，设备 px）。
+    fn sync_search_candwin(&self) {
+        if self.search_preedit.borrow().is_empty() {
+            crate::ui::ui_hide();
+            return;
+        }
+        let Some(rid) = crate::global::SESSIONS.rime_id(self.search_sess.get()) else {
+            return;
+        };
+        // 几何偏移的单位：macOS 的锚点/窗口坐标都是点（scale 已在 ui_scale 里报 2，
+        // 再乘一次会把候选窗推远）；Windows/Linux 是设备像素。
+        let s = if cfg!(target_os = "macos") { 1.0 } else { ui_scale() };
+        // 窗口可能被顶栏拖动过：位置以 X 后端的实时记录为准，不能用 show() 时的缓存
+        let idx = if self.cfg.win_id == 4 { 1 } else { 0 };
+        let (wx, wy) = { PANE_SCREEN_POS.lock().unwrap()[idx] };
+        let shown = format!(
+            "{}{}",
+            self.search_text.borrow(),
+            self.search_preedit.borrow()
+        );
+        // 搜索框逻辑几何：x=16 / y=48 / 高 36，文字左内边距 12，字号 13。
+        // 宽度必须用 Slint 探针实测（和搜索框同字体、同字号、常规字重），
+        // 不能用 text_width：那个走的是 CJK 字体，拉丁字母按全角推进，
+        // 打几个字母就把插入点算偏几十像素，候选窗看起来「飘在右边」。
+        let text_w = measure_w_weight(&shown, 13, 400) as f32;
+        let left = wx + ((16.0 + 12.0 + text_w) * s).round() as i32;
+        let bottom = wy + (84.0 * s).round() as i32;
+        let top = wy + (48.0 * s).round() as i32;
+        crate::ui::ui_sync_ex(rid, left, bottom, top);
+    }
+
+    /// 取消当前组合串（不退出搜索框）
+    fn search_cancel_compose(&self) {
+        if !self.search_preedit.borrow().is_empty() {
+            self.search_feed(0xFF1B);
+        }
+    }
+
+    /// 关窗 / 复位时结束搜索会话并收起候选窗
+    fn search_end(&self) {
+        *self.search_preedit.borrow_mut() = String::new();
+        let s = self.search_sess.replace(0);
+        if s != 0 {
+            crate::capi::shot_text_end(s);
+        }
+        crate::ui::ui_hide();
+    }
+
+    /// 点击搜索框
+    fn search_click(&self) {
+        if self.tab.get() == 1 {
+            self.set_search_focus(true);
+        }
+    }
+
+    /// 搜索框按键（外壳 keyEvent 拦截后转来）。
+    /// 可打印字符先进 rime 会话：拼音/中文由「衡」转，未组字时英文/数字/标点
+    /// 会直接上屏；组字时数字、空格、方向键用来选候选。
+    /// 原生搜索框回车提交的查询串（macOS）
+    fn search_query(&self, text: &str) {
+        *self.search_text.borrow_mut() = text.trim().to_string();
+        self.sync_search_text();
+        self.start_search();
+    }
+
+    fn search_key(&self, sym: i32) {
+        if !self.search_focus.get() {
+            return;
+        }
+        let composing = !self.search_preedit.borrow().is_empty();
+        match sym {
+            0xFF1B => {
+                if composing {
+                    self.search_feed(0xFF1B); // 先取消组字
+                } else {
+                    self.set_search_focus(false);
+                }
+            }
+            0xFF0D | 0xFF8D => {
+                if composing {
+                    self.search_feed(0xFF0D); // 提交组合串
+                }
+                if self.search_preedit.borrow().is_empty() {
+                    self.start_search();
+                }
+            }
+            0xFF08 => {
+                if composing {
+                    self.search_feed(0xFF08);
+                } else if self.search_text.borrow_mut().pop().is_some() {
+                    self.sync_search_text();
+                    self.msw.window().request_redraw();
+                }
+            }
+            0xFF09 => {} // Tab 不参与搜索
+            _ => self.search_feed(sym),
+        }
+    }
+
+    /// 发起搜索（空串 = 回到最近使用）
+    fn start_search(&self) {
+        let q = self.search_text.borrow().trim().to_lowercase();
+        let Some(user) = self.user_dir.borrow().clone() else {
+            return;
+        };
+        if q.is_empty() {
+            self.recent_loaded.set(false);
+            self.load_recent();
+            return;
+        }
+        // API Key 可选：没配也能匿名搜索（meme::search 会省略 Authorization）
+        let key = meme::api_key(&user).unwrap_or_default();
+        // 回车可能同时从 keyDown 和 didCommand 两条路进来：同一串还在搜就直接忽略
+        if self.meme_loading.get() && *self.meme_query.borrow() == q {
+            return;
+        }
+        let gen = self.meme_gen.get().wrapping_add(1);
+        self.meme_gen.set(gen);
+        *self.meme_query.borrow_mut() = q.clone();
+        self.meme_offset.set(0);
+        self.meme_total.set(0);
+        self.meme_loading.set(true);
+        self.meme_items.borrow_mut().clear();
+        self.meme_thumbs.borrow_mut().clear();
+        self.meme_row.set(0);
+        self.meme_scroll.set(0.0);
+        *self.meme_status.borrow_mut() = "搜索中…".into();
+        self.meme_note.borrow_mut().clear();
+        self.sync_meme();
+        std::thread::spawn(move || {
+            let cmd = match meme::search(&key, &q, 0, MEME_PAGE) {
+                Ok((items, total)) => UiCmd::MemeResults(gen, items, total, None, false),
+                Err(e) => UiCmd::MemeResults(gen, Vec::new(), 0, Some(e), false),
+            };
+            let _ = send_cmd(cmd);
+        });
+    }
+
+    /// 读最近使用（默认页）；空列表保持留空。
+    fn load_recent(&self) {
+        let Some(user) = self.user_dir.borrow().clone() else {
+            return;
+        };
+        let items = meme::load_recent(&user);
+        let gen = self.meme_gen.get().wrapping_add(1);
+        self.meme_gen.set(gen);
+        self.meme_query.borrow_mut().clear();
+        self.meme_offset.set(0);
+        self.meme_total.set(0);
+        self.meme_loading.set(false);
+        *self.meme_items.borrow_mut() = items.clone();
+        *self.meme_thumbs.borrow_mut() = vec![None; items.len()];
+        self.meme_row.set(0);
+        self.meme_scroll.set(0.0);
+        self.meme_status.borrow_mut().clear();
+        self.meme_note.borrow_mut().clear();
+        self.recent_loaded.set(true);
+        self.sync_meme();
+        if !items.is_empty() {
+            self.spawn_thumbs(gen, 0, items);
+        }
+    }
+
+    /// 一页结果：首页替换列表，翻页追加（按 id 去重）。
+    fn apply_results(
+        &self,
+        gen: u64,
+        items: Vec<meme::MemeItem>,
+        total: usize,
+        err: Option<String>,
+        append: bool,
+    ) {
+        if !self.visible.get() || gen != self.meme_gen.get() {
+            return;
+        }
+        self.meme_loading.set(false);
+        if append {
+            if let Some(e) = err {
+                // 翻页失败不遮住网格：保持现状，再滚一次会重试
+                crate::ui::ui_log(&format!("meme: 翻页失败 {e}"));
+                self.sync_meme();
+                return;
+            }
+            let page_len = items.len();
+            if page_len == 0 {
+                // 服务端没货了：总数收到当前偏移，停止继续翻页
+                self.meme_total.set(self.meme_offset.get());
+                self.sync_meme();
+                return;
+            }
+            let old_len = self.meme_items.borrow().len();
+            let mut added = Vec::new();
+            {
+                let mut list = self.meme_items.borrow_mut();
+                let mut seen: std::collections::HashSet<String> =
+                    list.iter().map(|x| x.id.clone()).collect();
+                for it in items {
+                    if seen.insert(it.id.clone()) {
+                        list.push(it.clone());
+                        added.push(it);
+                    }
+                }
+            }
+            let new_len = self.meme_items.borrow().len();
+            self.meme_thumbs.borrow_mut().resize(new_len, None);
+            // offset 按服务端返回条数推进（去重不影响翻页位置）
+            self.meme_offset.set(self.meme_offset.get() + page_len);
+            self.meme_total.set(total.max(self.meme_offset.get()));
+            self.sync_meme();
+            if !added.is_empty() {
+                self.spawn_thumbs(gen, old_len, added);
+            }
+            return;
+        }
+        let status = match err {
+            Some(e) => format!("搜索失败：{e}"),
+            None if items.is_empty() => "没有找到相关斗图".to_string(),
+            None => String::new(),
+        };
+        let len = items.len();
+        *self.meme_items.borrow_mut() = items.clone();
+        *self.meme_thumbs.borrow_mut() = vec![None; len];
+        self.meme_row.set(0);
+        self.meme_scroll.set(0.0);
+        self.meme_offset.set(len);
+        self.meme_total.set(total.max(len));
+        *self.meme_status.borrow_mut() = status;
+        self.sync_meme();
+        if !items.is_empty() {
+            self.spawn_thumbs(gen, 0, items);
+        }
+    }
+
+    /// 滚到底继续往下：拉下一页并追加到列表末尾。
+    fn load_more(&self) {
+        if self.tab.get() != 1 || self.meme_loading.get() {
+            return;
+        }
+        let q = self.meme_query.borrow().clone();
+        if q.is_empty() {
+            return; // 最近使用不分页
+        }
+        let offset = self.meme_offset.get();
+        let total = self.meme_total.get();
+        if total > 0 && offset >= total {
+            return;
+        }
+        let Some(user) = self.user_dir.borrow().clone() else {
+            return;
+        };
+        let Some(key) = meme::api_key(&user) else {
+            return;
+        };
+        let gen = self.meme_gen.get();
+        self.meme_loading.set(true);
+        self.sync_meme();
+        std::thread::spawn(move || {
+            let cmd = match meme::search(&key, &q, offset, MEME_PAGE) {
+                Ok((items, total)) => UiCmd::MemeResults(gen, items, total, None, true),
+                Err(e) => UiCmd::MemeResults(gen, Vec::new(), 0, Some(e), true),
+            };
+            let _ = send_cmd(cmd);
+        });
+    }
+
+    /// 并发拉缩略图（先读本地缓存），解码后回 UI 线程建 Image。
+    /// base = 这批条目在列表里的起始下标（翻页追加时不是 0）。
+    fn spawn_thumbs(&self, gen: u64, base: usize, items: Vec<meme::MemeItem>) {
+        let Some(user) = self.user_dir.borrow().clone() else {
+            return;
+        };
+        // 下载/解码全放后台：以前在这里 join 会把 UI 线程卡住到整页图片下完
+        std::thread::spawn(move || {
+            let work: Vec<(usize, meme::MemeItem)> = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, it)| (base + i, it))
+                .collect();
+            let chunks: Vec<Vec<(usize, meme::MemeItem)>> =
+                work.chunks(6).map(|c| c.to_vec()).collect();
+            let mut handles = Vec::new();
+            for chunk in chunks {
+                let user = user.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut out: Vec<(usize, Option<(u32, u32, Vec<u8>)>)> = Vec::new();
+                    for (idx, item) in chunk {
+                        let bytes = meme::load_thumb_cache(&user, &item).or_else(|| {
+                            let url = item
+                                .thumb_url
+                                .as_deref()
+                                .or(item.preview_url.as_deref())
+                                .unwrap_or(item.url.as_str());
+                            let b = meme::fetch(url).ok()?;
+                            meme::save_thumb_cache(&user, &item, &b);
+                            Some(b)
+                        });
+                        let rgba = bytes.and_then(|b| meme::decode_rgba(&b).ok());
+                        out.push((idx, rgba));
+                    }
+                    out
+                }));
+            }
+            // 每块完成就回 UI 线程贴一批（渐进显示，也不阻塞界面）
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    let _ = send_cmd(UiCmd::MemeThumbs(gen, v));
+                }
+            }
+        });
+    }
+
+    fn apply_thumbs(&self, gen: u64, batch: Vec<(usize, Option<(u32, u32, Vec<u8>)>)>) {
+        if !self.visible.get() || gen != self.meme_gen.get() {
+            return;
+        }
+        {
+            let mut thumbs = self.meme_thumbs.borrow_mut();
+            for (idx, rgba) in batch {
+                if idx >= thumbs.len() {
+                    continue;
+                }
+                let Some((w, h, raw)) = rgba else { continue };
+                if raw.len() != (w * h * 4) as usize {
+                    continue;
+                }
+                let mut pb = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+                pb.make_mut_bytes().copy_from_slice(&raw);
+                thumbs[idx] = Some(slint::Image::from_rgba8(pb));
+            }
+        }
+        self.sync_meme();
+    }
+
+    /// 点斗图：下载原图 → 交给外壳复制到剪贴板，并记进最近使用。
+    fn meme_click(&self, idx: usize) {
+        if self.tab.get() != 1 {
+            return;
+        }
+        self.set_search_focus(false);
+        // Slint 传的是「可见格号」，加上当前首行偏移才是列表下标
+        let idx = self.meme_row.get() * MEME_COLS + idx;
+        let Some(item) = self.meme_items.borrow().get(idx).cloned() else {
+            return;
+        };
+        let Some(user) = self.user_dir.borrow().clone() else {
+            return;
+        };
+        let gen = self.meme_gen.get();
+        // 复制提示走底栏，不占用盖住网格的状态文案
+        *self.meme_note.borrow_mut() = "正在复制…".into();
+        self.sync_meme();
+        std::thread::spawn(move || {
+            let cmd = match meme::download_original(&user, &item) {
+                Ok(path) => {
+                    crate::capi::fire_copy_image(&path.to_string_lossy());
+                    meme::push_recent(&user, &item);
+                    UiCmd::MemeCopied(gen, None)
+                }
+                Err(e) => UiCmd::MemeCopied(gen, Some(e)),
+            };
+            let _ = send_cmd(cmd);
+        });
+    }
+
+    fn apply_copied(&self, gen: u64, err: Option<String>) {
+        if gen != self.meme_gen.get() {
+            return;
+        }
+        *self.meme_note.borrow_mut() = match err {
+            Some(e) => format!("复制失败：{e}"),
+            None => "已复制到剪贴板".to_string(),
+        };
+        self.sync_meme();
+        if !self.meme_note.borrow().starts_with("复制失败") {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let _ = send_cmd(UiCmd::MemeCopiedClear(gen));
+            });
+        }
+    }
+
+    fn clear_copied_note(&self, gen: u64) {
+        if gen != self.meme_gen.get() {
+            return;
+        }
+        if self.meme_note.borrow().starts_with("已复制") {
+            self.meme_note.borrow_mut().clear();
+            self.sync_meme();
+        }
+    }
+
+    fn scroll_meme(&self, dy: f32) {
+        if self.tab.get() != 1 {
+            return;
+        }
+        let n = self.meme_items.borrow().len();
+        if n == 0 {
+            return;
+        }
+        let total_rows = ((n + MEME_COLS - 1) / MEME_COLS).max(1);
+        let max_row = total_rows.saturating_sub(MEME_ROWS);
+        let pitch = MEME_ROW_PITCH;
+        let px = (self.meme_scroll.get() + dy).max(0.0);
+        let want = ((px / pitch).floor() as usize).min(max_row);
+        // 已经在最后一屏还继续往下滚 → 取下一页（服务端 offset + limit）
+        if dy > 0.0 && want >= max_row {
+            self.load_more();
+        }
+        self.meme_row.set(want);
+        self.meme_scroll
+            .set(px.clamp(want as f32 * pitch, want as f32 * pitch + pitch - 1.0));
+        self.sync_meme();
+    }
+
+    fn search_blur(&self) {
+        self.set_search_focus(false);
     }
 
     fn size_px(&self) -> (u32, u32) {
@@ -7742,6 +8642,7 @@ impl PaneState {
         *self.images.borrow_mut() = images;
         self.comp.set_show_cats(self.cats_len() > 1);
         self.comp.set_cat_index(self.cat.get() as i32);
+        self.sync_meme();
         r
     }
 
@@ -7802,6 +8703,11 @@ impl PaneState {
         ly: f32,
         meanings: &std::collections::HashMap<String, String>,
     ) -> Option<String> {
+        // 斗图页没有 emoji 网格：不能再用网格几何去猜字符，
+        // 否则空白处悬浮会命中上一个表情页同坐标的格子、冒出它的含义。
+        if self.tab.get() == 1 {
+            return None;
+        }
         let cols = self.cfg.cols;
         let pitch = TOOLS_COL_PITCH;
 
@@ -7870,22 +8776,26 @@ impl PaneState {
             self.msw.draw_if_needed(|renderer: &SoftwareRenderer| {
                 let _ = renderer.render(&mut tb, w as usize);
                 if let Some(s) = sheet {
-                    // 常用行（1 行）→ 网格（rows 行）；两段共用同一套贴图算法
-                    pane_blit_images(
-                        &mut tb, w as usize, scale, s,
-                        &self.common_images.borrow(),
-                        self.cfg.cols, 1, 16.0, self.cfg.common_y,
-                    );
-                    pane_blit_images(
-                        &mut tb, w as usize, scale, s,
-                        &self.images.borrow(),
-                        self.cfg.cols, self.cfg.rows, self.cfg.grid_x, self.cfg.grid_y,
-                    );
+                    // 斗图页不能叠 emoji 贴图：Slint 已经把字符网格藏了，
+                    // 这里再贴会把表情画到图片上面（实测 meme 页满屏 emoji）。
+                    if self.tab.get() == 0 {
+                        // 常用行（1 行）→ 网格（rows 行）；两段共用同一套贴图算法
+                        pane_blit_images(
+                            &mut tb, w as usize, scale, s,
+                            &self.common_images.borrow(),
+                            self.cfg.cols, 1, 16.0, self.cfg.common_y,
+                        );
+                        pane_blit_images(
+                            &mut tb, w as usize, scale, s,
+                            &self.images.borrow(),
+                            self.cfg.cols, self.cfg.rows, self.cfg.grid_x, self.cfg.grid_y,
+                        );
+                    }
                 }
                 if std::env::var_os("HENG_UI_DUMP").is_some() {
                     dump_frame(&tb, w, h, "tools");
                 }
-                // 只在 dirty 时贴帧：窗口长驻，空闲不能每帧刷 600×432×4
+                // 只在 dirty 时贴帧：窗口长驻，空闲不能每帧刷 600×432 / 768×580 的整帧
                 backend.blit(self.cfg.win_id, &tb, w, h);
             });
         }));
@@ -7910,9 +8820,25 @@ impl PaneState {
             backend.configure(self.cfg.win_id, x, y, w, h);
             self.positioned.set(true);
         }
+        // 每次打开默认回到表情页
+        self.tab.set(0);
+        self.comp.set_tip_text(SharedString::from(""));
+        self.set_search_focus(false);
         self.refresh(sheet);
         self.sync_common(sheet);
         if !self.visible.get() {
+            // 每次打开表情窗顺手清一次斗图缓存：文件数超过上限才删最旧的，
+            // 没超过就不动。放后台线程，不拖慢开窗。
+            if self.is_tabbed() {
+                if let Some(user) = self.user_dir.borrow().clone() {
+                    std::thread::spawn(move || {
+                        let n = meme::trim_cache(&user, meme::CACHE_MAX_FILES);
+                        if n > 0 {
+                            crate::ui::ui_log(&format!("meme: 缓存清理 {n} 个"));
+                        }
+                    });
+                }
+            }
             backend.set_mapped(self.cfg.win_id, true);
             // hide() 之后必须显式 show()，否则 Slint 不再产生重绘帧
             let _ = self.comp.show();
@@ -7923,10 +8849,32 @@ impl PaneState {
     fn hide(&self, backend: &mut Box<dyn UiBackend>) {
         // 幂等：状态位可能已经失配（例如重复的关闭命令），只要窗口还映射着
         // 就必须真的 unmap，否则 HWND 会永久留在屏幕上且再也关不掉。
+        let was_meme = self.tab.get() == 1;
+        self.set_search_focus(false);
+        self.search_end();
+        if was_meme {
+            let _ = fire_service(SERVICE_TOOLS_MEME_OFF);
+        }
+        self.comp.set_tip_text(SharedString::from(""));
+        self.tab.set(0);
+        // 让还在路上的搜索/翻页结果失效，避免关窗再开后追加到新列表
+        self.meme_gen.set(self.meme_gen.get().wrapping_add(1));
+        self.meme_query.borrow_mut().clear();
+        self.meme_offset.set(0);
+        self.meme_total.set(0);
+        self.meme_loading.set(false);
+        self.meme_note.borrow_mut().clear();
+        self.search_text.borrow_mut().clear();
+        self.meme_items.borrow_mut().clear();
+        self.meme_thumbs.borrow_mut().clear();
+        self.meme_status.borrow_mut().clear();
+        self.meme_row.set(0);
+        self.meme_scroll.set(0.0);
+        self.recent_loaded.set(false);
         backend.set_mapped(self.cfg.win_id, false);
         let _ = self.comp.hide();
         self.visible.set(false);
-        // 关窗即释放帧缓冲（768×432×4 ≈ 1.3MB）；下次打开按需重分配
+        // 关窗即释放帧缓冲（768×580×4 ≈ 1.8MB）；下次打开按需重分配
         let mut b = self.buf.borrow_mut();
         b.clear();
         b.shrink_to_fit();
@@ -11300,6 +12248,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 eng.user_data_dir(),
                 crate::tools_data::RecentKind::Symbols,
             ));
+            let user_dir = eng.user_data_dir().to_path_buf();
+            panes[0].set_user_dir(user_dir.clone());
+            panes[1].set_user_dir(user_dir);
             loaded.set(true);
         }
     };
@@ -11342,6 +12293,18 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
         eui.on_close_clicked({
             let tx = tx.clone();
             move || { let _ = tx.send(UiCmd::PaneHide(0)); }
+        });
+        eui.on_tab_clicked({
+            let tx = tx.clone();
+            move |i| { let _ = tx.send(UiCmd::PaneTab(0, i)); }
+        });
+        eui.on_search_clicked({
+            let tx = tx.clone();
+            move || { let _ = tx.send(UiCmd::PaneSearchClick(0)); }
+        });
+        eui.on_meme_clicked({
+            let tx = tx.clone();
+            move |i| { let _ = tx.send(UiCmd::PaneMeme(0, i as usize)); }
         });
         eui.on_cell_font(|s| cell_font(s.as_str()));
     }
@@ -12035,10 +12998,22 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
     // 空闲时把「等下一条命令」交给 channel 阻塞（见循环末尾），
     // 这样窗口全隐藏时不必每 8ms 醒一次。
     let mut pending_cmd: Option<UiCmd> = None;
+    // 斗图搜索框光标闪烁：自己驱动，不依赖 Slint Timer（软件渲染 + 自定义
+    // 平台下 Timer 不一定触发，之前就表现成「光标一直不闪」）
+    let mut search_caret_at = std::time::Instant::now();
     loop {
         // 0. 动画/定时器心跳：自定义平台必须显式驱动，否则所有 animate
         //    （设置页开关白点等）永远停在初始值
         slint::platform::update_timers_and_animations();
+        if eui.get_search_focus() {
+            let now = std::time::Instant::now();
+            if now.duration_since(search_caret_at) >= Duration::from_millis(500) {
+                search_caret_at = now;
+                eui.set_search_caret(!eui.get_search_caret());
+            }
+        } else {
+            search_caret_at = std::time::Instant::now();
+        }
         // 1. 命令
         let mut cmd_opt = pending_cmd.take();
         loop {
@@ -12304,8 +13279,47 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 }
                 UiCmd::PaneScroll(p, dy) => {
                     let pane = &panes[(p as usize).min(1)];
-                    let sheet = emoji_sheet.borrow();
-                    pane.scroll(dy, sheet.as_deref());
+                    if pane.tab.get() == 1 {
+                        pane.scroll_meme(dy);
+                    } else {
+                        let sheet = emoji_sheet.borrow();
+                        pane.scroll(dy, sheet.as_deref());
+                    }
+                }
+                UiCmd::PaneTab(_p, tab) => {
+                    panes[0].set_tab(tab);
+                    if tab == 0 {
+                        // 切回表情页：恢复 emoji 网格的区间文字（斗图模式改写过）
+                        let sheet = emoji_sheet.borrow();
+                        panes[0].refresh(sheet.as_deref());
+                    }
+                }
+                UiCmd::PaneSearchClick(p) => {
+                    panes[(p as usize).min(1)].search_click();
+                }
+                UiCmd::PaneSearchKey(p, sym) => {
+                    panes[(p as usize).min(1)].search_key(sym);
+                }
+                UiCmd::PaneSearchQuery(p, text) => {
+                    panes[(p as usize).min(1)].search_query(&text);
+                }
+                UiCmd::PaneSearchBlur(p) => {
+                    panes[(p as usize).min(1)].search_blur();
+                }
+                UiCmd::PaneMeme(p, idx) => {
+                    panes[(p as usize).min(1)].meme_click(idx);
+                }
+                UiCmd::MemeResults(gen, items, total, err, append) => {
+                    panes[0].apply_results(gen, items, total, err, append);
+                }
+                UiCmd::MemeThumbs(gen, batch) => {
+                    panes[0].apply_thumbs(gen, batch);
+                }
+                UiCmd::MemeCopied(gen, err) => {
+                    panes[0].apply_copied(gen, err);
+                }
+                UiCmd::MemeCopiedClear(gen) => {
+                    panes[0].clear_copied_note(gen);
                 }
                 UiCmd::PaneCell(p, cell) => {
                     let pane = &panes[(p as usize).min(1)];
@@ -12970,6 +13984,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     }
                     WindowEvent::PointerExited => {
                         panes[pane_idx].comp.set_tip_text(SharedString::from(""));
+                        // 鼠标离开工具窗：退出搜索键盘态，免得之后在应用里
+                        // 打字还被搜索框吞掉（窗口不抢焦点，收不到失焦事件）
+                        panes[pane_idx].search_blur();
                     }
                     _ => {}
                 }

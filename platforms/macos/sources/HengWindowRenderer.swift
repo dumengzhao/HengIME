@@ -25,7 +25,7 @@ import CoreGraphics
 import Foundation
 import ScreenCaptureKit
 
-final class HengWindowRenderer: NSObject {
+final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
   static let shared = HengWindowRenderer()
 
   ///窗口编号，与 core 的 win 参数一一对应
@@ -211,6 +211,14 @@ final class HengWindowRenderer: NSObject {
                width: CGFloat(geo.w) / sc,
                height: CGFloat(geo.h) / sc),
         display: false)
+      // 工具窗位置回报给 core：斗图搜索时候选窗要贴着搜索框显示。
+      // 坐标换成 core 的左上原点（点制）。
+      if win == Win.tools.rawValue || win == Win.emoji.rawValue {
+        let f = panel.frame
+        _ = heng_tools_set_pos(
+          Int32(win), Int32(f.minX.rounded()),
+          Int32((screenPt - f.maxY).rounded()))
+      }
       // contentView 建时是 .zero，必须跟着窗口拉一次，否则 frame 变了视图还是0×0。
       // 改完必须**重新取 layer 存回layers[win]**：contentView 从 .zero 变成实际尺寸时
       // AppKit 可能重建 backing layer，此时 layers[win] 指向的是已脱离视图树的孤儿
@@ -594,11 +602,203 @@ final class HengWindowRenderer: NSObject {
         if event.type == .leftMouseDown {
           self.noteFront(win)
           self.panels[win]?.orderFrontRegardless()
+          self.focusMemeFieldIfClicked(event, win: win)
         }
         self.forward(event, win: win)
       }
       return event
     }
+  }
+
+  /// 鼠标当前是否落在我们自己的任一可见面板上（工具窗 / 候选窗 / 设置窗 / 软键盘）。
+  /// 全局鼠标 tap 用它判断「这次点击是不是点在我们自己的窗口上」——
+  /// 点自己的面板时绝不能去清宿主的组合态（否则会把宿主的输入确认掉）。
+  func isMouseOverOwnPanel() -> Bool {
+    let p = NSEvent.mouseLocation
+    if HandwritingPanel.exists, HandwritingPanel.shared.isVisible,
+       HandwritingPanel.shared.frame.contains(p) { return true }
+    if ColorPanel.exists, ColorPanel.shared.isVisible,
+       ColorPanel.shared.frame.contains(p) { return true }
+    return panels.values.contains { $0.isVisible && $0.frame.contains(p) }
+  }
+
+  // MARK: - 斗图搜索：原生 NSSearchField
+  //
+  // 搜索框用系统输入框，焦点、光标、输入法、回车/退格都由 AppKit 管，
+  // 不再让 core 画假输入框、也不再从宿主那里抢按键。
+
+  private var memeField: NSSearchField?
+  private var memePrevApp: NSRunningApplication?
+  private weak var memeFieldPanel: NSPanel?
+
+  func showMemeSearchField() {
+    guard memeField == nil else { return }
+    guard let panel = panels[Win.emoji.rawValue], let cv = panel.contentView else { return }
+    (panel as? HengOverlayPanel)?.allowsKey = true
+    // 去掉 nonactivatingPanel 只让窗口在搜索态算「普通窗口」；实测它**不会**让
+    // 系统在点击时激活本进程 —— 激活一律由 focusMemeSearchField 显式做。
+    panel.styleMask.remove(.nonactivatingPanel)
+
+    let field = MemeSearchField(frame: .zero)
+    field.font = NSFont.systemFont(ofSize: 13)
+    field.placeholderString = "搜索斗图（拼音/英文，如 wuyu）"
+    field.focusRingType = .none
+    field.target = self
+    field.action = #selector(memeSearchSubmitted(_:))
+    field.delegate = self
+    let y = cv.isFlipped ? 48 : cv.bounds.height - 48 - 36
+    field.frame = NSRect(x: 16, y: y, width: cv.bounds.width - 32, height: 36)
+    cv.addSubview(field)
+    memeField = field
+    memeFieldPanel = panel
+    focusMemeSearchField()
+  }
+
+  /// 把「激活 app → 窗口成为 key → 输入框成为第一响应者」三件事一次做全。
+  ///
+  /// 打字要求这三条同时成立，而系统那条「点窗口自动激活」在我们这里不成立：
+  /// 表情窗是输入法的 nonactivating panel —— 它的存在意义就是点击不激活 app
+  /// （否则点一下候选词就把宿主的输入焦点抢走）。系统不为它做激活，窗口就
+  /// 拿不到 key，输入框也就拿不到焦点。所以「切到别的应用再点回来」这条
+  /// 路径必须由我们自己在点击时补齐这三步，不能指望系统的点击激活。
+  func focusMemeSearchField() {
+    guard let field = memeField, let panel = memeFieldPanel else { return }
+    if !NSApp.isActive {
+      // 记下用户真正离开的那个应用，收起搜索时还给它（打开时记的那份会过期）。
+      memePrevApp = NSWorkspace.shared.frontmostApplication
+    }
+    (panel as? HengOverlayPanel)?.allowsKey = true
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+    panel.makeKey()
+    panel.makeFirstResponder(field)
+    Self.log("MEME focus active=\(NSApp.isActive) key=\(panel.isKeyWindow) field=\(panel.firstResponder === field)")
+  }
+
+  func hideMemeSearchField() {
+    memeField?.removeFromSuperview()
+    memeField = nil
+    if let panel = memeFieldPanel {
+      (panel as? HengOverlayPanel)?.allowsKey = false
+      if panel.isKeyWindow { panel.resignKey() }
+      panel.styleMask.insert(.nonactivatingPanel)
+      memeFieldPanel = nil
+    }
+    // 只有焦点还在我们这儿才需要还回去：用户可能早就点回别的应用了
+    // （比如填完图接着在微信里打字），这时再去 activate 就是抢焦点。
+    if NSApp.isActive, let app = memePrevApp {
+      app.activate(options: [.activateIgnoringOtherApps])
+    }
+    memePrevApp = nil
+  }
+
+  /// 点在斗图搜索框上时补一次焦点（原因见 focusMemeSearchField）。
+  /// 用 local monitor 而不是输入框自己的 mouseDown：monitor 一定能看到这一击，
+  /// 输入框的 mouseDown 可能被 AppKit 当成「激活用的第一击」吞掉。
+  private func focusMemeFieldIfClicked(_ event: NSEvent, win: Int) {
+    guard win == Win.emoji.rawValue, let field = memeField,
+          let panel = panels[win], event.window === panel else { return }
+    guard field.bounds.contains(field.convert(event.locationInWindow, from: nil)) else { return }
+    focusMemeSearchField()
+  }
+
+  /// Esc：有内容就清空并回到「最近使用」，已经空了就关窗。
+  /// 原生框自己处理 Esc 只会清掉框里的字，core 的查询串和列表还停在旧结果上。
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+    guard let field = memeField, control === field,
+          commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+    // 正在用输入法组字：交给系统先取消组字，不动查询串。
+    if textView.hasMarkedText() { return false }
+    if field.stringValue.isEmpty {
+      _ = heng_tools_hide()
+    } else {
+      field.stringValue = ""
+      _ = heng_tools_search_query("")
+    }
+    return true
+  }
+
+  @objc private func memeSearchSubmitted(_ sender: Any?) {
+    guard let field = memeField else { return }
+    _ = heng_tools_search_query(field.stringValue)
+  }
+
+  // MARK: - 斗图：点图直接填进宿主输入框
+  //
+  // 原图已经在外壳的剪贴板里（copyImage），这里再按一次 ⌘V 把它填进宿主
+  // （微信/QQ 的输入框）。正常路径是「用户点回输入框后再点图」—— 那时宿主
+  // 就在前台，按键直接落进去，焦点和面板都不动，可以接着点下一张。
+  // 只有搜索框还拿着焦点时才需要先把焦点还给宿主（按记录找）。
+
+  /// 辅助功能授权提示是否已经弹过（每次进程只弹一次）
+  private static var axPrompted = false
+
+  /// 把剪贴板里的图填进宿主输入框。失败时什么都不做（图还在剪贴板里，可手动粘贴）。
+  ///
+  /// 面板**不收起**：填完可以接着点下一张（搜狗就是这样）。焦点也不动：
+  /// 用户点回输入框以后，点图时宿主本来就在前台，直接按 ⌘V 就行。
+  func pasteToHost() {
+    guard AXIsProcessTrusted() else {
+      Self.log("PASTE skip: no accessibility")
+      // 只提示一次：合成 ⌘V 需要「辅助功能」授权，没授权点了就是没反应，
+      // 系统弹窗至少告诉用户去哪儿开。
+      if !Self.axPrompted {
+        Self.axPrompted = true
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(opts as CFDictionary)
+      }
+      return
+    }
+    let front = NSWorkspace.shared.frontmostApplication
+    if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+      // 宿主已经在前台（用户点回了输入框）：这一下直接落进去，面板和焦点都不动
+      Self.log("PASTE cmd-v (front) -> \(front.bundleIdentifier ?? "?")")
+      SoftKey.postShortcut(keycode: 9, flags: .maskCommand)  // 9 = V
+      return
+    }
+    // 前台还是我们（搜索框拿着焦点）：把焦点还给宿主再按键，面板留着
+    guard let target = pasteTarget() else {
+      Self.log("PASTE skip: no host app")
+      return
+    }
+    if !target.isActive {
+      target.activate(options: [.activateIgnoringOtherApps])
+    }
+    waitFrontmost(target, tries: 30)
+  }
+
+  /// 等宿主真的到前台再发 ⌘V —— 早了键会打进我们自己的窗口。
+  private func waitFrontmost(_ target: NSRunningApplication, tries: Int) {
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
+      // 再等一小会儿：app 刚激活时窗口可能还没拿到 key，这一下会被丢掉。
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        Self.log("PASTE cmd-v -> \(target.bundleIdentifier ?? "?")")
+        SoftKey.postShortcut(keycode: 9, flags: .maskCommand)  // 9 = V
+      }
+      return
+    }
+    guard tries > 0 else {
+      Self.log("PASTE give up: host never came front")
+      return
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+      self?.waitFrontmost(target, tries: tries - 1)
+    }
+  }
+
+  /// 目标宿主：搜索态记下的那个 → 输入法最后一个客户端。
+  /// 只在「前台还是我们自己」时调用（否则 pasteToHost 已经直接按键了）。
+  private func pasteTarget() -> NSRunningApplication? {
+    if let app = memePrevApp, let id = app.bundleIdentifier,
+       !id.hasPrefix("im.heng.inputmethod.") {
+      return app
+    }
+    let last = SquirrelInputController.lastClientApp
+    if !last.isEmpty, !last.hasPrefix("im.heng.inputmethod."),
+       let app = NSRunningApplication.runningApplications(withBundleIdentifier: last).first {
+      return app
+    }
+    return nil
   }
 
   /// 把窗口记到最前（只维护顺序，不动窗口层级）。
@@ -718,6 +918,12 @@ final class HengTrackingView: NSView {
   override func mouseExited(with event: NSEvent) { onExit?() }
 }
 
+/// 斗图搜索框：它所在的窗口是非激活面板，第一击可能只用于「让窗口拿到 key」
+/// 而不落到输入框里。返回 true 让这一击照常落到输入框，光标位置与正常输入框一致。
+final class MemeSearchField: NSSearchField {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// 候选窗/字母区专用面板：拒绝成为 key / main 窗口。
 ///
 /// CGShieldingWindowLevel 的窗口一旦拿到 key 状态，宿主应用的
@@ -727,7 +933,9 @@ final class HengTrackingView: NSView {
 /// 点击选词不依赖 key 状态（nonactivatingPanel 本来就能不激活收点击），
 /// 所以这里直接封死。
 final class HengOverlayPanel: NSPanel {
-  override var canBecomeKey: Bool { false }
+  /// 斗图搜索时临时允许成为 key：此时宿主本来就不该收键盘，搜索结束即还原。
+  var allowsKey = false
+  override var canBecomeKey: Bool { allowsKey }
   override var canBecomeMain: Bool { false }
 }
 
@@ -936,10 +1144,8 @@ final class ScreenshotOverlay: NSObject {
     watchdog = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
       self?.cancel()
     }
-    // 取字模型预热：错开窗口创建的 I/O 高峰，用户拖选区的时间足够加载完
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-      HengOCR.shared.prepare()
-    }
+    // 取字模型不在开窗时预热：只截图不取字的话这一轮加载是白花的
+    // （+200ms、峰值 +100~150MB）。改成点「取字」时才加载，见 HengOCR.recognize。
     if useSCK {
       // 先把界面亮出来（此时看到的是实时画面），再异步补底图，排除自己所有窗口
       for (screen, view) in captured {

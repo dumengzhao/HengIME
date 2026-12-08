@@ -140,6 +140,23 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .pcard button { min-width: 76px; height: 30px; font-size: 13px; }
+  /* 个人中心：斗图 API Key */
+  .apikey { display: flex; align-items: center; gap: 8px; }
+  .apikey input[type=password], .apikey input[type=text] {
+    width: 152px; height: 28px; padding: 0 8px;
+    border: 1px solid var(--line); border-radius: 6px; outline: none;
+    font-size: 12px; color: var(--text); background: #fff;
+    user-select: text; -webkit-user-select: text;
+  }
+  .apikey input[type=password]:focus, .apikey input[type=text]:focus {
+    border-color: var(--blue);
+  }
+  .apikey button { min-width: 56px; height: 28px; font-size: 12px; }
+  .apikey-show {
+    display: flex; align-items: center; gap: 3px;
+    font-size: 12px; color: var(--sub); cursor: pointer;
+  }
+  .apikey-show input { margin: 0; }
 
   /* 登录弹窗 */
   #login .card { width: 360px; padding: 20px 20px 16px; }

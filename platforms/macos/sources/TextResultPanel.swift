@@ -182,6 +182,7 @@ final class TextResultController {
     btnRetry.isEnabled = true
     applyLayout()
     panel.orderFrontRegardless()
+    HengWindowRenderer.log(String(format: "OCR panel open rss=%.0fMB", HengOCR.rssMB()))
 
     recognize(png)
   }
@@ -276,6 +277,7 @@ final class TextResultController {
 
   @objc func close() {
     stopWaiting()
+    HengWindowRenderer.log(String(format: "OCR panel close rss=%.0fMB", HengOCR.rssMB()))
     panel.orderOut(nil)
   }
 }

@@ -18,7 +18,8 @@ crate-type = ["rlib", "cdylib"]
 # 关闭时 ui 模块替换为 ui_stub.rs，C ABI 符号集合不变。
 default = ["ui", "http"]
 # feature 名与依赖名不同名（slint → ui），所以只能显式声明。
-ui = ["dep:slint"]
+# 斗图搜索走 HTTPS（ureq/tls 只在桌面 UI 打开，移动端 --no-default-features 不启用）
+ui = ["dep:slint", "dep:image", "ureq/tls"]
 http = ["dep:axum", "dep:tokio"]
 
 [dependencies]
@@ -28,6 +29,8 @@ serde_json = "1"
 serde_yaml = "0.9"
 # 工具窗口彩色 emoji 雪碧图解码（Slint 软件渲染器画不出 CBDT 位图字形）
 png = "0.18"
+# 斗图缩略图解码（webp/gif/jpeg）；仅桌面 UI 需要
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 # 截图文字工具：把输入的文字烘焙进 PNG（系统字体，含 CJK）。两者已随
 # slint 进过依赖图，这里只是显式引用，不新增下载。
 swash = "0.2"
