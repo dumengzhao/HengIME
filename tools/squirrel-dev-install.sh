@@ -60,7 +60,11 @@ APP_SRC="${APP_SRC:-$SQUIRREL_DIR/build/Build/Products/Debug/Squirrel.app}"
 APP_DST="$HOME/Library/Input Methods/SquirrelDev.app"
 STAGING="/tmp/SquirrelDev-stage.app"
 ASIDE="/tmp/heng-uninstalled"
-DEV_ID="im.heng.inputmethod.Squirrel.dev"
+# 2026-12-08：Squirrel.dev / Squirrel.dev2 的第三方白名单条目都被写坏（只剩 bundle 级
+# Keyboard Input Method：设置里灰、删不掉、菜单看不到），该文件受 SIP + com.apple.macl
+# 保护，脚本写不进去（PermissionError），系统设置 UI 也删不掉 → 只能换一个系统从未见过的
+# ID，让它以「未添加」状态出现在设置 + 列表里，由系统自己写条目。
+DEV_ID="im.heng.inputmethod.Squirrel.dev3"
 PB=/usr/libexec/PlistBuddy
 PY=/usr/bin/python3
 LSR=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
@@ -117,6 +121,25 @@ lsregister_count() {   # $1 = bundle ID
 # 看起来像 Swift 写错，其实是拿到旧的 dylib。改 core 后必须先同步。
 CORE_SRC="$REPO_ROOT/target/release/libheng_core.dylib"
 CORE_DST="$SQUIRREL_DIR/lib/libheng_core.dylib"
+
+# 设置页的 HTML/JS 是 include_str! 编进 core 的：ui 改了却没重编 core，
+# 浏览器/窗口拿到的还是旧页面（改了半天"没生效"就是这个）。
+# 同理 core/crates 里的 .rs 改了也要重编 —— 之前只盯 settings-app/ui，
+# 导致「ui.rs 改完装上去还是老样子」白查半天。
+if [ -f "$CORE_SRC" ]; then
+  NEED_BUILD=0
+  if [ -n "$(/usr/bin/find "$REPO_ROOT/core" "$REPO_ROOT/crates" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "$CORE_SRC" 2>/dev/null | /usr/bin/head -1)" ]; then
+    NEED_BUILD=1
+  fi
+  if [ -f "$REPO_ROOT/settings-app/ui/app.js" ] && \
+     { [ "$REPO_ROOT/settings-app/ui/app.js" -nt "$CORE_SRC" ] || [ "$REPO_ROOT/settings-app/ui/index.html" -nt "$CORE_SRC" ]; }; then
+    NEED_BUILD=1
+  fi
+  if [ "$NEED_BUILD" = "1" ]; then
+    echo "  core 源码有更新，重编 core..."
+    ( cd "$REPO_ROOT" && cargo build --release -p heng-core ) || echo "  ⚠️ core 重编失败"
+  fi
+fi
 if [ ! -f "$CORE_SRC" ]; then
   echo "❌找不到 core：$CORE_SRC"; echo "   先编译：cargo build --release -p heng-core"; exit 1
 fi
@@ -364,11 +387,25 @@ echo "  rime.pdf: $(stat -f%z "$STAGING/Contents/Resources/rime.pdf") bytes"
 pkill -f SquirrelDev 2>/dev/null || true
 sleep 1
 /usr/bin/ditto "$STAGING" "$APP_DST" && echo "installed"
+
+# ditto 是「合并覆盖」：旧包里存在、staging 里没有的文件会被留下
+# （实测 SharedSupport/runtime/rime-user/installation.yaml），而它不在新封条里，
+# codesign 立刻报 "a sealed resource is missing or invalid"。系统随后把输入法
+# 图标标灰、切不过去，TIS 却仍显示 enabled/selectable —— 极难查（2026-12-08）。
+# 所以装完必须自检封条，坏了就原地重签（身份与 entitlements 与 staging 一致）。
+if ! codesign --verify --deep --strict "$APP_DST" >/dev/null 2>&1; then
+  echo "  ⚠️ 封条失效（旧包残留文件未在新封条里），原地重签..."
+  codesign --force --deep -s "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" "$APP_DST" 2>/dev/null \
+    && echo "  ✅ 重签完成" || echo "  ❌ 重签失败：文件仍可能被系统标灰"
+fi
 # staging 留在 /tmp 供下轮复用，但要把它从 LS 登记里摘掉，避免同 ID 两条
 lsr_forget "$STAGING"
 lsr_dedup_id "$DEV_ID" "$APP_DST"
 
 # 3. register + enable
+#    换了新 bundle ID 后 LS 里一条记录都没有（Xcode 只登记 build 产物路径），
+#    这里显式把安装位置登记进去，否则自检「记录数必须为 1」会一直是 0。
+"$LSR" -f -R -trusted "$APP_DST" >/dev/null 2>&1 || true
 "$APP_DST/Contents/MacOS/Squirrel" --register-input-source
 
 # 4. 修正 AppleEnabledInputSources
@@ -378,15 +415,23 @@ lsr_dedup_id "$DEV_ID" "$APP_DST"
 #    另注意 plist 可能带 uchg 标志，会让所有写入被静默丢弃。
 #    这里用 Python 处理：PlistBuddy 无法写含空格的 key（"Bundle ID" 会被
 #    解析成 key=Bundle + type=ID），且需要先 chflags nouchg。
-"$PY" "$(dirname "$0")/heng-fix-plist.py" "$DEV_ID" || true
+#    HENG_SKIP_ENABLE=1：不写 AppleEnabledInputSources，把输入源留在「未添加」状态，
+#    由系统设置 → 键盘 → 输入法 → + 手动添加（白名单条目损坏时靠系统 UI 重建）。
+if [ -n "${HENG_SKIP_ENABLE:-}" ]; then
+  echo "  HENG_SKIP_ENABLE=1：跳过写 AppleEnabledInputSources（请用系统设置 + 添加）"
+else
+  "$PY" "$(dirname "$0")/heng-fix-plist.py" "$DEV_ID" || true
+fi
 
 # 5. 最后再注册一次
 #    heng-fix-plist.py 结尾会重启 cfprefsd / TextInputMenuAgent，
 #    会把第 3、4 步之前注册的输入源冲掉，所以必须补这一步。
 "$APP_DST/Contents/MacOS/Squirrel" --register-input-source || true
-"$APP_DST/Contents/MacOS/Squirrel" --enable-input-source Hans || true
-# 旧版双 mode 残留的 Hant 输入源要禁用，否则菜单仍显示第二个「衡Dev」
-"$APP_DST/Contents/MacOS/Squirrel" --disable-input-source Hant || true
+if [ -z "${HENG_SKIP_ENABLE:-}" ]; then
+  "$APP_DST/Contents/MacOS/Squirrel" --enable-input-source Hans || true
+  # 旧版双 mode 残留的 Hant 输入源要禁用，否则菜单仍显示第二个「衡Dev」
+  "$APP_DST/Contents/MacOS/Squirrel" --disable-input-source Hant || true
+fi
 
 # 6. 收尾：再兜一次 LS 去重 + 把 staging 挪出 .app 形态
 #    中途 heng-fix-plist.py 会 killall cfprefsd / TextInputMenuAgent，

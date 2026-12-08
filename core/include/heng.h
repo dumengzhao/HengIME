@@ -262,6 +262,8 @@ HENG_API int heng_ui_mode_hint_ex(int ascii, int x, int caret_bottom,
 /* 打开设置窗口（v9；page = 初始页索引 0-6：0=输入方案 1=外观 2=快捷键
  * 3=标点符号 4=词库 5=服务 6=关于）。窗口运行于 core 内部 UI 线程（宿主进程内）。 */
 HENG_API int heng_settings_show(int page);
+/// 设置页地址（http://127.0.0.1:PORT/?t=TOKEN[&page=...]）；返回串用 heng_free_string 释放
+HENG_API char *heng_settings_url(const char *page);
 
 /* ---- macOS 窗口后端（M-P4）----
  *

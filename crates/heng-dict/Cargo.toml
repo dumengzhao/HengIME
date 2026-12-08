@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 serde_yaml = "0.9"
+# 词库导入判重（源文件 sha256）
+sha2 = "0.10"

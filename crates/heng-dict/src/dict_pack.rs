@@ -176,9 +176,17 @@ pub fn set_enabled(
     Ok(true)
 }
 
+/// 一次导入的结果
+pub struct ImportOutcome {
+    pub name: String,
+    pub entries: usize,
+    /// 内容之前已经导入过（按 sha256 判重），本次跳过
+    pub skipped: bool,
+}
+
 /// 扫描用户目录下的 .scel / .qcel，逐个转成 dict.yaml 并启用。
-/// 返回 (包名, 条数) 列表；源文件移到 imported/ 归档。
-pub fn import_scels(user: &Path, shared: Option<&Path>) -> Result<Vec<(String, usize)>, String> {
+/// 源文件移到 imported/ 归档。
+pub fn import_scels(user: &Path, shared: Option<&Path>) -> Result<Vec<ImportOutcome>, String> {
     let mut done = Vec::new();
     let archive = user.join("imported");
     let rd = std::fs::read_dir(user).map_err(|e| format!("读用户目录失败: {e}"))?;
@@ -209,7 +217,7 @@ pub fn import_files(
     user: &Path,
     shared: Option<&Path>,
     files: &[PathBuf],
-) -> Result<Vec<(String, usize)>, String> {
+) -> Result<Vec<ImportOutcome>, String> {
     let mut done = Vec::new();
     let archive = user.join("imported");
     std::fs::create_dir_all(packs_dir(user)).map_err(|e| format!("建目录失败: {e}"))?;
@@ -225,13 +233,21 @@ fn import_one(
     shared: Option<&Path>,
     src: &Path,
     archive: &Path,
-) -> Result<(String, usize), String> {
+) -> Result<ImportOutcome, String> {
     std::fs::create_dir_all(packs_dir(user)).map_err(|e| format!("建目录失败: {e}"))?;
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("pack")
         .to_string();
+
+    // 判重：同样的内容导入过就不再生成一份，免得词库列表里出现重复包
+    let hash = hash_file(src)?;
+    if let Some(prev) = imported_before(user, &hash) {
+        archive_source(src, archive);
+        return Ok(ImportOutcome { name: prev, entries: 0, skipped: true });
+    }
+
     let entries = dict_import::parse_file(src)?;
     let n = entries.len();
     let fmt = OutFormat::Dict { name: stem.clone() };
@@ -239,16 +255,58 @@ fn import_one(
     let dst = packs_dir(user).join(format!("{stem}.dict.yaml"));
     std::fs::write(&dst, text).map_err(|e| format!("写 {} 失败: {e}", dst.display()))?;
     set_enabled(user, shared, &stem, true)?;
-    // 归档：先复制再删除。跨设备（U 盘/外接盘）时 rename 会返回 EXDEV
-    if std::fs::create_dir_all(archive).is_ok() {
-        if let Some(name) = src.file_name() {
-            let dst = archive.join(name);
-            if std::fs::copy(src, &dst).is_ok() {
-                let _ = std::fs::remove_file(src);
-            }
+    archive_source(src, archive);
+    record_import(user, &hash, &stem);
+    Ok(ImportOutcome { name: stem, entries: n, skipped: false })
+}
+
+/// 源文件内容 sha256（判重用）
+fn hash_file(p: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let data = std::fs::read(p).map_err(|e| format!("读 {} 失败: {e}", p.display()))?;
+    let mut h = Sha256::new();
+    h.update(&data);
+    Ok(format!("{:x}", h.finalize()))
+}
+
+fn hash_manifest(user: &Path) -> PathBuf {
+    user.join("imported/.imported-hashes")
+}
+
+/// 之前导入过同样内容？返回当时的包名
+fn imported_before(user: &Path, hash: &str) -> Option<String> {
+    let text = std::fs::read_to_string(hash_manifest(user)).ok()?;
+    for line in text.lines() {
+        let mut it = line.splitn(2, ' ');
+        if it.next() == Some(hash) {
+            return it.next().map(|s| s.trim().to_string());
         }
     }
-    Ok((stem, n))
+    None
+}
+
+fn record_import(user: &Path, hash: &str, name: &str) {
+    use std::io::Write;
+    let p = hash_manifest(user);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{hash} {name}");
+    }
+}
+
+/// 归档：先复制再删除。跨设备（U 盘/外接盘）时 rename 会返回 EXDEV
+fn archive_source(src: &Path, archive: &Path) {
+    if std::fs::create_dir_all(archive).is_err() {
+        return;
+    }
+    if let Some(name) = src.file_name() {
+        let dst = archive.join(name);
+        if std::fs::copy(src, &dst).is_ok() {
+            let _ = std::fs::remove_file(src);
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -307,7 +365,7 @@ mod tests {
 
         let done = import_scels(&user, Some(&shared)).unwrap();
         assert_eq!(done.len(), 1);
-        assert!(done[0].1 > 1000);
+        assert!(done[0].entries > 1000);
         assert!(packs_dir(&user).join("test.dict.yaml").is_file());
         assert!(user.join("imported/test.scel").is_file());
         assert!(list(&user, Some(&shared))[0].enabled);

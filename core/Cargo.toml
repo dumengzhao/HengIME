@@ -24,6 +24,7 @@ http = ["dep:axum", "dep:tokio"]
 
 [dependencies]
 heng-dict = { path = "../crates/heng-dict" }
+heng-settings-core = { path = "../crates/heng-settings-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

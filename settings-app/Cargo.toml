@@ -12,13 +12,8 @@ tao = "0.38"
 # 窗口图标要 RGBA 原始像素，而矢量/ICO 都不好吃：把 256×256 PNG 编进 exe，
 # 运行时解一次交给 tao::window::Icon。
 png = "0.18"
-rfd = "0.18"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_yaml = "0.9"
-# 本地 HTTP 接口的 session token
-getrandom = "0.3"
-heng-dict = { path = "../crates/heng-dict" }
+# 配置/词库/分发逻辑全在 heng-settings-core；这里只剩窗口壳
+heng-settings-core = { path = "../crates/heng-settings-core" }
 
 # Linux：tao 把窗口内容放在 default_vbox 里，WebView 必须挂到这个 vbox 上
 # （wry 的 build(&window) 走 raw handle，在这套环境里挂不上 → 整页空白）

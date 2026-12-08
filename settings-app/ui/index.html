@@ -93,8 +93,19 @@
   .kv { font-size: 13px; color: #4a5058; line-height: 1.9; word-break: break-all; }
   .hint { font-size: 12px; color: var(--sub); margin: 10px 2px 0; }
   .empty { color: var(--sub); font-size: 13px; padding: 8px 2px; }
-  #toast { margin-top: 12px; font-size: 12px; color: var(--sub); min-height: 18px; }
-  #toast.err { color: var(--danger); }
+  /* 提示浮在底部中央：原来跟在内容流末尾，词库列表一长就滚到屏幕外，
+     用户点了导入看不到任何反馈（实际已经导入成功） */
+  #toast {
+    position: fixed; left: 50%; bottom: 22px;
+    transform: translateX(-50%) translateY(6px);
+    max-width: 72%; padding: 8px 14px; border-radius: 8px;
+    background: rgba(31, 35, 40, .92); color: #fff;
+    font-size: 12.5px; line-height: 1.5; text-align: center;
+    opacity: 0; pointer-events: none; z-index: 40;
+    transition: opacity .18s ease, transform .18s ease;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.err { background: rgba(229, 72, 77, .95); }
 
   .overlay {
     position: fixed; inset: 0; background: rgba(15, 18, 24, .18);

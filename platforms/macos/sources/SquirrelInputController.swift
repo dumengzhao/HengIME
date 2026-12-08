@@ -789,123 +789,63 @@ final class SquirrelInputController: IMKInputController {
     openSettingsPage(nil)
   }
 
-  /// 打开设置：默认自有窗口；窗口起不来（或开关选了浏览器）就开浏览器。
-  /// 不再有 Slint 原生页兜底。
+  /// 打开设置：页面由输入法进程里的 HTTP 服务提供（懒启动、常驻）。
+  /// 开关选窗口 → 拉起助手窗口；否则（或窗口起不来）→ 默认浏览器。
   private func openSettingsPage(_ page: String?) {
+    guard let url = Self.settingsURL(page: page) else {
+      Self.openFallbackPage(reason: "输入法进程里的设置服务没起来")
+      return
+    }
+    if Self.openMode() == "browser" {
+      HengWindowRenderer.log("SETTINGS open browser \(url.absoluteString)")
+      NSWorkspace.shared.open(url)
+      return
+    }
     guard let helper = Self.settingsHelperURL() else {
-      HengWindowRenderer.log("SETTINGS helper missing")
-      Self.openFallbackPage(reason: "找不到设置助手 HengSettings.app")
+      HengWindowRenderer.log("SETTINGS helper missing → browser")
+      NSWorkspace.shared.open(url)
       return
     }
-    let mode = Self.openMode()
-    let ready = Self.readyURL()
-    let stamp = Date()
+    // 已运行的助手不会再起进程（只收到 Reopen），把最新地址落到文件里让它重载
+    let urlFile = SquirrelApp.userDir.appendingPathComponent(".heng/settings.url")
+    try? FileManager.default.createDirectory(at: urlFile.deletingLastPathComponent(),
+                                             withIntermediateDirectories: true)
+    try? url.absoluteString.write(to: urlFile, atomically: true, encoding: .utf8)
 
-    // 已经有实例在跑：浏览器模式直接用它的接口；窗口模式继续走启动（会去通知它显示）
-    if mode == "browser", Self.helperRunning(helper) {
-      if let info = Self.readReady() {
-        Self.openInBrowser(info, page: page)
-      } else {
-        Self.openFallbackPage(reason: "设置助手在运行，但没有可用的就绪信息")
-      }
-      return
-    }
-    var args = [
-      "--user", SquirrelApp.userDir.path,
-      "--shared", Bundle.main.sharedSupportPath ?? "",
-      "--ready-file", ready.path,
-    ]
+    var args = ["--user", SquirrelApp.userDir.path, "--url", url.absoluteString]
     if let page { args += ["--page", page] }
-    if mode == "browser" { args += ["--serve"] }
-
     let cfg = NSWorkspace.OpenConfiguration()
     cfg.arguments = args
-    // 浏览器模式只是拉起一个本地接口，别把它拉到前台（会在程序坞里跳图标）
-    cfg.activates = mode != "browser"
+    cfg.activates = true
     NSWorkspace.shared.openApplication(at: helper, configuration: cfg) { _, err in
       if let err {
-        HengWindowRenderer.log("SETTINGS launch failed: \(err.localizedDescription)")
-        Self.openFallbackPage(reason: "设置助手启动失败：\(err.localizedDescription)")
-        return
-      }
-      if mode == "browser" {
-        Self.waitForNewReady(ready, since: stamp, tries: 30) { info in
-          if let info { Self.openInBrowser(info, page: page) }
-          else { Self.openFallbackPage(reason: "设置助手没有写出就绪信息") }
-        }
-        return
-      }
-      Self.waitForWindow(ready, helper: helper, tries: 40) { info in
-        if let info, info.window { return }   // 窗口已经出来了
-        if let info { Self.openInBrowser(info, page: page) }
-        else { Self.openFallbackPage(reason: "设置窗口没能打开") }
+        // 窗口起不来：不管开关，直接开浏览器
+        HengWindowRenderer.log("SETTINGS window failed: \(err.localizedDescription) → browser")
+        NSWorkspace.shared.open(url)
       }
     }
   }
 
-  // MARK: - 设置：打开方式与就绪文件
-
-  private struct ReadyInfo {
-    let port: Int
-    let token: String
-    let window: Bool
+  /// 让 core 起本地服务并拿到带 token 的地址
+  private static func settingsURL(page: String?) -> URL? {
+    let raw: UnsafeMutablePointer<CChar>?
+    if let page {
+      raw = page.withCString { heng_settings_url($0) }
+    } else {
+      raw = heng_settings_url(nil)
+    }
+    guard let raw else { return nil }
+    defer { heng_free_string(raw) }
+    return URL(string: String(cString: raw))
   }
 
-  /// 与设置助手约定的固定位置：user/.heng/settings.ready
-  private static func readyURL() -> URL {
-    SquirrelApp.userDir.appendingPathComponent(".heng/settings.ready")
-  }
+  // MARK: - 设置：打开方式
 
   /// 打开方式开关（设置 → 服务 里切换）；默认窗口
   private static func openMode() -> String {
     let p = SquirrelApp.userDir.appendingPathComponent(".heng/open_mode")
     let s = (try? String(contentsOf: p, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     return s == "browser" ? "browser" : "window"
-  }
-
-  private static func readReady() -> ReadyInfo? {
-    guard let data = try? Data(contentsOf: readyURL()),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let port = obj["port"] as? Int, port > 0,
-          let token = obj["token"] as? String, !token.isEmpty else { return nil }
-    return ReadyInfo(port: port, token: token, window: (obj["window"] as? Bool) ?? false)
-  }
-
-  /// 浏览器模式：等新的一份就绪信息（文件是上一次实例留下的也算旧）
-  private static func waitForNewReady(_ url: URL, since stamp: Date, tries: Int,
-                                      _ done: @escaping (ReadyInfo?) -> Void) {
-    let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-    if let mtime, mtime >= stamp, let info = readReady() { done(info); return }
-    guard tries > 0 else { done(nil); return }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-      waitForNewReady(url, since: stamp, tries: tries - 1, done)
-    }
-  }
-
-  /// 窗口模式：等 window:true。已经退出的助手留下的旧文件不能算数，
-  /// 所以还要确认进程在跑。
-  private static func waitForWindow(_ url: URL, helper: URL, tries: Int,
-                                    _ done: @escaping (ReadyInfo?) -> Void) {
-    if let info = readReady(), info.window, helperRunning(helper) { done(info); return }
-    guard tries > 0 else { done(readReady()); return }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-      waitForWindow(url, helper: helper, tries: tries - 1, done)
-    }
-  }
-
-  private static func helperRunning(_ helper: URL) -> Bool {
-    let target = helper.standardizedFileURL
-    return NSWorkspace.shared.runningApplications.contains {
-      $0.bundleURL?.standardizedFileURL == target
-    }
-  }
-
-  private static func openInBrowser(_ info: ReadyInfo, page: String?) {
-    var s = "http://127.0.0.1:\(info.port)/?t=\(info.token)"
-    if let page { s += "&page=\(page)" }
-    guard let url = URL(string: s) else { return }
-    HengWindowRenderer.log("SETTINGS open browser \(s)")
-    NSWorkspace.shared.open(url)
   }
 
   /// 连助手都起不来时的最简兜底页（写到临时文件用默认浏览器打开）

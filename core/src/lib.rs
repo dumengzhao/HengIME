@@ -30,6 +30,7 @@ pub use heng_dict::dict_pack;
 pub mod engine;
 pub mod global;
 pub mod settings;
+pub mod settings_http;
 pub mod sync;
 pub mod tools_data;
 

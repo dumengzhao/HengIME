@@ -35,7 +35,7 @@ pub struct MemeItem {
 struct SearchResp {
     #[serde(default)]
     data: Vec<MemeItem>,
-    /// 命中总数（服务端上限 5000）。分页靠 offset + limit，page 参数无效。
+    /// 命中总数（服务端上限 5000）。分页用 offset + limit，见 search 的说明。
     #[serde(default)]
     total: usize,
 }
@@ -84,14 +84,20 @@ pub fn api_key(user: &Path) -> Option<String> {
 }
 
 /// 搜索斗图。q 支持中文、拼音与英文（服务端自己匹配）。
-/// 分页参数是 offset + limit（limit 最大 50，page 参数无效），
-/// 返回这一页的图片与命中总数。
+///
+/// 分页只认 `offset` + `limit`（limit 上限 50，传大也按 50 截断）；
+/// `page` / `skip` / `start` 这类参数服务端一律忽略，别再加了。
+///
+/// 匿名（无 key）时服务端只给第一页：offset>0 返回空数组、total=1，
+/// 所以翻页必须配 API Key（Linux 端那次也是带 key 验的）。
+/// 个别关键词第二页也可能返回空（服务端索引没铺满），按「没有更多了」处理。
 pub fn search(
     key: &str,
     q: &str,
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<MemeItem>, usize), String> {
+    let limit = limit.clamp(1, 50);
     // API Key 可选：memecub 的公开搜索不带 Authorization 也能用；
     // 配了 key 就带上（额度/私有结果），没配也不该把功能锁死。
     let mut req = agent().get(API);

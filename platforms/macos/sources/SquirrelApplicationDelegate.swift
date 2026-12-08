@@ -148,6 +148,21 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   func setupRime() {
     createDirIfNotExist(path: SquirrelApp.userDir)
     createDirIfNotExist(path: SquirrelApp.logDir)
+    terminateStaleSettingsHelper()
+  }
+
+  /// 输入法重启后，之前开着的设置窗口指向的是**已死的端口/token**。
+  /// 它不会自己变好（旧进程里没有新逻辑），表现为「第一次打开设置什么都不响应」。
+  /// 输入法一启动就把残留的助手关掉，下次打开自然是新进程 + 新地址。
+  private func terminateStaleSettingsHelper() {
+    let helper = Bundle.main.bundleURL
+      .appendingPathComponent("Contents/Helpers/HengSettings.app")
+      .standardizedFileURL
+    for app in NSWorkspace.shared.runningApplications
+    where app.bundleURL?.standardizedFileURL == helper {
+      HengWindowRenderer.log("SETTINGS 关掉重启前的旧助手 pid=\(app.processIdentifier)")
+      app.terminate()
+    }
   }
 
   /// 系统级键盘事件捕获（CGEventTap）。

@@ -1,0 +1,14 @@
+[package]
+name = "heng-settings-core"
+version = "0.1.0"
+edition = "2021"
+
+# 设置逻辑（写 *.custom.yaml / 词库包 / 运行时命令），只依赖 std + serde_yaml。
+# 输入法进程（core）和独立设置助手（settings-app）共用这一份。
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+# 词库上传（base64）
+base64 = "0.22"
+heng-dict = { path = "../heng-dict" }

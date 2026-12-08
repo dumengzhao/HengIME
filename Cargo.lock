@@ -1511,6 +1511,7 @@ dependencies = [
  "axum",
  "getrandom 0.3.4",
  "heng-dict",
+ "heng-settings-core",
  "image",
  "png",
  "serde",
@@ -1529,6 +1530,18 @@ dependencies = [
 name = "heng-dict"
 version = "0.1.0"
 dependencies = [
+ "serde_yaml",
+ "sha2",
+]
+
+[[package]]
+name = "heng-settings-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "heng-dict",
+ "serde",
+ "serde_json",
  "serde_yaml",
 ]
 

@@ -301,7 +301,7 @@ pub extern "C" fn heng_describe() -> *const c_char {
                 "heng_sync_user_data", "heng_get_state_label_abbreviated",
                 "heng_config_open_schema", "heng_config_get_double",
                 "heng_clear", "heng_free_string", "heng_last_error",
-                "heng_settings_show", "heng_settings_hide",
+                "heng_settings_show", "heng_settings_hide", "heng_settings_url",
                 "heng_tools_show", "heng_tools_hide",
                 "heng_emoji_show", "heng_emoji_hide",
                 "heng_symbols_show", "heng_symbols_hide",
@@ -1693,13 +1693,20 @@ pub extern "C" fn heng_dict_import(path: *const c_char) -> c_int {
                         crate::global::deploy_and_reload(e);
                     }
                 });
-                let (name, n) = &v[0];
-                crate::ui::ui_log(&format!("heng_dict_import ok: {name} {n} 条"));
+                let r = &v[0];
+                let (name, n, skipped) = (&r.name, r.entries, r.skipped);
+                crate::ui::ui_log(&format!(
+                    "heng_dict_import ok: {name} {n} 条 skipped={skipped}"
+                ));
                 crate::ui::ui_settings_show_notice(
                     crate::ui::PAGE_DICT_FOR_MENU,
-                    format!("已导入 {name}（{n} 条）"),
+                    if skipped {
+                        format!("词库「{name}」之前导入过，已跳过")
+                    } else {
+                        format!("已导入 {name}（{n} 条）")
+                    },
                 );
-                *n as c_int
+                n as c_int
             }
             Ok(_) => {
                 crate::ui::ui_settings_show_notice(
@@ -2466,6 +2473,19 @@ pub extern "C" fn heng_config_get_double(
 }
 
 // ---- 内存释放 ----
+
+/// 设置页地址（带 token）：跑在输入法进程里的 HTTP 服务，懒启动。
+/// page 可传 "about" / "dict" / NULL；返回串用 heng_free_string 释放。
+#[no_mangle]
+pub extern "C" fn heng_settings_url(page: *const c_char) -> *mut c_char {
+    let p = crate::settings_http::page_from_cstr(page);
+    match crate::settings_http::url(p.as_deref()) {
+        Some(u) => CString::new(u)
+            .map(|c| c.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn heng_free_string(s: *mut c_char) {

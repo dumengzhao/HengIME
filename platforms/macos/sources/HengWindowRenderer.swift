@@ -643,6 +643,9 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
     field.font = NSFont.systemFont(ofSize: 13)
     field.placeholderString = "搜索斗图（拼音/英文，如 wuyu）"
     field.focusRingType = .none
+    // 只认「回车/点放大镜」：默认 false 会在每敲一个字后自动发 action，
+    // 结果就是还没确认就开始搜（列表中途闪好几次）。
+    field.sendsWholeSearchString = true
     field.target = self
     field.action = #selector(memeSearchSubmitted(_:))
     field.delegate = self

@@ -8,23 +8,16 @@
 // %TEMP%\heng-settings.log（main 里统一兜）。
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-mod config;
-mod http;
+use heng_settings_core::ipc_reply;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
-
-use config::Config;
-use heng_dict::dict_pack;
 
 const HTML: &str = include_str!("../ui/index.html");
 /// 内联 <script> 在 loadHTMLString 下不执行（实测），改由 Rust 注入
@@ -32,8 +25,9 @@ const APP_JS: &str = include_str!("../ui/app.js");
 
 #[derive(Clone, Debug)]
 enum UserEvent {
+    /// 已有窗口换到新的设置地址（输入法进程重启后端口/token 变了）
+    LoadUrl(String),
     Eval(String),
-    ImportPicked(Vec<PathBuf>),
     Show,
     /// 已有实例：切到指定页再显示（关于/服务等）
     ShowPage(String),
@@ -122,8 +116,8 @@ fn run() -> wry::Result<()> {
     let mut user = default_user_dir();
     let mut shared: Option<PathBuf> = None;
     let mut start_page: Option<String> = None;
-    let mut serve_only = false;
-    let mut ready_file: Option<PathBuf> = None;
+    // 输入法进程给的设置页地址（core 里的 HTTP 服务）；给了就只当窗口壳用
+    let mut start_url: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -144,11 +138,10 @@ fn run() -> wry::Result<()> {
                     shared = Some(PathBuf::from(v));
                 }
             }
-            "--serve" => serve_only = true,
-            "--ready-file" => {
+            "--url" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    ready_file = Some(PathBuf::from(v));
+                    start_url = Some(v.clone());
                 }
             }
             _ => {}
@@ -156,61 +149,10 @@ fn run() -> wry::Result<()> {
         i += 1;
     }
 
-    // 本地 HTTP 接口：浏览器模式的主入口，窗口模式也开着（页面同一份）
-    let http_user = user.clone();
-    let http_shared = shared.clone();
-    let http_dispatch: std::sync::Arc<http::Dispatch> = std::sync::Arc::new(move |cmd, args| {
-        dispatch(cmd, args, &http_user, http_shared.as_deref(), None)
-    });
-    let mut server = match http::start(http_dispatch, HTML, APP_JS, user.clone()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            eprintln!("[settings] 本地接口启动失败: {e}");
-            None
-        }
-    };
-
-    // 无窗口模式要先把 app 设成「配件」：否则程序坞里会出现一个跳动图标，
-    // 又没有窗口可点（用户看到的就是「图标一直跳、点了没反应」）。
-    let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    #[cfg(target_os = "macos")]
-    {
-        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-        event_loop.set_activation_policy(if serve_only {
-            ActivationPolicy::Accessory
-        } else {
-            ActivationPolicy::Regular
-        });
-    }
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    if serve_only {
-        // 无窗口：只等浏览器来取页面；30 分钟没请求就退出
-        let Some(s) = server.take() else { std::process::exit(2) };
-        write_ready(&user, ready_file.as_deref(), s.port, &s.token, false);
-        println!("[settings] serve 模式 http://127.0.0.1:{}", s.port);
-        let idle_user = user.clone();
-        let mut next_check = Instant::now() + Duration::from_secs(20);
-        event_loop.run(move |_event, _, control_flow| {
-            *control_flow = ControlFlow::WaitUntil(next_check);
-            if Instant::now() >= next_check {
-                if s.idle_secs() > 30 * 60 {
-                    cleanup(&idle_user);
-                    *control_flow = ControlFlow::Exit;
-                } else {
-                    next_check = Instant::now() + Duration::from_secs(20);
-                }
-            }
-        });
-        return Ok(());
-    }
-
-    // 先把端口发给外壳：窗口即使建不出来，外壳也能退回浏览器
-    if let Some(s) = server.as_ref() {
-        write_ready(&user, ready_file.as_deref(), s.port, &s.token, false);
-    }
-
-    if notify_existing(&user, start_page.as_deref()) {
+    if notify_existing(&user, start_page.as_deref(), start_url.as_deref()) {
         return Ok(());
     }
     spawn_show_listener(&user, proxy.clone());
@@ -228,16 +170,12 @@ fn run() -> wry::Result<()> {
         use tao::platform::windows::WindowBuilderExtWindows;
         builder.with_taskbar_icon(app_icon())
     };
-    // 窗口建不出来（缺 WebView2 运行时、GTK 环境异常等）不退出：
-    // 留着 HTTP 接口让外壳退回浏览器
+    // 窗口建不出来（缺 WebView2 运行时、GTK 环境异常等）就退出，
+    // 外壳会收到启动失败并退回浏览器
     let window = match builder.build(&event_loop) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("[settings] 创建窗口失败: {e}");
-            if let Some(s) = server.as_ref() {
-                write_ready(&user, ready_file.as_deref(), s.port, &s.token, false);
-                serve_loop(s);
-            }
             return Ok(());
         }
     };
@@ -296,7 +234,9 @@ fn run() -> wry::Result<()> {
         html = html.replacen("</body>", &tag, 1);
     }
     #[cfg(target_os = "linux")]
-    let url = {
+    let url = if let Some(u) = &start_url {
+        u.clone()
+    } else {
         // 清掉上次被强杀的进程留下的页面（文件名带 pid，正常退出会自己删）
         if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
             for e in rd.flatten() {
@@ -331,27 +271,29 @@ fn run() -> wry::Result<()> {
         wry::WebContext::new(dir)
     };
     #[cfg(target_os = "windows")]
-    let builder = WebViewBuilder::new_with_web_context(&mut web_ctx).with_html(HTML);
+    let builder = match &start_url {
+        Some(u) => WebViewBuilder::new_with_web_context(&mut web_ctx).with_url(u.as_str()),
+        None => WebViewBuilder::new_with_web_context(&mut web_ctx).with_html(HTML),
+    };
     #[cfg(target_os = "macos")]
-    let builder = WebViewBuilder::new().with_html(HTML);
+    let builder = match &start_url {
+        Some(u) => WebViewBuilder::new().with_url(u.as_str()),
+        None => WebViewBuilder::new().with_html(HTML),
+    };
     // Linux/GTK：窗口必须先 realize（有 GdkWindow）再建 WebView，否则
     // webview 挂不上去、页面永远不加载（表现就是空白）。
     #[cfg(target_os = "linux")]
     window.set_visible(true);
-    let ready_path = ready_file.clone();
-    let ready_user = user.clone();
-    let ready_port = server.as_ref().map(|s| s.port).unwrap_or(0);
-    let ready_token = server.as_ref().map(|s| s.token.clone()).unwrap_or_default();
+    // --url 模式页面由输入法进程提供，脚本已经在页面里，不再注入
+    let from_url = start_url.is_some();
     let builder = builder
         .with_on_page_load_handler(move |event, _url| {
             if matches!(event, wry::PageLoadEvent::Finished) {
-                // 页面真的加载出来了才告诉外壳「窗口可用」
-                if ready_port != 0 {
-                    write_ready(&ready_user, ready_path.as_deref(), ready_port, &ready_token, true);
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = load_proxy.send_event(UserEvent::Eval(app_js.clone()));
+                if !from_url {
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = load_proxy.send_event(UserEvent::Eval(app_js.clone()));
+                    }
                 }
                 let _ = &load_proxy;
             }
@@ -382,6 +324,11 @@ fn run() -> wry::Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let webview = builder.build(&window)?;
+    // 输入法重启后端口/token 会变：每 2 秒看一眼外壳写的地址文件，变了就换过去。
+    // 不能只靠 Reopen —— 窗口还开着时 macOS 不会再发 Reopen（只激活），
+    // 那样第一次打开会一直用旧地址，直到关窗重开。
+    let mut loaded_url: Option<String> = start_url.clone();
+    let mut next_url_check = Instant::now() + Duration::from_secs(2);
     let keepalive: u64 = std::env::var("HENG_SETTINGS_KEEPALIVE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -392,7 +339,7 @@ fn run() -> wry::Result<()> {
     event_loop.run(move |event, _, control_flow| {
         *control_flow = match deadline {
             Some(d) => ControlFlow::WaitUntil(d),
-            None => ControlFlow::Wait,
+            None => ControlFlow::WaitUntil(next_url_check),
         };
         match event {
             // AppKit 启动完成后才能稳定设图标（早于 Init 会被 LaunchServices 覆盖）
@@ -415,6 +362,16 @@ fn run() -> wry::Result<()> {
             Event::MainEventsCleared => {
                 #[cfg(target_os = "linux")]
                     set_webview_bounds(&webview, &window);
+                // 地址文件变了就换页面（输入法重启后端口/token 变了）
+                if Instant::now() >= next_url_check {
+                    next_url_check = Instant::now() + Duration::from_secs(2);
+                    if let Some(u) = read_url_file(&user) {
+                        if loaded_url.as_deref() != Some(u.as_str()) {
+                            loaded_url = Some(u.clone());
+                            let _ = webview.load_url(&u);
+                        }
+                    }
+                }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -440,7 +397,17 @@ fn run() -> wry::Result<()> {
                 deadline = None;
                 window.set_visible(true);
                 window.set_focus();
-                let _ = webview.evaluate_script("window.__reload && window.__reload()");
+                // 输入法重启后端口/token 会变；外壳把新地址写在 user/.heng/settings.url。
+                // 已运行的实例只会收到 Reopen（LaunchServices 不会再起进程），
+                // 所以这里按文件重新加载，而不是只刷新旧地址。
+                match read_url_file(&user) {
+                    Some(u) => {
+                        let _ = webview.load_url(&u);
+                    }
+                    None => {
+                        let _ = webview.evaluate_script("window.__reload && window.__reload()");
+                    }
+                }
             }
             Event::UserEvent(UserEvent::Show) => {
                 deadline = None;
@@ -456,11 +423,12 @@ fn run() -> wry::Result<()> {
                     "window.__setPage && window.__setPage(\"{p}\"); window.__reload && window.__reload()"
                 ));
             }
-            Event::UserEvent(UserEvent::Eval(js)) => {
-                let _ = webview.evaluate_script(&js);
+            Event::UserEvent(UserEvent::LoadUrl(u)) => {
+                let _ = webview.load_url(&u);
+                window.set_visible(true);
+                window.set_focus();
             }
-            Event::UserEvent(UserEvent::ImportPicked(paths)) => {
-                let js = import_js(&user, shared.as_deref(), &paths);
+            Event::UserEvent(UserEvent::Eval(js)) => {
                 let _ = webview.evaluate_script(&js);
             }
             _ => {}
@@ -491,463 +459,15 @@ fn default_user_dir() -> PathBuf {
 
 /// IPC：{ id, cmd, args } -> window.__reply(id, {ok,data|error})
 fn handle_ipc(body: &str, user: &Path, shared: Option<&Path>, proxy: &EventLoopProxy<UserEvent>) {
-    let (id, payload) = ipc_reply(body, user, shared, Some(proxy));
+    let (id, payload) = ipc_reply(body, user, shared);
     let _ = proxy.send_event(UserEvent::Eval(format!(
         "window.__reply({id}, {payload})"
     )));
 }
 
-/// 纯逻辑版：HTTP 接口与窗口 IPC 共用。proxy 为 None 表示没有 UI 事件循环
-/// （浏览器模式），需要往页面推消息的命令会返回错误。
-fn ipc_reply(
-    body: &str,
-    user: &Path,
-    shared: Option<&Path>,
-    proxy: Option<&EventLoopProxy<UserEvent>>,
-) -> (u64, Value) {
-    let Ok(v) = serde_json::from_str::<Value>(body) else {
-        return (0, json!({ "ok": false, "error": "bad json" }));
-    };
-    let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
-    let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
-    let args = v.get("args").cloned().unwrap_or(Value::Null);
-    let payload = match dispatch(cmd, &args, user, shared, proxy) {
-        Ok(data) => json!({ "ok": true, "data": data }),
-        Err(e) => json!({ "ok": false, "error": e }),
-    };
-    (id, payload)
-}
-
-/// 登录态巡检最短间隔：前端每秒轮询都会来问一次，节流到 15 秒一次。
-/// 被管理端断开的设备因此最迟十几秒就能在界面上变成未登录。
-const LOGIN_CHECK_MS: u64 = 15_000;
-
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn dispatch(
-    cmd: &str,
-    args: &Value,
-    user: &Path,
-    shared: Option<&Path>,
-    proxy: Option<&EventLoopProxy<UserEvent>>,
-) -> Result<Value, String> {
-    let cfg = Config::new(user, shared);
-    let pay = match cmd {
-        "state.load" => Ok(state_json(user, shared, &cfg)),
-        // 轻量轮询：只读 state.json + 登录结果，不扫词库、不解析 yaml
-        "state.poll" => Ok(poll_json(user)),
-        "shell.setOpenMode" => {
-            let mode = args.get("mode").and_then(|x| x.as_str()).unwrap_or("window");
-            write_open_mode(user, mode)?;
-            Ok(json!({ "mode": mode }))
-        }
-        "dict.toggle" => {
-            let name = args.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
-            match dict_pack::set_enabled(user, shared, name, on) {
-                Ok(changed) => {
-                    if changed {
-                        touch_reload(user);
-                    }
-                    Ok(json!({ "changed": changed }))
-                }
-                Err(e) => Err(e),
-            }
-        }
-        "dict.remove" => {
-            let name = args.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            match dict_pack::remove_pack(user, shared, name) {
-                Ok(_) => {
-                    touch_reload(user);
-                    Ok(json!({}))
-                }
-                Err(e) => Err(e),
-            }
-        }
-        "dict.import" => {
-            // 浏览器模式没有 UI 事件循环，文件选择框弹不出来
-            let Some(p) = proxy.cloned() else {
-                return Err("浏览器模式不支持文件选择：请用窗口模式导入，或把词库放进词库目录".into());
-            };
-            std::thread::spawn(move || {
-                let picked = rfd::FileDialog::new()
-                    .add_filter("细胞词库", &["scel", "qcel"])
-                    .set_title("选择搜狗 / QQ 细胞词库")
-                    .pick_files();
-                match picked {
-                    Some(paths) => {
-                        let _ = p.send_event(UserEvent::ImportPicked(paths));
-                    }
-                    None => {
-                        let _ = p.send_event(UserEvent::Eval(
-                            "window.__import_cancelled && window.__import_cancelled()".into(),
-                        ));
-                    }
-                }
-            });
-            return Ok(json!({ "picking": true }));
-        }
-        "schema.default" => {
-            let id = args.get("id").and_then(|x| x.as_str()).unwrap_or("");
-            let mut ids: Vec<String> = cfg.schemas().into_iter().map(|s| s.id).collect();
-            ids.retain(|x| x != id);
-            if !id.is_empty() {
-                ids.insert(0, id.to_string());
-            }
-            cfg.set_schema_order(&ids)?;
-            touch_reload(user);
-            Ok(json!({}))
-        }
-        "appearance.inline" => {
-            let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(true);
-            cfg.set_inline(on)?;
-            cfg.push_cmd("theme")?;
-            Ok(json!({}))
-        }
-        "appearance.font" => {
-            let n = args.get("n").and_then(|x| x.as_i64()).unwrap_or(16).clamp(14, 20);
-            cfg.set_font(n)?;
-            cfg.push_cmd("theme")?;
-            Ok(json!({}))
-        }
-        "appearance.weight" => {
-            let which = args.get("which").and_then(|x| x.as_str()).unwrap_or("text");
-            let value = args.get("value").and_then(|x| x.as_i64()).unwrap_or(400);
-            cfg.set_weight(which, value)?;
-            cfg.push_cmd("theme")?;
-            Ok(json!({}))
-        }
-        "appearance.color" => {
-            let key = args.get("key").and_then(|x| x.as_str()).unwrap_or("");
-            let hex = args.get("hex").and_then(|x| x.as_str()).unwrap_or("");
-            // 四项都允许「不填充」（与 core 的 COLOR_ALLOW_TRANSPARENT 一致）
-            let transparent_ok = hex == "transparent";
-            if !config::COLOR_KEYS.contains(&key) || !(hex.starts_with('#') || transparent_ok) {
-                return Err(format!("非法颜色项：{key} {hex}"));
-            }
-            cfg.set_color(key, hex)?;
-            cfg.push_cmd("theme")?;
-            Ok(json!({}))
-        }
-        "keys.set" => {
-            let g = |k: &str| args.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-            cfg.set_keys(g("simp"), g("punct"), g("full"))?;
-            touch_reload(user);
-            Ok(json!({}))
-        }
-        "punct.set" => {
-            let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
-            cfg.push_cmd(&format!("option ascii_punct {}", if on { 1 } else { 0 }))?;
-            Ok(json!({}))
-        }
-        // 斗图搜索 API Key：不入配置文件（避免被同步/提交），单独存
-        // <user>/.heng/memecub.key，core 的 meme::api_key 直接读它。
-        "meme.key.get" => {
-            let p = user.join(".heng/memecub.key");
-            let key = std::fs::read_to_string(p).unwrap_or_default();
-            Ok(json!({ "key": key.trim() }))
-        }
-        "meme.key.set" => {
-            let key = args
-                .get("key")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let dir = user.join(".heng");
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let p = dir.join("memecub.key");
-            if key.is_empty() {
-                let _ = std::fs::remove_file(&p);
-            } else {
-                std::fs::write(&p, &key).map_err(|e| e.to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-                }
-            }
-            Ok(json!({}))
-        }
-        // 候选行为开关：core 的功能位（heng/ 前缀），走同一条 option 命令，
-        // core 只记录不灌 librime，下一键起生效
-        "feature.set" => {
-            let key = match args.get("key").and_then(|x| x.as_str()).unwrap_or("") {
-                "english_priority" => "heng/english_priority",
-                "emoji_candidates" => "heng/emoji_candidates",
-                _ => return Err("未知开关".into()),
-            };
-            let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
-            cfg.push_cmd(&format!("option {key} {}", if on { 1 } else { 0 }))?;
-            Ok(json!({}))
-        }
-        "service" => {
-            let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("");
-            match action {
-                "open-user" => open_dir(user),
-                "backup" => {
-                    let _ = cfg.push_cmd("service backup");
-                }
-                "" => {}
-                other => cfg.push_cmd(&format!("service {other}"))?,
-            }
-            Ok(json!({}))
-        }
-        "sync" => {
-            let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("");
-            if !action.is_empty() {
-                cfg.push_cmd(&format!("sync {action}"))?;
-            }
-            Ok(json!({}))
-        }
-        // 登录态巡检：让输入法进程发一次设备注册（不碰 librime），令牌被作废
-        // 或设备被管理端断开时它会清令牌、把状态写成 revoked，下一秒轮询即变。
-        "sync.check" => {
-            static LAST: AtomicU64 = AtomicU64::new(0);
-            let now = unix_ms();
-            let last = LAST.load(Ordering::Relaxed);
-            if now.saturating_sub(last) >= LOGIN_CHECK_MS
-                && LAST
-                    .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-            {
-                cfg.push_cmd("sync check")?;
-            }
-            Ok(json!({}))
-        }
-        // 带令牌打开管理后台：账号只有一套，这里登录拿到的令牌就是后台令牌，
-        // 拼进 `/admin#t=<token>` 即可免口令进主界面（管理页读到后立刻落
-        // localStorage 并从地址栏抹掉）。未登录时没有令牌，直接拒绝。
-        "sync.openAdmin" => {
-            let (server, token) = sync_login(user)
-                .ok_or("还没登录同步账号：先点上面的「登录」，登录过的账号本身就能进后台")?;
-            open_url(&admin_url(&server, &token))?;
-            Ok(json!({}))
-        }
-        // 登录由输入法进程发请求（它有 sync 的状态与定时器），这里只投递请求：
-        // 写 .heng/sync_login → core 执行 → 结果落 .heng/sync_login_result → 前端轮询
-        "sync.login" => {
-            let s = |k: &str| args.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-            let (server, username) = (s("server"), s("username"));
-            let password = args.get("password").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            if server.is_empty() || username.is_empty() || password.is_empty() {
-                return Err("服务器、账号、密码都要填".into());
-            }
-            let dir = user.join(".heng");
-            std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败：{e}"))?;
-            let _ = std::fs::remove_file(dir.join("sync_login_result"));
-            let req = json!({ "server": server, "username": username, "password": password });
-            write_private(dir.join("sync_login"), req.to_string().as_bytes())
-                .map_err(|e| format!("写登录请求失败：{e}"))?;
-            Ok(json!({}))
-        }
-        "sync.loginAck" => {
-            let _ = std::fs::remove_file(user.join(".heng/sync_login_result"));
-            Ok(json!({}))
-        }
-        "reload" => {
-            touch_reload(user);
-            Ok(json!({}))
-        }
-        "openDir" => {
-            open_dir(user);
-            Ok(json!({}))
-        }
-        other => Err(format!("未知命令 {other}")),
-    };
-    pay
-}
-
-/// 轻量轮询用的数据（每秒一次，不能走 state.load 那套扫目录/解析 yaml）
-fn poll_json(user: &Path) -> Value {
-    let runtime = std::fs::read_to_string(user.join(".heng/state.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or(Value::Null);
-    let login = std::fs::read_to_string(user.join(".heng/sync_login_result"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    json!({ "runtime": runtime, "login": login })
-}
-
-/// 登录请求里有明文密码，落盘就设 0600（core 读完会立刻删）
-fn write_private(path: PathBuf, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opt = std::fs::OpenOptions::new();
-    opt.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opt.mode(0o600);
-    }
-    let mut f = opt.open(path)?;
-    // 文件已存在时 mode 不生效，显式再收紧一次
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    f.write_all(bytes)
-}
-
-fn state_json(user: &Path, shared: Option<&Path>, cfg: &Config) -> Value {
-    let packs: Vec<Value> = dict_pack::list(user, shared)
-        .into_iter()
-        .map(|p| {
-            json!({ "name": p.name, "entries": p.entries, "bytes": p.bytes, "enabled": p.enabled })
-        })
-        .collect();
-    let phrase = dict_pack::phrase_stats(user).map(|(n, b)| json!({ "entries": n, "bytes": b }));
-    // 输入法进程写回的运行时状态（选项 / 同步）；没有就是 null
-    let runtime = std::fs::read_to_string(user.join(".heng/state.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or(Value::Null);
-    json!({
-        "openMode": read_open_mode(user),
-        "runtime": runtime,
-        "version": env!("CARGO_PKG_VERSION"),
-        "user": user.display().to_string(),
-        "packs": packs,
-        "phrase": phrase,
-        "schemas": cfg.schemas(),
-        "appearance": cfg.appearance(),
-        "keys": cfg.keys(),
-        "asciiPunct": cfg.ascii_punct(),
-    })
-}
-
-fn import_js(user: &Path, shared: Option<&Path>, paths: &[PathBuf]) -> String {
-    let result = dict_pack::import_files(user, shared, paths);
-    let payload = match result {
-        Ok(v) if !v.is_empty() => {
-            touch_reload(user);
-            let names: Vec<String> = v.iter().map(|(n, c)| format!("{n}（{c} 条）")).collect();
-            json!({ "ok": true, "data": names.join("、") })
-        }
-        Ok(_) => json!({ "ok": false, "error": "没有可导入的词条" }),
-        Err(e) => json!({ "ok": false, "error": e }),
-    };
-    format!("window.__imported({payload})")
-}
-
-/// 设置打开方式：window（自有窗口，默认）/ browser（浏览器）
-fn open_mode_path(user: &Path) -> PathBuf {
-    user.join(".heng/open_mode")
-}
-
-fn read_open_mode(user: &Path) -> String {
-    std::fs::read_to_string(open_mode_path(user))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s == "window" || s == "browser")
-        .unwrap_or_else(|| "window".into())
-}
-
-fn write_open_mode(user: &Path, mode: &str) -> Result<(), String> {
-    if mode != "window" && mode != "browser" {
-        return Err("未知打开方式".into());
-    }
-    let dir = user.join(".heng");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(open_mode_path(user), mode).map_err(|e| e.to_string())
-}
-
-/// 把端口/token/窗口状态写给外壳（原子写：先写 .tmp 再 rename）
-fn write_ready(user: &Path, path: Option<&Path>, port: u16, token: &str, window: bool) {
-    let body = json!({ "port": port, "token": token, "window": window }).to_string();
-    let mut targets: Vec<PathBuf> = vec![user.join(".heng/settings.ready")];
-    if let Some(p) = path {
-        targets.push(p.to_path_buf());
-    }
-    for p in targets {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, &body).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
-    }
-}
-
-/// 没有窗口时保活：30 分钟无人访问就退出
-fn serve_loop(server: &http::Server) {
-    loop {
-        std::thread::sleep(Duration::from_secs(20));
-        if server.idle_secs() > 30 * 60 {
-            return;
-        }
-    }
-}
-
-fn touch_reload(user: &Path) {
-    let dir = user.join(".heng");
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join("reload"), b"1");
-}
-
-fn open_dir(dir: &Path) {
-    #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(dir).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = Command::new("explorer").arg(dir).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(dir).spawn();
-}
-
-/// 用系统默认浏览器打开一个 URL。
-///
-/// Windows 走 `rundll32 url.dll,FileProtocolHandler` 而不是 `cmd /c start`：
-/// 参数由 `Command` 逐个转义，不经过 cmd 的词法分析，URL 里的 `#` `&` `%`
-/// 不会被当成命令分隔符或变量展开。`explorer <url>` 也能开，但它对带 `#`
-/// 的地址会截断成目录路径。
-fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let spawned = Command::new("rundll32")
-        .arg("url.dll,FileProtocolHandler")
-        .arg(url)
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let spawned = Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = Command::new("xdg-open").arg(url).spawn();
-    spawned.map(|_| ()).map_err(|e| format!("拉起浏览器失败：{e}"))
-}
-
-/// 拼管理后台地址：`<server>/admin#t=<token>`。
-///
-/// 服务地址末尾的 `/` 要剥掉，否则拼出 `//admin`（多数服务器容忍，但没有理由
-/// 留这种地址）；令牌是 64 位 hex，不需要再编码，直接进 fragment。
-fn admin_url(server: &str, token: &str) -> String {
-    format!("{}/admin#t={}", server.trim_end_matches('/'), token)
-}
-
-/// 同步登录信息：`.heng/sync.yaml` 里的 `server_url` 与 `token`（core 维护）。
-///
-/// 令牌只在 core 的 SyncConfig 里，不写进 `.heng/state.json`（那是给界面看的
-/// 运行时状态，没必要把凭据也放进去）。没登录过就没有这个文件。
-fn sync_login(user: &Path) -> Option<(String, String)> {
-    let text = std::fs::read_to_string(user.join(".heng/sync.yaml")).ok()?;
-    let v: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
-    let get = |k: &str| {
-        v.get(k)
-            .and_then(|x| x.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    Some((get("server_url")?, get("token")?))
-}
-
 #[cfg(target_os = "linux")]
 fn cleanup(user: &Path) {
     remove_socket(user);
-    let _ = std::fs::remove_file(user.join(".heng/settings.ready"));
     let mut p = std::env::temp_dir();
     p.push(format!("heng-settings-{}.html", std::process::id()));
     let _ = std::fs::remove_file(p);
@@ -956,8 +476,13 @@ fn cleanup(user: &Path) {
 #[cfg(not(target_os = "linux"))]
 fn cleanup(user: &Path) {
     remove_socket(user);
-    // 就绪文件代表「窗口/接口还活着」：退出时删掉，否则外壳会把旧文件当成窗口已开
-    let _ = std::fs::remove_file(user.join(".heng/settings.ready"));
+}
+
+/// 外壳写下的最新设置页地址（输入法重启后换端口/token 用）
+fn read_url_file(user: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(user.join(".heng/settings.url")).ok()?;
+    let s = s.trim().to_string();
+    if s.starts_with("http://127.0.0.1:") { Some(s) } else { None }
 }
 
 fn remove_socket(user: &Path) {
@@ -967,15 +492,18 @@ fn remove_socket(user: &Path) {
 }
 
 #[cfg(unix)]
-fn notify_existing(user: &Path, page: Option<&str>) -> bool {
+fn notify_existing(user: &Path, page: Option<&str>, url: Option<&str>) -> bool {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     let path = user.join(".heng/settings.sock");
     if let Ok(mut s) = UnixStream::connect(&path) {
-        // 带页名时让已有实例切页（菜单「关于」走这条）
-        let msg = match page {
-            Some(p) => format!("page:{p}\n"),
-            None => "show\n".to_string(),
+        // 优先把新地址发过去：输入法重启后端口/token 会变，旧窗口得跟着换
+        let msg = match url {
+            Some(u) => format!("url:{u}\n"),
+            None => match page {
+                Some(p) => format!("page:{p}\n"),
+                None => "show\n".to_string(),
+            },
         };
         let _ = s.write_all(msg.as_bytes());
         return true;
@@ -992,7 +520,7 @@ fn port_file(user: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn notify_existing(user: &Path, page: Option<&str>) -> bool {
+fn notify_existing(user: &Path, page: Option<&str>, url: Option<&str>) -> bool {
     use std::io::Write;
     use std::net::TcpStream;
     let Ok(text) = std::fs::read_to_string(port_file(user)) else {
@@ -1004,9 +532,12 @@ fn notify_existing(user: &Path, page: Option<&str>) -> bool {
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
         return false;
     };
-    let msg = match page {
-        Some(p) => format!("page:{p}\n"),
-        None => "show\n".to_string(),
+    let msg = match url {
+        Some(u) => format!("url:{u}\n"),
+        None => match page {
+            Some(p) => format!("page:{p}\n"),
+            None => "show\n".to_string(),
+        },
     };
     s.write_all(msg.as_bytes()).is_ok()
 }
@@ -1024,13 +555,16 @@ fn spawn_show_listener(user: &Path, proxy: EventLoopProxy<UserEvent>) {
     let _ = std::fs::write(port_file(user), addr.port().to_string());
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; 1024];
             let mut c = conn;
             let n = c.read(&mut buf).unwrap_or(0);
             let msg = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-            let ev = match msg.strip_prefix("page:") {
-                Some(p) if !p.is_empty() => UserEvent::ShowPage(p.to_string()),
-                _ => UserEvent::Show,
+            let ev = match msg.strip_prefix("url:") {
+                Some(u) if !u.is_empty() => UserEvent::LoadUrl(u.to_string()),
+                _ => match msg.strip_prefix("page:") {
+                    Some(p) if !p.is_empty() => UserEvent::ShowPage(p.to_string()),
+                    _ => UserEvent::Show,
+                },
             };
             let _ = proxy.send_event(ev);
         }
@@ -1048,14 +582,17 @@ fn spawn_show_listener(user: &Path, proxy: EventLoopProxy<UserEvent>) {
     let Ok(listener) = UnixListener::bind(&path) else { return };
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; 1024];
             let mut c = conn;
             let n = c.read(&mut buf).unwrap_or(0);
             let msg = String::from_utf8_lossy(&buf[..n]);
             let msg = msg.trim();
-            let ev = match msg.strip_prefix("page:") {
-                Some(p) if !p.is_empty() => UserEvent::ShowPage(p.to_string()),
-                _ => UserEvent::Show,
+            let ev = match msg.strip_prefix("url:") {
+                Some(u) if !u.is_empty() => UserEvent::LoadUrl(u.to_string()),
+                _ => match msg.strip_prefix("page:") {
+                    Some(p) if !p.is_empty() => UserEvent::ShowPage(p.to_string()),
+                    _ => UserEvent::Show,
+                },
             };
             let _ = proxy.send_event(ev);
         }
@@ -1091,42 +628,3 @@ fn set_dock_icon() {
 #[cfg(not(target_os = "macos"))]
 fn set_dock_icon() {}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admin_url_trims_trailing_slash() {
-        // 服务地址末尾带 `/` 时不能拼出 `//admin`
-        assert_eq!(
-            admin_url("http://127.0.0.1:8080/", "abc"),
-            "http://127.0.0.1:8080/admin#t=abc"
-        );
-        assert_eq!(
-            admin_url("https://example.com/heng/", "abc"),
-            "https://example.com/heng/admin#t=abc"
-        );
-    }
-
-    #[test]
-    fn sync_login_reads_core_yaml() {
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("heng-set-ut-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(dir.join(".heng")).unwrap();
-        // core 写的格式（yaml_quote 会给标量加单引号）
-        std::fs::write(
-            dir.join(".heng/sync.yaml"),
-            "# HengIME 同步配置（core 自动维护，勿手改）\nserver_url: 'http://h:1'\nusername: 'u'\n\
-             token: 't0k'\nenabled: true\ninterval_secs: 1800\n",
-        )
-        .unwrap();
-        assert_eq!(
-            sync_login(&dir),
-            Some(("http://h:1".to_string(), "t0k".to_string()))
-        );
-        // 没登录过（没有 .heng/sync.yaml）→ None，前端据此报「还没登录」
-        assert!(sync_login(&dir.join("nothing-here")).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

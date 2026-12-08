@@ -23,6 +23,12 @@ function ipc(cmd, args) {
   const id = ++seq;
   if (window.__hengHttp) {
     // 浏览器模式：没有 window.ipc，走本机 HTTP（同一套 {id,cmd,args} 协议）
+    //
+    // 必须带超时：输入法重启后旧端口可能被别的进程占着，连接会一直挂着，
+    // Promise 永不 settle —— 表现就是「点了没反应」，加载遮罩也一直不消失。
+    const ctl = new AbortController();
+    const ms = cmd === "dict.upload" ? 60000 : 15000;
+    const timer = setTimeout(() => ctl.abort(), ms);
     return fetch("/api", {
       method: "POST",
       headers: {
@@ -30,10 +36,12 @@ function ipc(cmd, args) {
         "X-Heng-Token": window.__hengToken || "",
       },
       body: JSON.stringify({ id, cmd, args: args || null }),
+      signal: ctl.signal,
     })
       .then((r) => r.json())
       .then((j) => (j && j.payload) || { ok: false, error: "bad reply" })
-      .catch(() => ({ ok: false, error: "本地接口不可用（设置助手可能已退出，请重新打开设置）" }));
+      .catch(() => ({ ok: false, error: "本地接口不可用（设置助手可能已退出，请重新打开设置）" }))
+      .finally(() => clearTimeout(timer));
   }
   return new Promise((resolve) => {
     pending.set(id, resolve);
@@ -47,24 +55,17 @@ window.__reply = (id, payload) => {
   if (fn) fn(payload);
 };
 
-window.__imported = (payload) => {
-  // 转换完成 ≠ 部署完成：部署在输入法进程后台跑，词库可用要等它结束
-  setToast(
-    payload.ok ? "已导入：" + payload.data + "（输入法后台部署中，稍等几秒可用）" : "导入失败：" + payload.error,
-    !payload.ok,
-  );
-  hideLoading();
-  if (payload.ok) load({ quiet: true });
-};
-
-window.__import_cancelled = () => hideLoading();
-
 // ---------- 通用 UI ----------
 
+let toastTimer = 0;
 function setToast(text, isErr) {
   const t = document.getElementById("toast");
   t.textContent = text || "";
-  t.className = isErr ? "err" : "";
+  t.className = text ? "show" + (isErr ? " err" : "") : "";
+  clearTimeout(toastTimer);
+  if (text) {
+    toastTimer = setTimeout(() => { t.className = ""; }, 3200);
+  }
 }
 
 let loadingSince = 0, loadingTimer = 0;
@@ -429,13 +430,98 @@ function pageDict() {
       setToast("已删除：" + p.name, false);
       load({ quiet: true });
     };
+    const ren = el("button", "row-del", "改名");
+    ren.onclick = (e) => {
+      e.stopPropagation();
+      startRenameDict(r, p.name);
+    };
     const r = row(p.name, p.entries + " 条 · " + (p.bytes / 1024).toFixed(0) + " KB");
     r.appendChild(pill);
+    r.appendChild(ren);
     r.appendChild(del);
     rows.appendChild(r);
   }
 
-  actions([{ text: "导入词库", onClick: async () => { showLoading("处理中…"); await ipc("dict.import"); } }]);
+  actions([{ text: "导入词库", onClick: pickAndImportDict }]);
+}
+
+/// 行内改名（窗口里没有 window.prompt，wry 没实现），回车提交、Esc 取消
+function startRenameDict(rowEl, oldName) {
+  const span = rowEl.querySelector(".name");
+  if (!span || rowEl.querySelector(".rename-input")) return;
+  const input = document.createElement("input");
+  input.className = "rename-input";
+  input.value = oldName;
+  input.style.cssText = "font:inherit;padding:2px 6px;border:1px solid #c9ced6;border-radius:6px;width:200px";
+  span.replaceWith(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  const restore = () => {
+    if (input.parentNode) input.replaceWith(span);
+  };
+  const commit = async () => {
+    if (done) return;
+    done = true;
+    const v = input.value.trim();
+    if (!v || v === oldName) return restore();
+    const r = await ipc("dict.rename", { from: oldName, to: v });
+    if (!r.ok) {
+      setToast("改名失败：" + r.error, true);
+      return restore();
+    }
+    setToast("已改名为 " + v, false);
+    load({ quiet: true });
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); commit(); }
+    else if (e.key === "Escape") { e.preventDefault(); done = true; restore(); }
+  };
+  input.onblur = () => commit();
+}
+
+/// 选词库文件 → base64 上传。窗口和浏览器都走这条路，不再弹系统文件框。
+function pickAndImportDict() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".scel,.qcel";
+  // 必须挂进 DOM：WKWebView 里游离的 <input type=file> 能弹出面板，
+  // 但选完文件后 change 事件不触发（浏览器里没这问题），表现就是「选完没反应」。
+  input.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0";
+  document.body.appendChild(input);
+  const cleanup = () => { try { input.remove(); } catch (e) {} };
+  input.onchange = async () => {
+    const f = input.files && input.files[0];
+    if (!f) { cleanup(); return; }
+    showLoading("导入中…");
+    try {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      let bin = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      const r = await ipc("dict.upload", { name: f.name, data: btoa(bin) });
+      hideLoading();
+      if (!r.ok) return setToast("导入失败：" + r.error, true);
+      // 重复文件：后端会返回「xx（之前导入过，已跳过）」，不要再套「已导入：」
+      if (String(r.data).indexOf("已跳过") >= 0) {
+        setToast(String(r.data), false);
+      } else {
+        // 转换完成 ≠ 部署完成：部署在输入法进程后台跑，词库可用要等它结束
+        setToast("已导入：" + r.data + "（输入法后台部署中，稍等几秒可用）", false);
+      }
+      load({ quiet: true });
+    } catch (e) {
+      hideLoading();
+      setToast("导入失败：" + e, true);
+    } finally {
+      cleanup();
+    }
+  };
+  input.addEventListener("cancel", cleanup);
+  input.click();
 }
 
 function pageService() {

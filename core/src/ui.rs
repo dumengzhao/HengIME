@@ -157,6 +157,8 @@ enum UiCmd {
     PaneSearchBlur(u8),
     /// 点斗图（可见格号）
     PaneMeme(u8, usize),
+    /// 斗图点击翻页：-1 上一页 / +1 下一页
+    MemePage(i32),
     /// 斗图搜索结果 / 失败
     /// 斗图一页结果：gen、条目、命中总数、错误、是否追加（翻页）
     MemeResults(u64, Vec<crate::meme::MemeItem>, usize, Option<String>, bool),
@@ -2848,6 +2850,8 @@ export component ToolsWindow inherits Window {
     callback tab_clicked(int);
     callback search_clicked();
     callback meme_clicked(int);
+    // 斗图翻页：-1 上一页 / +1 下一页（macOS 滚轮不好用时用点击）
+    callback meme_page(int);
     // 单元格字族：软件渲染每段文本只用一个字族、不做逐字回退，缺字形画成
     // 空白格。字族按字形是否真的存在来选，由 Rust 侧回答。
     pure callback cell_font(string) -> string;
@@ -3060,10 +3064,28 @@ export component ToolsWindow inherits Window {
     if root.tabbed: Rectangle {
         x: 0; y: parent.height - 44px; width: parent.width; height: 44px;
         background: #eef0f4;
-        Text {
-            x: 16px; y: 0; width: 240px; height: parent.height;
-            text: root.range-text; font-size: 12px; color: #6b7480;
-            vertical-alignment: center;
+        // 区间文字 + 斗图翻页按钮：用布局按内容宽度自然排开，
+        // 避免固定 x 让按钮和区间文字之间留空、甚至压到居中的 tab 上
+        HorizontalLayout {
+            x: 16px; y: 0; height: parent.height;
+            spacing: 12px;
+            alignment: start;
+            Text {
+                text: root.range-text; font-size: 12px; color: #6b7480;
+                vertical-alignment: center; horizontal-stretch: 0;
+            }
+            if root.meme-mode: Text {
+                text: "上一页"; font-size: 12px;
+                color: ta-prev.has-hover ? #1f2328 : #2164f1;
+                vertical-alignment: center; horizontal-stretch: 0;
+                ta-prev := TouchArea { mouse-cursor: pointer; clicked => { root.meme_page(-1); } }
+            }
+            if root.meme-mode: Text {
+                text: "下一页"; font-size: 12px;
+                color: ta-next.has-hover ? #1f2328 : #2164f1;
+                vertical-alignment: center; horizontal-stretch: 0;
+                ta-next := TouchArea { mouse-cursor: pointer; clicked => { root.meme_page(1); } }
+            }
         }
         // 表情 tab
         Rectangle {
@@ -3132,8 +3154,7 @@ export component ToolsWindow inherits Window {
             text: root.tip-text != "" ? root.tip-text
                 : (root.meme-mode
                     ? (root.meme-loading ? "加载中…"
-                        : (root.meme-note != "" ? root.meme-note
-                            : "滚到底加载更多 · 点击复制图片"))
+                        : (root.meme-note != "" ? root.meme-note : ""))
                     : "滚轮浏览");
             font-size: 12px;
             color: root.tip-text != "" ? #1f2328 : #a6adb8;
@@ -7396,8 +7417,9 @@ const MEME_CELL_H: f32 = 104.0;
 const MEME_GAP: f32 = 6.0;
 /// 滚动一步 = 一行的实际高度（格子 + 间距）
 const MEME_ROW_PITCH: f32 = MEME_CELL_H + MEME_GAP;
-/// 斗图每页条数（服务端 limit 上限 50；24 = 一屏 6×4，滚到底再取下一页）
-const MEME_PAGE: usize = 24;
+/// 斗图每次取多少条：服务端 limit 上限 50。取满 50（≈2.5 屏）—— 匿名
+/// 无 key 时服务端不分页（只有第一页），多拿一点才有东西可滚/可点下一页。
+const MEME_PAGE: usize = 50;
 
 /// 工具窗当前屏幕位置：[0] = 符号窗(win3)，[1] = 表情窗(win4)。
 /// 顶栏拖动会直接移动窗口、不经过 PaneState，所以搜索框候选窗定位必须读
@@ -7931,6 +7953,8 @@ struct PaneState {
     meme_total: Cell<usize>,
     /// 正在拉下一页（防重复请求）
     meme_loading: Cell<bool>,
+    /// 点「下一页」但因还有服务端分页而先拉取：结果回来后自动前进一屏
+    meme_page_pending: Cell<bool>,
     /// 复制图片等临时提示（显示在底栏，不遮图片网格）
     meme_note: RefCell<String>,
     /// 用户数据目录（缓存 / 最近使用 / API key 都在这里）
@@ -7996,6 +8020,7 @@ impl PaneState {
             meme_offset: Cell::new(0),
             meme_total: Cell::new(0),
             meme_loading: Cell::new(false),
+            meme_page_pending: Cell::new(false),
             meme_note: RefCell::new(String::new()),
             user_dir: RefCell::new(None),
             search_sess: Cell::new(0),
@@ -8297,6 +8322,7 @@ impl PaneState {
         self.meme_offset.set(0);
         self.meme_total.set(0);
         self.meme_loading.set(true);
+        self.meme_page_pending.set(false);
         self.meme_items.borrow_mut().clear();
         self.meme_thumbs.borrow_mut().clear();
         self.meme_row.set(0);
@@ -8325,6 +8351,7 @@ impl PaneState {
         self.meme_offset.set(0);
         self.meme_total.set(0);
         self.meme_loading.set(false);
+        self.meme_page_pending.set(false);
         *self.meme_items.borrow_mut() = items.clone();
         *self.meme_thumbs.borrow_mut() = vec![None; items.len()];
         self.meme_row.set(0);
@@ -8355,6 +8382,7 @@ impl PaneState {
             if let Some(e) = err {
                 // 翻页失败不遮住网格：保持现状，再滚一次会重试
                 crate::ui::ui_log(&format!("meme: 翻页失败 {e}"));
+                self.meme_page_pending.set(false);
                 self.sync_meme();
                 return;
             }
@@ -8378,6 +8406,16 @@ impl PaneState {
                     }
                 }
             }
+            if added.is_empty() {
+                // 这一页全是已存在的（服务端重复返回同一页）：当作到底，
+                // 否则点「下一页」会无限拉同一批、界面毫无变化
+                self.meme_offset.set(self.meme_offset.get() + page_len);
+                self.meme_total.set(self.meme_offset.get());
+                self.meme_page_pending.set(false);
+                *self.meme_note.borrow_mut() = "没有更多了".into();
+                self.sync_meme();
+                return;
+            }
             let new_len = self.meme_items.borrow().len();
             self.meme_thumbs.borrow_mut().resize(new_len, None);
             // offset 按服务端返回条数推进（去重不影响翻页位置）
@@ -8387,7 +8425,17 @@ impl PaneState {
             if !added.is_empty() {
                 self.spawn_thumbs(gen, old_len, added);
             }
+            // 点「下一页」触发的拉取：新一屏到了就前进一屏
+            if self.meme_page_pending.get() {
+                self.meme_page_pending.set(false);
+                if !self.meme_items.borrow().is_empty() {
+                    self.page_meme(1);
+                }
+            }
             return;
+        }
+        if let Some(e) = &err {
+            ui_log(&format!("meme: 搜索失败 {e}"));
         }
         let status = match err {
             Some(e) => format!("搜索失败：{e}"),
@@ -8401,6 +8449,7 @@ impl PaneState {
         self.meme_scroll.set(0.0);
         self.meme_offset.set(len);
         self.meme_total.set(total.max(len));
+        self.meme_page_pending.set(false);
         *self.meme_status.borrow_mut() = status;
         self.sync_meme();
         if !items.is_empty() {
@@ -8566,7 +8615,12 @@ impl PaneState {
         }
     }
 
-    fn scroll_meme(&self, dy: f32) {
+    /// 点「上一页 / 下一页」：整屏翻页（一屏 = MEME_ROWS 行）。
+    ///
+    /// 斗图页只认这两个按钮，滚轮不再参与（PaneScroll 在斗图 tab 直接忽略）：
+    /// 滚轮在 macOS 上本来也到不了 core，两套并存只会让页面对不上。
+    /// 已经是最后一屏时要先去拉下一页，等结果回来再前进。
+    fn page_meme(&self, dir: i32) {
         if self.tab.get() != 1 {
             return;
         }
@@ -8576,17 +8630,38 @@ impl PaneState {
         }
         let total_rows = ((n + MEME_COLS - 1) / MEME_COLS).max(1);
         let max_row = total_rows.saturating_sub(MEME_ROWS);
-        let pitch = MEME_ROW_PITCH;
-        let px = (self.meme_scroll.get() + dy).max(0.0);
-        let want = ((px / pitch).floor() as usize).min(max_row);
-        // 已经在最后一屏还继续往下滚 → 取下一页（服务端 offset + limit）
-        if dy > 0.0 && want >= max_row {
-            self.load_more();
+        let cur = self.meme_row.get().min(max_row);
+        if dir > 0 {
+            if cur < max_row {
+                let to = (cur + MEME_ROWS).min(max_row);
+                self.meme_note.borrow_mut().clear();
+                self.meme_row.set(to);
+                self.meme_scroll.set(to as f32 * MEME_ROW_PITCH);
+                self.sync_meme();
+                return;
+            }
+            // 已经在最后一屏：还没拉完就继续要下一页，回来后自动前进一屏
+            let offset = self.meme_offset.get();
+            let total = self.meme_total.get();
+            let can_more = !self.meme_query.borrow().is_empty()
+                && total > offset
+                && !self.meme_loading.get();
+            if can_more {
+                self.meme_page_pending.set(true);
+                self.load_more();
+            } else {
+                *self.meme_note.borrow_mut() = "没有更多了".into();
+                self.sync_meme();
+            }
+            return;
         }
-        self.meme_row.set(want);
-        self.meme_scroll
-            .set(px.clamp(want as f32 * pitch, want as f32 * pitch + pitch - 1.0));
-        self.sync_meme();
+        let to = cur.saturating_sub(MEME_ROWS);
+        if to != cur {
+            self.meme_note.borrow_mut().clear();
+            self.meme_row.set(to);
+            self.meme_scroll.set(to as f32 * MEME_ROW_PITCH);
+            self.sync_meme();
+        }
     }
 
     fn search_blur(&self) {
@@ -12306,6 +12381,14 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
             let tx = tx.clone();
             move |i| { let _ = tx.send(UiCmd::PaneMeme(0, i as usize)); }
         });
+        // 点翻页：一页 = MEME_ROWS 行；到末尾时 scroll_meme 会自动 load_more
+        eui.on_meme_page({
+            let tx = tx.clone();
+            move |dir| {
+                ui_log(&format!("meme_page dir={dir}"));
+                let _ = tx.send(UiCmd::MemePage(dir));
+            }
+        });
         eui.on_cell_font(|s| cell_font(s.as_str()));
     }
 
@@ -12798,7 +12881,13 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                             }
                             let names: Vec<String> = v
                                 .iter()
-                                .map(|(n, c)| format!("{n}（{c} 条）"))
+                                .map(|r| {
+                                    if r.skipped {
+                                        format!("{}（已存在，跳过）", r.name)
+                                    } else {
+                                        format!("{}（{} 条）", r.name, r.entries)
+                                    }
+                                })
                                 .collect();
                             show_notice(
                                 &sui,
@@ -13280,7 +13369,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 UiCmd::PaneScroll(p, dy) => {
                     let pane = &panes[(p as usize).min(1)];
                     if pane.tab.get() == 1 {
-                        pane.scroll_meme(dy);
+                        // 斗图页不吃滚轮：翻页只走底栏「上一页 / 下一页」按钮
                     } else {
                         let sheet = emoji_sheet.borrow();
                         pane.scroll(dy, sheet.as_deref());
@@ -13308,6 +13397,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                 }
                 UiCmd::PaneMeme(p, idx) => {
                     panes[(p as usize).min(1)].meme_click(idx);
+                }
+                UiCmd::MemePage(dir) => {
+                    panes[0].page_meme(dir);
                 }
                 UiCmd::MemeResults(gen, items, total, err, append) => {
                     panes[0].apply_results(gen, items, total, err, append);
