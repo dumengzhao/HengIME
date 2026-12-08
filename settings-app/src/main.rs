@@ -3,10 +3,16 @@
 //! 独立进程：不链接 librime。配置写 *.custom.yaml patch；
 //! 运行时选项（ascii_punct 等）与运维动作通过 user/.heng/cmd 交给输入法进程。
 
+// Windows 默认按 console 子系统链接，由外壳拉起时会多出一个黑色控制台窗口。
+// 改成 GUI 子系统后没有控制台，启动失败也就没有 stderr —— 错误改写进
+// %TEMP%\heng-settings.log（main 里统一兜）。
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod config;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -70,7 +76,48 @@ fn set_webview_bounds(webview: &wry::WebView, window: &tao::window::Window) {
     });
 }
 
+/// 窗口图标（标题栏 / 任务栏 / Alt+Tab）。
+///
+/// 取 macOS 设置窗同一枚 `HengSettings.icns` 的 256×256 帧（白底蓝图形），
+/// 编进 exe，运行时解成 RGBA 交给 tao。不设的话标题栏左上角是系统默认的白框图标。
+fn app_icon() -> Option<tao::window::Icon> {
+    const PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(PNG));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    tao::window::Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
 fn main() -> wry::Result<()> {
+    let r = run();
+    if let Err(e) = &r {
+        // GUI 子系统没有 stderr（外壳拉起时也没有终端可看）：失败必须落盘，
+        // 否则表现为「点了设置没反应」。WebView2 缺失就落在这里。
+        let mut p = std::env::temp_dir();
+        p.push("heng-settings.log");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .and_then(|mut f| {
+                use std::io::Write;
+                writeln!(f, "[{stamp}] 启动失败: {e}")
+            });
+    }
+    r
+}
+
+fn run() -> wry::Result<()> {
     let mut user = default_user_dir();
     let mut shared: Option<PathBuf> = None;
     let mut start_page: Option<String> = None;
@@ -107,12 +154,20 @@ fn main() -> wry::Result<()> {
     }
     spawn_show_listener(&user, proxy.clone());
 
-    let window = WindowBuilder::new()
+    let builder = WindowBuilder::new()
         .with_title("衡 · 设置")
+        .with_window_icon(app_icon())
         .with_inner_size(LogicalSize::new(780.0, 580.0))
-        .with_min_inner_size(LogicalSize::new(700.0, 500.0))
-        .build(&event_loop)
-        .expect("创建窗口失败");
+        .with_min_inner_size(LogicalSize::new(700.0, 500.0));
+    // tao 的 with_window_icon 只写 ICON_SMALL（标题栏那枚）；任务栏与 Alt+Tab 读
+    // ICON_BIG，得走 Windows 扩展单独设。不设则任务栏退回 exe 的图标资源，
+    // 而本 exe 没有图标资源，画出来就是系统默认的白框。
+    #[cfg(target_os = "windows")]
+    let builder = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        builder.with_taskbar_icon(app_icon())
+    };
+    let window = builder.build(&event_loop).expect("创建窗口失败");
 
     // 默认尺寸 = 屏幕的 50%，并居中（不同分辨率下比固定 780×580 合理）
     if let Some(mon) = window.current_monitor().or_else(|| event_loop.primary_monitor()) {
@@ -190,7 +245,21 @@ fn main() -> wry::Result<()> {
     let builder = WebViewBuilder::new().with_initialization_script(
         "window.ipc = { postMessage: function (s) { try { window.webkit.messageHandlers.hengipc.postMessage(String(s)); } catch (e) {} } };",
     );
-    #[cfg(not(target_os = "linux"))]
+    // Windows/WebView2：默认用户数据目录在 exe 同级（EBWebView），而本 exe 装进
+    // Program Files 后那里不可写 —— 环境创建失败，窗口直接空白，且没有任何提示。
+    // 显式指到 %LOCALAPPDATA%\HengIME\settings-webview（每用户可写、跨启动稳定）。
+    #[cfg(target_os = "windows")]
+    let mut web_ctx = {
+        let dir = std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("HengIME").join("settings-webview"));
+        if let Some(d) = &dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+        wry::WebContext::new(dir)
+    };
+    #[cfg(target_os = "windows")]
+    let builder = WebViewBuilder::new_with_web_context(&mut web_ctx).with_html(HTML);
+    #[cfg(target_os = "macos")]
     let builder = WebViewBuilder::new().with_html(HTML);
     // Linux/GTK：窗口必须先 realize（有 GdkWindow）再建 WebView，否则
     // webview 挂不上去、页面永远不加载（表现就是空白）。
@@ -355,6 +424,17 @@ fn handle_ipc(body: &str, user: &Path, shared: Option<&Path>, proxy: &EventLoopP
     )));
 }
 
+/// 登录态巡检最短间隔：前端每秒轮询都会来问一次，节流到 15 秒一次。
+/// 被管理端断开的设备因此最迟十几秒就能在界面上变成未登录。
+const LOGIN_CHECK_MS: u64 = 15_000;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn dispatch(
     cmd: &str,
     args: &Value,
@@ -494,6 +574,30 @@ fn dispatch(
             }
             Ok(json!({}))
         }
+        // 登录态巡检：让输入法进程发一次设备注册（不碰 librime），令牌被作废
+        // 或设备被管理端断开时它会清令牌、把状态写成 revoked，下一秒轮询即变。
+        "sync.check" => {
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let now = unix_ms();
+            let last = LAST.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= LOGIN_CHECK_MS
+                && LAST
+                    .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                cfg.push_cmd("sync check")?;
+            }
+            Ok(json!({}))
+        }
+        // 带令牌打开管理后台：账号只有一套，这里登录拿到的令牌就是后台令牌，
+        // 拼进 `/admin#t=<token>` 即可免口令进主界面（管理页读到后立刻落
+        // localStorage 并从地址栏抹掉）。未登录时没有令牌，直接拒绝。
+        "sync.openAdmin" => {
+            let (server, token) = sync_login(user)
+                .ok_or("还没登录同步账号：先点上面的「登录」，登录过的账号本身就能进后台")?;
+            open_url(&admin_url(&server, &token))?;
+            Ok(json!({}))
+        }
         // 登录由输入法进程发请求（它有 sync 的状态与定时器），这里只投递请求：
         // 写 .heng/sync_login → core 执行 → 结果落 .heng/sync_login_result → 前端轮询
         "sync.login" => {
@@ -615,6 +719,49 @@ fn open_dir(dir: &Path) {
     let _ = Command::new("xdg-open").arg(dir).spawn();
 }
 
+/// 用系统默认浏览器打开一个 URL。
+///
+/// Windows 走 `rundll32 url.dll,FileProtocolHandler` 而不是 `cmd /c start`：
+/// 参数由 `Command` 逐个转义，不经过 cmd 的词法分析，URL 里的 `#` `&` `%`
+/// 不会被当成命令分隔符或变量展开。`explorer <url>` 也能开，但它对带 `#`
+/// 的地址会截断成目录路径。
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let spawned = Command::new("rundll32")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(url)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawned = Command::new("xdg-open").arg(url).spawn();
+    spawned.map(|_| ()).map_err(|e| format!("拉起浏览器失败：{e}"))
+}
+
+/// 拼管理后台地址：`<server>/admin#t=<token>`。
+///
+/// 服务地址末尾的 `/` 要剥掉，否则拼出 `//admin`（多数服务器容忍，但没有理由
+/// 留这种地址）；令牌是 64 位 hex，不需要再编码，直接进 fragment。
+fn admin_url(server: &str, token: &str) -> String {
+    format!("{}/admin#t={}", server.trim_end_matches('/'), token)
+}
+
+/// 同步登录信息：`.heng/sync.yaml` 里的 `server_url` 与 `token`（core 维护）。
+///
+/// 令牌只在 core 的 SyncConfig 里，不写进 `.heng/state.json`（那是给界面看的
+/// 运行时状态，没必要把凭据也放进去）。没登录过就没有这个文件。
+fn sync_login(user: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(user.join(".heng/sync.yaml")).ok()?;
+    let v: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    Some((get("server_url")?, get("token")?))
+}
+
 #[cfg(target_os = "linux")]
 fn cleanup(user: &Path) {
     remove_socket(user);
@@ -630,6 +777,8 @@ fn cleanup(user: &Path) {
 
 fn remove_socket(user: &Path) {
     let _ = std::fs::remove_file(user.join(".heng/settings.sock"));
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(port_file(user));
 }
 
 #[cfg(unix)]
@@ -649,9 +798,58 @@ fn notify_existing(user: &Path, page: Option<&str>) -> bool {
     false
 }
 
-#[cfg(not(unix))]
-fn notify_existing(_user: &Path, _page: Option<&str>) -> bool {
-    false
+/// Windows 没有 unix socket：单实例改走环回 TCP。端口不固定（进程每次启动
+/// 让系统分配），写进 `<user>/.heng/settings.port`，后启动的实例按文件连上去。
+/// 绑定 127.0.0.1 而非 0.0.0.0，同机其它用户连不上。
+#[cfg(windows)]
+fn port_file(user: &Path) -> PathBuf {
+    user.join(".heng/settings.port")
+}
+
+#[cfg(windows)]
+fn notify_existing(user: &Path, page: Option<&str>) -> bool {
+    use std::io::Write;
+    use std::net::TcpStream;
+    let Ok(text) = std::fs::read_to_string(port_file(user)) else {
+        return false;
+    };
+    let Ok(port) = text.trim().parse::<u16>() else {
+        return false;
+    };
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let msg = match page {
+        Some(p) => format!("page:{p}\n"),
+        None => "show\n".to_string(),
+    };
+    s.write_all(msg.as_bytes()).is_ok()
+}
+
+#[cfg(windows)]
+fn spawn_show_listener(user: &Path, proxy: EventLoopProxy<UserEvent>) {
+    use std::io::Read;
+    use std::net::TcpListener;
+    let dir = user.join(".heng");
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
+        return;
+    };
+    let Ok(addr) = listener.local_addr() else { return };
+    let _ = std::fs::write(port_file(user), addr.port().to_string());
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let mut buf = [0u8; 64];
+            let mut c = conn;
+            let n = c.read(&mut buf).unwrap_or(0);
+            let msg = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+            let ev = match msg.strip_prefix("page:") {
+                Some(p) if !p.is_empty() => UserEvent::ShowPage(p.to_string()),
+                _ => UserEvent::Show,
+            };
+            let _ = proxy.send_event(ev);
+        }
+    });
 }
 
 #[cfg(unix)]
@@ -679,8 +877,6 @@ fn spawn_show_listener(user: &Path, proxy: EventLoopProxy<UserEvent>) {
     });
 }
 
-#[cfg(not(unix))]
-fn spawn_show_listener(_user: &Path, _proxy: EventLoopProxy<UserEvent>) {}
 /// 直接设置 Dock 图标：LaunchServices 对「先注册后补图标」的 bundle 会一直
 /// 沿用缓存，plist + icns 都正确也仍显示白块，运行时设一次最稳。
 #[cfg(target_os = "macos")]
@@ -709,3 +905,43 @@ fn set_dock_icon() {
 
 #[cfg(not(target_os = "macos"))]
 fn set_dock_icon() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_url_trims_trailing_slash() {
+        // 服务地址末尾带 `/` 时不能拼出 `//admin`
+        assert_eq!(
+            admin_url("http://127.0.0.1:8080/", "abc"),
+            "http://127.0.0.1:8080/admin#t=abc"
+        );
+        assert_eq!(
+            admin_url("https://example.com/heng/", "abc"),
+            "https://example.com/heng/admin#t=abc"
+        );
+    }
+
+    #[test]
+    fn sync_login_reads_core_yaml() {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("heng-set-ut-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".heng")).unwrap();
+        // core 写的格式（yaml_quote 会给标量加单引号）
+        std::fs::write(
+            dir.join(".heng/sync.yaml"),
+            "# HengIME 同步配置（core 自动维护，勿手改）\nserver_url: 'http://h:1'\nusername: 'u'\n\
+             token: 't0k'\nenabled: true\ninterval_secs: 1800\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sync_login(&dir),
+            Some(("http://h:1".to_string(), "t0k".to_string()))
+        );
+        // 没登录过（没有 .heng/sync.yaml）→ None，前端据此报「还没登录」
+        assert!(sync_login(&dir.join("nothing-here")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

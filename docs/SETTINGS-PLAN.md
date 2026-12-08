@@ -1,6 +1,6 @@
 # 设置窗口
 
-> 八页结构已全部上线。本文记录当前结构、配置读写取舍与 Slint 开发注意事项。
+> 九页结构已全部上线。本文记录当前结构、配置读写取舍与 Slint 开发注意事项。
 > 在整体架构中的位置见 [ARCHITECTURE.md](ARCHITECTURE.md) §5。
 
 ---
@@ -31,8 +31,9 @@
 | 方向 | 走哪条路 | 为什么 |
 |---|---|---|
 | **读** | config API v4（`heng_config_*`），读 staging 编译结果 | 即生效值，不需要另建映射 |
-| **写** | **不走 ABI**，直接改 patch 源文件 | 设置 UI 就在 core 内，没有跨进程调用需求 |
+| **写** | **不走 ABI**，直接改 patch 源文件 | 两套设置界面各自持有读写实现（core `settings.rs` / `settings-app/src/config.rs`），没有跨进程调用需求 |
 | **读（配色）** | 直读 patch 源文件 | 样式不参与 librime 部署语义，源 patch 即真相 |
+| **写（运行时选项）** | 写 `.heng/cmd` 的 `option` 命令行 | 选项要落到输入法进程的内存态，core 收命令后记进 `heng_options.yaml` 并即时生效 |
 
 **没有** `heng_settings_set_*` 这类 ABI setter —— 最初设想的「语义化 setter 走 ABI」
 被推翻了，实际是 core 内部 `settings.rs` 的 `set_path` / `set_custom_color` 等函数
@@ -54,7 +55,7 @@ per-machine state（如 `installation_id`）仍归 librime/core 本地存储。
 **窗口固定尺寸，不可缩放**，无最小/最大约束。窗口本身是 `WS_POPUP` 无边框方角，
 8px 圆角是内部控件的。
 
-**八页，页号是外壳契约**（`heng_settings_show(page)`）：
+**九页，页号是外壳契约**（`heng_settings_show(page)`）：
 
 | 页 | 名称 | 内容 | 落点 |
 |---|---|---|---|
@@ -62,16 +63,17 @@ per-machine state（如 `installation_id`）仍归 librime/core 本地存储。
 | 1 | 外观 | **四项配色 + HSV 取色器**、字号、inline preedit | `weasel.custom.yaml` 的 `style/heng_*` |
 | 2 | 快捷键 | 左右键行为、翻页键、简繁/标点/全半角切换键 | `default.custom.yaml`（key_binder） |
 | 3 | 标点符号 | 半角标点模式（拨杆，立即生效） | `default.custom.yaml`（punctuator） |
-| 4 | 词库 | 用户词典文件列表、打开用户目录、备份用户词典 | 用户目录 |
-| 5 | 服务 | 重启/退出服务、重新部署、词典管理、三个目录按钮 | — |
-| 6 | 同步 | 状态卡（服务器/账号/状态）、启用开关、立即同步、退出登录 | `<user_dir>/.heng/sync.yaml` |
-| 7 | 关于 | 版本、ABI、目录信息（只读） | — |
+| 4 | 候选 | 英文词优先、表情候选（拨杆，立即生效） | `heng_options.yaml` 的 `heng/` 前缀 |
+| 5 | 词库 | 用户词典文件列表、打开用户目录、备份用户词典 | 用户目录 |
+| 6 | 服务 | 重启/退出服务、重新部署、词典管理、三个目录按钮 | — |
+| 7 | 同步 | 状态卡（服务器/账号/状态）、启用开关、立即同步、退出登录、带令牌打开管理后台 | `<user_dir>/.heng/sync.yaml` |
+| 8 | 关于 | 版本、ABI、目录信息（只读） | — |
 
-第 5 页是从托盘/语言栏菜单搬过来的运维功能（菜单保留设置/表情/符号/关于/检查更新五项）。
+第 6 页是从托盘/语言栏菜单搬过来的运维功能（菜单保留设置/表情/符号/关于/检查更新五项）。
 「服务」页里的进程级动作由外壳执行 —— core 是宿主加载的 DLL，自己重启/退出没意义，
 只能抛意图过去（`heng_set_service_handler`）。
 
-第 6 页「同步」的账号录入走 CLI（`heng-cli sync login <地址> <用户名>`，
+第 7 页「同步」的账号录入走 CLI（`heng-cli sync login <地址> <用户名>`，
 密码经第三参数或 stdin）：本窗没有键盘输入通路（见 §5 第 6 条），录不了密码。
 页内只有状态卡、开关与两个动作；同步状态由 timer 线程异步写入，UI 主循环在
 页面停留期间约 500ms 轮询 `status_snapshot()` 刷新六个属性

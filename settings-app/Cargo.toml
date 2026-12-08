@@ -9,6 +9,9 @@ edition = "2021"
 [dependencies]
 wry = "0.58"
 tao = "0.38"
+# 窗口图标要 RGBA 原始像素，而矢量/ICO 都不好吃：把 256×256 PNG 编进 exe，
+# 运行时解一次交给 tao::window::Icon。
+png = "0.18"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

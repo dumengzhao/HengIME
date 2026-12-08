@@ -29,7 +29,7 @@ TSF / IMK / Fcitx5 / IMS / Custom Keyboard Extension / IME Kit
     ▼
 heng-core（Rust，编译成 heng_core.dll / .so / .dylib）
     ├─ engine/     librime FFI + 会话封装
-    ├─ ui.rs       Slint 自绘候选窗 + 八页设置窗
+    ├─ ui.rs       Slint 自绘候选窗 + 九页设置窗
     ├─ settings.rs 配置读写（写 patch 文件）
     ├─ sync.rs     用户词库同步（timer 线程 + 服务端客户端，无 feature 门控）
     ├─ capi.rs     C ABI（66 个 heng_* 导出，abi_version=11）
@@ -47,6 +47,26 @@ heng-core（Rust，编译成 heng_core.dll / .so / .dylib）
 机制要求。它的职责限于：收按键、开/关会话、提交文本、报光标矩形。
 librime 与候选窗都在 `WeaselServer.exe` 内，该进程直接调用 `heng_*`，按键不经过
 任何管道。（上游小狼毫用命名管道把每次按键转发到服务进程，本项目未沿用该结构。）
+
+组字串内的插入点（`inline_preedit: true` 时光标画在宿主应用里）走三段数据：
+core 的 `cursor_pos`（UTF-8 字节偏移）由 `RimeWithWeasel.cpp` 换算成 UTF-16 字符
+下标，随 `ctx.preedit.cursor=start,end,cursor` 发出；`WeaselIPC/ContextUpdater.cpp`
+把它存进 `weasel::Text::cursor`；`WeaselTSF/Composition.cpp` 取组字 range 的副本，
+收起至起点、活动端右移 `cursor` 个字符后再收成空区间，交给 `SetSelection`。交出空
+区间是必须的：非空区间会被宿主画成选区（拼音前几个字符反色），下一次按键还可能被
+替换。三端口径一致——macOS 是 `setMarkedText` 的 `selectionRange`，Linux 是
+`text.setCursor(cursor_pos)`。
+
+TSF DLL 内没有服务端的 `logf`，唯一的外部观察窗是 `tsf_log` 写
+`%TEMP%\heng-tsf.log`（字段为 preedit 文本、`cursor`、属性个数与落点各步 HRESULT）。
+该日志默认关闭，排查时把环境变量 `HENG_TSF_LOG` 设为 `1` 再复现；开关是静态变量，
+只读一次，已启动的宿主进程需重启才会读到。
+
+插入点与高亮段分开存（`Text::cursor` 独立于 `TextAttribute::range.cursor`）：
+preedit 不画选中阴影时 sel 区间是零宽的，`start == end` 的区间按约定不生成
+`HIGHLIGHTED` 属性；光标若只挂在高亮段上会随之丢失，TSF 侧拿不到下标只能
+`Collapse(TF_ANCHOR_END)`，插入点钉在串尾。librime 在光标跨过分节时会重排
+preedit（`nihao` ↔ `ni hao`），此时表现为文字在变、光标不动。
 
 ### 2.2 候选窗的 z 带与 uiAccess（Windows）
 
@@ -260,6 +280,9 @@ override-redirect，合成器不给它键盘焦点，X 侧 grab 也收不到物�
 `--user <user_dir> --shared <shared_dir> [--page about]` 拉起，找不到才回落到 core 的 Slint 设置窗。
 助手与输入法进程通过 `user/.heng/cmd`（option/theme/service/sync）、`sync_login`/`sync_login_result` 通信；
 单实例靠 `user/.heng/settings.sock`：第二次启动把 `show` / `page:<id>` 写进去，已有实例显示并切页后退出。
+「个人中心 → 管理后台」不出 IPC 到输入法进程：助手自己读 `.heng/sync.yaml` 的 `server_url` 与
+`token`，拼 `<server>/admin#t=<token>` 交给系统浏览器（Windows 走 `rundll32 url.dll,FileProtocolHandler`，
+参数不过 cmd 词法，URL 里的 `#` 不会被截断）。
 
 Linux/WebKitGTK 上要把这套页面跑起来，踩了下面这一串（都已落在 `settings-app` 里）：
 
@@ -380,8 +403,19 @@ Return / BackSpace / Tab / Escape / Delete / Home / End / 方向键取 `0xFFxx` 
 锚点向外扩 4px，与已落地注释的绘制矩形是同一个：注释的文本用 `DrawString` 的 `PointF`
 重载落笔在 `pts[0]`，填充块取 `pts[0]` 向外扩 4px，命中盒同尺寸，三者重合，提交前后文字
 不移位。文字用 GDI+ 的 `MeasureString` / `DrawString` 度量与绘制，与落地的注释同一口径。
-组字串画在光标处并加下划线，光标是一条竖线，1px 彩色边框取当前字色（90% 不透明）；
-有填充色时按填充色铺底，无填充时直接压在压暗后的画面上。
+有填充色时按填充色铺底，无填充时直接压在压暗后的画面上。组字串画在插入点并加
+下划线，光标是一条实心竖条（宽 2px 逻辑值，按 DPI 放大，取当前字色）。竖条而非 1px
+线：1px 线在 `AntiAlias` 下会被摊成两列半透明像素，150% 缩放下比字形笔画细一半，
+压在压暗的画面上几乎与背景融在一起，光标横移十几像素视觉上也像没动。组字期间光标
+位置取自 core 的 `cursor_pos`（组合串的 UTF-8 字节偏移，取前 N 字节转成 UTF-16 后
+按字符数定位），左右键因此能在拼音串内部移动，候选窗锚点也跟这个位置走；不读这个
+字段时 preedit 内的光标没有视觉反馈，按左键看起来像「移到第一个就卡住」。macOS 侧是
+`stringIndex(utf8Offset:)` 换算、Linux 侧 `text.setCursor(cursor_pos)`，三端口径相同。
+librime 在移动光标时会把组合串重新格式化——光标所在的分节处插入分隔空格（`nihao`
+与 `ni hao` 互相切换），所以按键后 `preedit` 字符串本身也可能变，不能只当 `cursor_pos`
+在动而按旧串定位。组字串按光标拆成前后两段分别绘制、光标落在分段处的那个 x 上；
+`MeasureString` 会吃掉串尾空格（`"ni "` 与 `"ni"` 同宽），分段推进与光标落点共用同一个
+度量，两段因此不会错开。
 
 编辑期间正在编辑的那条注释不参与常规注释绘制（`draw_annotations` 按 `editing_index`
 跳过），只由编辑态绘制一次。注释里的文本此时仍是旧内容，两处同画会出现一份旧文本与
@@ -438,6 +472,25 @@ Windows 与 macOS 加载同一份推理代码和同一套模型文件（`platfor
 960 之间；高度取 56%，夹在 340 与 640 之间，与 macOS 同一组系数），再经
 `AdjustWindowRectExForDpi` 反算窗口尺寸居中显示。
 
+面板是标准窗口加系统控件，浅色主题下标题栏、按钮、只读编辑框的滚动条全是白底，
+与深色内容区割裂。标题栏走 DWM 的沉浸式深色（Win10 1809+ 用属性 20，失败退回 19；
+Win11 另用 `DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR` / `DWMWA_BORDER_COLOR` 指定
+纯色，与内容区同一个底色），四个按钮改自绘（`BS_OWNERDRAW` + `WM_DRAWITEM`：先把
+按钮矩形整块刷成内容区底色，否则圆角外侧会露出系统用浅色背景刷擦过的四个白角；再
+画圆角深色块、细边框与居中文字，按下比常态更暗、悬停更亮。系统按钮没有 hot 状态，
+hover 靠子类化追踪 `WM_MOUSEMOVE` / `WM_MOUSELEAVE`）。
+
+只读编辑框的滚动条自绘：EDIT 不带 `WS_VSCROLL`，文字区右缘留一条空白由面板画。
+系统的滚动条由视觉样式绘制，`DarkMode_Explorer` 只把滑槽与滑块换成深色，上下两个
+箭头仍是旧主题的浅色位图；在非客户区上覆盖绘制又会被系统的后续重绘冲掉。因此改成
+在客户区里画：槽 `RGB(24,24,27)`、滑块 `RGB(96,96,106)` 圆角、没有箭头，与 macOS 的
+overlay 滚动条一致。几何按 `EM_GETLINECOUNT` / `EM_GETFIRSTVISIBLELINE` 与字体行高
+换算可见行数，滚动交给 `EM_LINESCROLL`（该 API 不需要 `WS_VSCROLL` 也生效，已用
+Win32 探针验证）；点滑槽空白翻页，拖滑块由面板的 `WM_LBUTTONDOWN` / `WM_MOUSEMOVE`
+处理，滚轮在 EDIT 的子类化回调里按行滚动，键盘与光标引起的滚动同样在回调里让面板
+重画那一条。`dwmapi` 与 `uxtheme` 各只用到一两个函数，按需 `LoadLibrary` +
+`GetProcAddress`，不改链接项。
+
 面板整帧画在离屏位图（`back_dc` / `back_bmp`，按客户区尺寸重建）上，画完一次性
 `BitBlt` 到窗口 DC。转圈每 90ms 推进一格，直接画到窗口 DC 时「填底 → 缩放预览图 →
 画点」三步依次呈现，中间态可见即为闪烁；离屏缓冲让每帧原子呈现。定时器只失效转圈
@@ -451,6 +504,30 @@ bicubic 缩放因此不必每 90ms 重跑一遍。
 「衡 · 截图」提示后放弃，不显示覆盖窗；`%TEMP%\heng-shot.log` 记录每一步返回值。
 
 ---
+
+#### 设置助手（Windows）
+
+托盘「设置 / 关于 / 词典管理」先试 HTML 助手，取不到才回落 Slint 设置窗（页号见 §5）。
+判定按顺序做三步：
+
+1. **运行时**：`HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-…}\pv`
+   或 64 位视图、HKCU 同名键有值。缺 WebView2 时助手窗口建不出来，直接走回落。
+2. **exe**：`HENG_SETTINGS_APP` 环境变量 → `WeaselServer.exe` 同级的 `heng-settings.exe`。
+3. **参数**：`--user <WeaselUserDataPath>`、`--shared <exe 目录>\data`、
+   `--page about|dict`（菜单项要落的页）。
+
+助手用 `CreateProcessW` + `CREATE_NEW_PROCESS_GROUP` 拉起：服务重启或退出不带走它；
+关窗只是隐藏，进程按 60 秒空闲保活，超时才退出。
+
+助手必须链成 **GUI 子系统**（`#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]`），
+console 子系统会随进程带出一个黑色控制台窗口；代价是没有 stderr，启动失败改记
+`%TEMP%\heng-settings.log`。WebView2 的用户数据目录同样显式指到
+`%LOCALAPPDATA%\HengIME\settings-webview`：默认位置在 exe 同级，装进 Program Files
+后不可写，环境建不起来会得到一片空白窗口。
+
+单实例两套实现：macOS/Linux 用 `.heng/settings.sock`（unix socket），Windows 用环回
+TCP —— 进程启动时绑定 `127.0.0.1:0`，端口写进 `.heng/settings.port`，后启动的实例读
+该文件连上去、发 `show` 或 `page:<id>` 后退出。缺这一步时托盘点两次会开出两个设置窗。
 
 ## 4. 候选窗视觉
 
@@ -482,7 +559,19 @@ weasel.custom.yaml
 
 ## 5. 设置窗口
 
-core 内的 Slint 原生窗口，`heng_settings_show(page)` 唤起。八页，页号是外壳契约：
+两条路径，三个桌面端都是「HTML 助手优先、Slint 回落」：
+
+1. **`heng-settings`（settings-app，wry + 内嵌 HTML）**：macOS 打包成
+   `Contents/Helpers/HengSettings.app`，Linux 装到 `~/.local/bin`，Windows 与外壳同目录的
+   `heng-settings.exe`。外壳把 `--user` / `--shared` 显式传过去（dev 与正式两套用户目录共用
+   一个 exe，助手自己按 APPDATA 猜会猜错），`--page <id>` 落到指定页。
+2. **core 内的 Slint 窗口**（`heng_settings_show(page)`）：助手缺失时的回落 ——
+   Windows 上还多一个前提，WebView2 运行时不在（`EdgeUpdate\Clients` 下查不到 pv）时直接走这条。
+
+两套都是九页，页的切分不同。HTML 助手用字符串 id，账号与同步合在「个人中心」一页：
+`profile`（个人中心：账号卡、同步状态、自动同步开关、立即同步、退出登录、带令牌打开
+管理后台）/ `schemas` / `look` / `cand` / `keys` / `punct` / `dict` / `service` / `about`。
+Slint 窗口没有个人中心页，同步独立成页，页号是外壳契约（`heng_settings_show(page)` 的入参）：
 
 | 页 | 名称 | 内容 |
 |---|---|---|
@@ -490,10 +579,16 @@ core 内的 Slint 原生窗口，`heng_settings_show(page)` 唤起。八页，�
 | 1 | 外观 | 四项配色 + HSV 取色器、字号、inline preedit |
 | 2 | 快捷键 | 左右键行为、翻页键、简繁/标点/全半角切换键 |
 | 3 | 标点符号 | 半角标点模式拨杆 |
-| 4 | 词库 | 用户词典文件列表、打开用户目录、备份用户词典 |
-| 5 | 服务 | 重启/退出服务、重新部署、词典管理、三个目录按钮 |
-| 6 | 同步 | 状态卡（服务器/账号/状态）、启用开关、立即同步、退出登录、CLI 登录指引 |
-| 7 | 关于 | 版本、ABI、目录信息 |
+| 4 | 候选 | 英文词优先、表情候选两个拨杆（core 功能位） |
+| 5 | 词库 | 用户词典文件列表、打开用户目录、备份用户词典 |
+| 6 | 服务 | 重启/退出服务、重新部署、词典管理、三个目录按钮 |
+| 7 | 同步 | 状态卡（服务器/账号/状态）、启用开关、立即同步、退出登录、CLI 登录指引 |
+| 8 | 关于 | 版本、ABI、目录信息 |
+
+两套页面的设置项是同一组，落点也相同：选项类写 `heng_options.yaml`，配色与样式写
+`weasel.custom.yaml`，键位写 `default.custom.yaml`。差别只在页面分组上（HTML 多「个人
+中心」，Slint 多独立的「同步」页），以及 `--page` 取字符串 id、`heng_settings_show`
+取下标。
 
 同步页的账号录入走 CLI（`heng-cli sync login <地址> <用户名>`，密码经第三
 参数或 stdin）：设置窗没有键盘输入通路。状态由 timer 线程异步推进，UI 主循环
@@ -505,8 +600,11 @@ core 内的 Slint 原生窗口，`heng_settings_show(page)` 唤起。八页，�
 **配置读写不对称**，这点要知道：
 
 - **读**：config API v4（`heng_config_*`），读 staging 编译结果，即生效值。
-- **写**：不走 ABI，直接改 patch 源文件（`*.custom.yaml`），
-  因为设置 UI 本身就在 core 内，没有跨进程调用需求。
+- **写**：不走 ABI，直接改 patch 源文件（`*.custom.yaml`）。`heng-settings` 自带同一套
+  读写实现（`settings-app/src/config.rs`），与 core 各改各的文件，没有跨进程调用。
+- 运行时选项（`ascii_punct`、`heng/english_priority` 这类）不进 patch：写
+  `<user_dir>/.heng/cmd` 的 `option <name> <0|1>` 交给输入法进程，core 落在
+  `heng_options.yaml` 并即时生效。
 - 例外：配色读 patch 源文件而非 staging —— 样式不参与 librime 部署语义，
   源 patch 即真相。
 
@@ -586,7 +684,7 @@ librime 的 `InstallationUpdate` 只认已存在的值）。进程内 timer 线�
 
 账号经 `heng-cli sync login <地址> <用户名>` 录入（密码走第三参数或 stdin；
 设置窗没有键盘输入通路），配置连 token 落 `<user_dir>/.heng/sync.yaml`。
-设置窗第 6 页管状态与开关，`heng-cli sync status|now|on|off` 为等价 CLI。
+设置窗第 7 页管状态与开关，`heng-cli sync status|now|on|off` 为等价 CLI。
 失败静默退避重试，不弹窗、不阻塞输入。
 
 方案、接口与数据模型见 [SYNC-PLAN.md](SYNC-PLAN.md)。
@@ -704,9 +802,9 @@ weasel 侧改动的固化与验证流程见 [patches/README.md](../patches/READM
    线程崩溃后通道仍存在，候选窗永久失效。需要手动重启。
 2. **UI 线程 8ms 常驻轮询** —— 没有走事件驱动，是已知的 CPU 开销来源。
 3. **X11 全量 blit** —— 没做 DirtyRegion 局部刷新。
-4. **DPI 变化不即时重算** —— `ui_scale()` 在窗口创建与每次打开时取值；运行中改
-   系统缩放或把窗口拖到另一屏，要等下一次取值才更新，未处理 `WM_DPICHANGED`。
-   无前台窗口的会话回落注册表 `AppliedDPI`（主屏缩放设置）。
+4. **DPI 变化不即时重算** —— `ui_scale()` 的探测结果带 500ms 缓存，`HENG_UI_SCALE`
+   在进程内只读一次；运行中改系统缩放或把窗口拖到另一屏，最多半秒后更新，未处理
+   `WM_DPICHANGED`。无前台窗口的会话回落注册表 `AppliedDPI`（主屏缩放设置）。
 5. **窗口不可缩放** —— 设置窗固定 640×480（乘 DPI 缩放），无最小/最大尺寸约束。
 6. **`installation_id` 随用户目录重建而变** —— core 接管的可读 id 落在
    `installation.yaml`，同一目录内稳定；重装/迁移生成新 id，服务端视为新

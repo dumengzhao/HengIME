@@ -443,9 +443,12 @@ async function svc(action, okMsg) {
   setToast(r.ok ? okMsg : "失败：" + r.error, !r.ok);
 }
 
+// 与 core 的 sync_state_label 逐字一致：两端各写一份，文案改一处必须改两处
 const SYNC_LABEL = {
-  idle: "空闲待同步", running: "同步中…", ok: "正常", error: "上次失败",
+  idle: "待同步", running: "同步中…", ok: "正常", error: "失败",
   deferred: "等待空闲", skipped: "已跳过", not_configured: "未配置",
+  // 服务端把这台设备断开了（管理页「断开」）：令牌已清，重新登录即恢复绑定
+  revoked: "已被服务端断开",
 };
 
 function timeAgo(unix) {
@@ -462,7 +465,9 @@ function pageProfile() {
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
   const s = (S.runtime && S.runtime.sync) || {};
-  const logged = !!s.account;
+  // 判据是「令牌还在不在」而不是「用户名还记不记得」：服务端断开设备后会
+  // 清掉本地令牌，但 server/账号留着供重新登录回显 —— 那时应该显示未登录
+  const logged = !!s.configured;
 
   // 账号卡
   const card = el("div", "pcard");
@@ -484,7 +489,8 @@ function pageProfile() {
   rows.appendChild(card);
 
   // 同步状态
-  rows.appendChild(row("同步状态", SYNC_LABEL[s.state] || "未配置", {}));
+  // 未知状态原样透出（与 core 一致）：写错值要看得见，而不是一律显示「未配置」
+  rows.appendChild(row("同步状态", SYNC_LABEL[s.state] || s.state || "未配置", {}));
   rows.appendChild(row("自动同步", s.enabled ? "已启用" : "已停用", {
     pill: !!s.enabled,
     onPill: async () => {
@@ -495,6 +501,14 @@ function pageProfile() {
   }));
   if (logged) rows.appendChild(row("上次同步", timeAgo(s.last_sync_at), {}));
   if (s.last_error) rows.appendChild(row("上次错误", s.last_error, {}));
+
+  // 管理后台：账号只有一套，这里登录拿到的令牌就是后台令牌，浏览器打开即已登录
+  if (logged) rows.appendChild(row("管理后台", "浏览器打开 · 免口令", {
+    click: async () => {
+      const r = await ipc("sync.openAdmin");
+      setToast(r.ok ? "已在浏览器里打开管理后台" : "打开失败：" + r.error, !r.ok);
+    },
+  }));
 
   // 快捷入口
   const packCount = (S.packs || []).length;
@@ -641,6 +655,11 @@ async function pollStep() {
   if (document.getElementById("loading").classList.contains("show")) return;
   const r = await ipc("state.poll");
   if (!r.ok) return;
+  // 登录态巡检：问一句「我还能不能注册设备」，令牌被作废或设备被管理端
+  // 断开时输入法进程会清令牌、把 state 写成 revoked，下一秒轮询就变成未登录。
+  // 节流在 Rust 侧（15 秒），这里每次都问，代价只是一次本地 IPC。
+  const sy = (r.data.runtime && r.data.runtime.sync) || {};
+  if (sy.configured) ipc("sync.check");
   const rt = JSON.stringify(r.data.runtime || null);
   if (rt === lastRuntime) return;
   lastRuntime = rt;
