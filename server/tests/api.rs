@@ -34,9 +34,6 @@ async fn spawn_server() -> Server {
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         data_dir: Arc::new(dir.clone()),
-        admin_creds: Arc::new(Mutex::new(None)),
-        server_key: "test-server-key".into(),
-        admin_store: auth::AdminStore::new(dir.clone()),
         trusted_proxies: vec![],
     };
     let app = api::router(state);
@@ -66,11 +63,12 @@ fn code(res: Result<ureq::Response, ureq::Error>) -> u16 {
     }
 }
 
-/// 直接往服务端的库灌一个客户端账号（管理接口才能建号，客户端接口不行）。
+/// 直接往服务端的库灌一个**普通**客户端账号（管理接口才能建号，客户端接口
+/// 不行）。管理员只能在空库时由 `/api/admin/init` 建出来。
 fn seed_account(srv: &Server, username: &str, password: &str) {
     let conn = db::open(&srv.data_dir.join("test.db")).unwrap();
     let hash = auth::hash_pass(password);
-    db::create_account(&conn, username, &hash).unwrap();
+    db::create_account(&conn, username, &hash, false).unwrap();
 }
 
 fn login(srv: &Server, user: &str, pass: &str) -> Result<String, u16> {
@@ -87,7 +85,8 @@ fn login(srv: &Server, user: &str, pass: &str) -> Result<String, u16> {
     }
 }
 
-/// 管理员登录：成功返回 JWT，失败返回服务端的错误说明。
+/// 管理员登录：成功返回令牌（与客户端登录同一张表、同一个 `token` 表），
+/// 失败返回服务端的错误说明。
 /// 失败时 HTTP 是 **401**（退避锁定期是 429）——前端按状态码判断成败，
 /// 200 + body.error 会被当成功放行，`admin_flow` 里有断言锁住这一点。
 fn admin_login(srv: &Server, user: &str, pass: &str) -> Result<String, String> {
@@ -110,11 +109,10 @@ fn admin_login(srv: &Server, user: &str, pass: &str) -> Result<String, String> {
     }
 }
 
-/// 初始化管理员凭据（本地生成哈希串 → init）。返回 init 的状态码。
+/// 初始化管理员账号（空库时公开端点）。返回 init 的状态码。
 fn admin_init(srv: &Server, user: &str, pass: &str) -> u16 {
-    let hash = auth::hash_pass(pass);
     code(ureq::post(&format!("{}/api/admin/init", srv.base)).send_json(
-        serde_json::json!({ "user": user, "pass_hash": hash }),
+        serde_json::json!({ "user": user, "pass": pass }),
     ))
 }
 
@@ -294,20 +292,34 @@ async fn full_client_flow() {
         404
     );
 
-    // 解绑：行与磁盘文件一并消失
-    ureq::delete(&format!(
+    // 解绑：快照消失、设备行留墓碑（删行的话下一轮注册就绑回来了）
+    let un = ureq::delete(&format!(
         "{}/api/devices/windows-dmz-1A2B3C",
         srv.base
     ))
     .set("Authorization", &format!("Bearer {ta}"))
     .call()
     .unwrap();
+    let un: serde_json::Value = un.into_json().unwrap();
+    assert_eq!(un["already_revoked"], false);
     let devs = api_json(&srv, &ta, "/api/devices");
-    assert_eq!(devs["devices"].as_array().unwrap().len(), 0);
+    assert_eq!(devs["devices"].as_array().unwrap().len(), 1);
+    assert!(devs["devices"][0]["revoked_at"].as_i64().is_some());
     assert!(!srv
         .data_dir
         .join("1/windows-dmz-1A2B3C/rime_ice.userdb.txt")
         .exists());
+    // 解绑后这台设备再注册应被挡住
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/devices", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_json(serde_json::json!({
+                "installation_id": "windows-dmz-1A2B3C",
+                "display_name": "desktop",
+                "platform": "windows"
+            }))),
+        403
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -326,33 +338,27 @@ async fn admin_flow() {
         .unwrap();
     assert_eq!(st["initialized"], false);
 
-    // 客户端账号照常建、照常登录——与管理端体系完全分离
-    seed_account(&srv, "carol", "user-pass");
-    let tu = login(&srv, "carol", "user-pass").unwrap();
-
-    // 初始化管理员：明文口令当哈希贴进来 → 400
-    assert_eq!(
-        code(ureq::post(&format!("{}/api/admin/init", srv.base)).send_json(
-            serde_json::json!({ "user": "admin", "pass_hash": "my-plain-password" })
-        )),
-        400
-    );
-    // 正常 init（本地生成哈希串），只能做一次
+    // 初始化：口令过短 → 400；正常 → 200；库里有账号后再 init 一律 409
+    assert_eq!(admin_init(&srv, "admin", "short"), 400);
     assert_eq!(admin_init(&srv, "admin", "admin-root-pass"), 200);
     assert_eq!(admin_init(&srv, "admin", "another-pass"), 409);
-    // 初始化后：客户端令牌访问管理数据面 → 401（管理端不认这种令牌）
-    assert_eq!(
-        code(ureq::get(&format!("{}/api/admin/users", srv.base))
-            .set("Authorization", &format!("Bearer {tu}"))
-            .call()),
-        401
-    );
     let st: serde_json::Value = ureq::get(&format!("{}/api/admin/init-status", srv.base))
         .call()
         .unwrap()
         .into_json()
         .unwrap();
     assert_eq!(st["initialized"], true);
+
+    // 客户端账号照常建、照常登录——但非管理员令牌进不了管理数据面（403）
+    seed_account(&srv, "carol", "user-pass");
+    let tu = login(&srv, "carol", "user-pass").unwrap();
+    // 非管理员账号的令牌（就是同步用的那个）访问管理数据面 → 403 not_admin
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/admin/users", srv.base))
+            .set("Authorization", &format!("Bearer {tu}"))
+            .call()),
+        403
+    );
 
     // 管理员登录：错口令必须 401（不能 200 + body.error，否则前端放行）
     assert_eq!(
@@ -373,10 +379,14 @@ async fn admin_flow() {
     let ta = admin_login(&srv, "admin", "admin-root-pass").unwrap();
     assert!(!ta.is_empty());
 
-    // 用户列表：只有客户端账号（管理员不在库里）
+    // 用户列表：管理员与普通账号同在这张表里，靠 is_admin 区分
     let users = api_json(&srv, &ta, "/api/admin/users");
-    assert_eq!(users["users"].as_array().unwrap().len(), 1);
-    assert_eq!(users["users"][0]["username"], "carol");
+    let arr = users["users"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    let admin_row = arr.iter().find(|u| u["username"] == "admin").unwrap();
+    assert_eq!(admin_row["is_admin"], true);
+    let carol_row = arr.iter().find(|u| u["username"] == "carol").unwrap();
+    assert_eq!(carol_row["is_admin"], false);
 
     // 新增用户 + 登录 + 同名冲突 + 过短密码
     ureq::post(&format!("{}/api/admin/users", srv.base))
@@ -429,7 +439,11 @@ async fn admin_flow() {
     .call()
     .unwrap();
     let devs = api_json(&srv, &ta, "/api/admin/devices");
-    assert_eq!(devs["devices"].as_array().unwrap().len(), 0);
+    // 删数据不是删记录：行留着当墓碑，否则那台设备下一轮同步就把自己绑回来了
+    let row = devs["devices"].as_array().unwrap().iter()
+        .find(|d| d["installation_id"] == "linux-hp-ABCDEF").unwrap();
+    assert!(row["revoked_at"].as_i64().is_some(), "删数据要同时断开");
+    assert_eq!(row["file_count"], 0);
 
     // 改管理员自己的密码：验旧口令、新口令强度、旧 JWT 立即失效
     assert_eq!(
@@ -458,6 +472,20 @@ async fn admin_flow() {
     let ta2 = admin_login(&srv, "admin", "new-root-pass").unwrap();
     assert!(!ta2.is_empty());
 
+    // 管理员账号不能被这两个入口改口令/删除（否则后台会永久锁死或绕过旧口令）
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/admin/users/admin/passwd", srv.base))
+            .set("Authorization", &format!("Bearer {ta2}"))
+            .send_json(serde_json::json!({ "password": "whatever-pw" }))),
+        400
+    );
+    assert_eq!(
+        code(ureq::delete(&format!("{}/api/admin/users/admin", srv.base))
+            .set("Authorization", &format!("Bearer {ta2}"))
+            .call()),
+        400
+    );
+
     // 删除用户（级联：令牌、设备、快照、文件）
     ureq::delete(&format!("{}/api/admin/users/dave", srv.base))
         .set("Authorization", &format!("Bearer {ta2}"))
@@ -480,11 +508,114 @@ async fn admin_page_served_without_auth() {
     assert!(html.contains("管理员登录"));
 }
 
+/// 登录时带上 installation_id（core `configure()` 就是这么发的）。
+fn login_with_device(srv: &Server, user: &str, pass: &str, id: &str) -> u16 {
+    code(ureq::post(&format!("{}/api/auth/login", srv.base)).send_json(
+        serde_json::json!({ "username": user, "password": pass, "installation_id": id }),
+    ))
+}
+
+fn register_device(srv: &Server, token: &str, id: &str) -> u16 {
+    code(ureq::post(&format!("{}/api/devices", srv.base))
+        .set("Authorization", &format!("Bearer {token}"))
+        .send_json(serde_json::json!({
+            "installation_id": id, "display_name": "测试机", "platform": "windows"
+        })))
+}
+
+/// 断开设备：它自己回不来（注册 / 上传都 403 `device_revoked`），只有在这台
+/// 设备上重新登录（带 installation_id）才恢复绑定；槽位与快照在断开期间保留。
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_kicks_device_and_only_relogin_rebinds() {
+    let srv = spawn_server().await;
+    admin_init(&srv, "admin", "admin-root-pass");
+    let ta = admin_login(&srv, "admin", "admin-root-pass").unwrap();
+
+    ureq::post(&format!("{}/api/admin/users", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .send_json(serde_json::json!({ "username": "dora", "password": "pw-dora" }))
+        .unwrap();
+    let tok = login(&srv, "dora", "pw-dora").unwrap();
+    let did = "win-dora-AB12CD";
+    assert_eq!(register_device(&srv, &tok, did), 200);
+
+    // 写一份快照进槽位（材料够验证「断开不影响已有快照」）
+    let put = |tok: &str| {
+        code(ureq::put(&format!("{}/api/sync/file/{did}/rime_ice.userdb.txt", srv.base))
+            .set("Authorization", &format!("Bearer {tok}"))
+            .send_bytes(&fake_snapshot("x", 3)))
+    };
+    assert_eq!(put(&tok), 200);
+
+    // 管理端断开
+    ureq::post(&format!("{}/api/admin/devices/{did}/revoke", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .call()
+        .unwrap();
+    let devs = api_json(&srv, &ta, "/api/admin/devices");
+    let row = devs["devices"].as_array().unwrap().iter()
+        .find(|d| d["installation_id"] == did).unwrap();
+    assert!(row["revoked_at"].as_i64().is_some(), "断开后列表要带 revoked_at");
+
+    // 自动同步那条路：注册 403 + code，上传也 403（槽位写不进去）
+    match ureq::post(&format!("{}/api/devices", srv.base))
+        .set("Authorization", &format!("Bearer {tok}"))
+        .send_json(serde_json::json!({
+            "installation_id": did, "display_name": "测试机", "platform": "windows"
+        }))
+    {
+        Err(ureq::Error::Status(c, r)) => {
+            assert_eq!(c, 403);
+            let body: serde_json::Value = r.into_json().unwrap();
+            assert_eq!(body["code"], "device_revoked", "客户端靠这个码清令牌");
+        }
+        other => panic!("注册应当被拒，实际 {other:?}"),
+    }
+    assert_eq!(put(&tok), 403);
+
+    // 断开期间快照还在（只踢下线，不删数据）
+    let manifest = api_json(&srv, &tok, "/api/sync/manifest");
+    assert_eq!(manifest["devices"].as_array().unwrap().len(), 1);
+
+    // 只登录（不带 installation_id）不解绑
+    let tok2 = login(&srv, "dora", "pw-dora").unwrap();
+    assert_eq!(register_device(&srv, &tok2, did), 403, "自动同步不能自己解除断开");
+
+    // 带 installation_id 登录 → 恢复绑定
+    assert_eq!(login_with_device(&srv, "dora", "pw-dora", did), 200);
+    let tok3 = login(&srv, "dora", "pw-dora").unwrap();
+    assert_eq!(register_device(&srv, &tok3, did), 200, "重新登录后可以再绑");
+    assert_eq!(put(&tok3), 200);
+
+    // 删除数据：快照清空 + 断开，但**设备记录留着** —— 删了行那台设备下一轮
+    // 同步就会作为新设备重新注册，「断开」等于没做
+    ureq::delete(&format!("{}/api/admin/devices/{did}", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .call()
+        .unwrap();
+    let devs = api_json(&srv, &ta, "/api/admin/devices");
+    let row = devs["devices"].as_array().unwrap().iter()
+        .find(|d| d["installation_id"] == did).expect("记录必须还在");
+    assert!(row["revoked_at"].as_i64().is_some(), "删数据也要断开");
+    assert_eq!(row["file_count"], 0, "快照要删掉");
+    assert_eq!(put(&tok3), 403, "删数据后不能继续上传");
+    assert_eq!(register_device(&srv, &tok3, did), 403, "也不能自己绑回来");
+
+    // 移除记录（purge）：行没了 → 那台设备下次同步作为新设备重新注册
+    ureq::delete(&format!("{}/api/admin/devices/{did}?purge=1", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .call()
+        .unwrap();
+    let devs = api_json(&srv, &ta, "/api/admin/devices");
+    assert!(devs["devices"].as_array().unwrap().is_empty());
+    assert_eq!(register_device(&srv, &tok3, did), 200, "移除记录后可以重新绑");
+}
+
 /// `GET /api/admin/stats` —— 顶栏实时状态聚合。
 ///
 /// 验证点：
 /// - 未初始化时 409（被 admin_auth 中间件拦下，与其他数据面同行为）
-/// - 客户端 token 访问 → 401（管理端不认）
+/// - 客户端 token 访问 → 403（管理端要求 is_admin）
 /// - 管理员 token 访问 → 4 个数 schema 正确；online / active_24h 阈值生效
 /// - 空库 → 4 个数全为 0
 #[tokio::test(flavor = "multi_thread")]
@@ -508,12 +639,12 @@ async fn admin_stats_endpoint() {
     // 客户端账号：建、登
     seed_account(&srv, "carol", "user-pass");
     let tu = login(&srv, "carol", "user-pass").unwrap();
-    // 客户端 token 访问管理数据面 → 401
+    // 客户端 token 访问管理数据面 → 403（令牌有效但不是管理员）
     assert_eq!(
         code(ureq::get(&format!("{}/api/admin/stats", srv.base))
             .set("Authorization", &format!("Bearer {tu}"))
             .call()),
-        401
+        403
     );
 
     // 空库：4 个数全 0
@@ -540,7 +671,7 @@ async fn admin_stats_endpoint() {
         .unwrap();
 
         // 第二台账号：dave
-        db::create_account(&conn, "dave", &auth::hash_pass("pw-dave")).unwrap();
+        db::create_account(&conn, "dave", &auth::hash_pass("pw-dave"), false).unwrap();
         let dave = db::find_account_by_name(&conn, "dave").unwrap().unwrap();
         let dave_dev = db::upsert_device(
             &conn, dave.id, "old-mac-OLDOLD", "旧 Mac", "macos",

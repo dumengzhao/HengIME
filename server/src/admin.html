@@ -14,11 +14,12 @@
  * 顶栏右端显示实时状态聚合（GET /api/admin/stats）。
  *
  * 交互模型：
- *   未初始化 → 初始化卡片
+ *   未初始化（库里没有任何账号）→ 创建管理员卡片
  *   已初始化未登录 → 登录卡片
  *   已登录 → 四个标签 + 顶栏状态条
- * 令牌存 localStorage（3 天随 JWT exp 过期；改密后服务端按 pwd 版本号
- * 作废，前端 401 时自动清除）。管理页是偶发操作，免登录不影响安全面。
+ * 令牌与输入法同步用的是同一个（`token` 表里的随机串）：`/admin#t=<token>`
+ * 可直接进主界面，设置页的「打开管理后台」就是这么拼的；读到后立即落
+ * localStorage 并从地址栏抹掉。改密会作废该账号全部令牌，前端 401 时自动清除。
  */
 
 /* ============ 设计 token ============ */
@@ -516,6 +517,12 @@ button.act.danger:hover {
   font-family: var(--mono);
   border: 1px solid var(--line-glow);
 }
+/* 已断开的设备：与正常的青色标签区分开，一眼能看出这台被踢下线了 */
+.tag.warn {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: rgba(248, 113, 113, .35);
+}
 details { font-size: var(--t-1); color: var(--sub); margin-top: var(--s-2); }
 details summary { cursor: pointer; color: var(--accent); font-family: var(--mono); }
 details summary:hover { text-shadow: 0 0 8px var(--accent-glow); }
@@ -543,37 +550,28 @@ pre {
 </head>
 <body>
 
-<!-- ========== 未初始化：初始化卡片 ========== -->
+<!-- ========== 未初始化：创建管理员卡片 ========== -->
 <div id="init" class="card center-card" hidden>
   <h1>HengIME 同步服务</h1>
-  <div class="sub">FIRST-TIME SETUP · 首次使用，先初始化管理员凭据</div>
+  <div class="sub">FIRST-TIME SETUP · 首次使用，先创建管理员账号</div>
   <p class="hint">
-    服务端<b>不保存明文口令</b>，也不接收明文口令 —— 请填入<b>口令哈希串</b>
-    （形如 <code>$argon2id$v=19$m=19456,t=2,p=1$…$…</code>）。<br>
-    最简单的是在服务器上跑 <code>heng-sync-server hash</code>（输入不回显），
-    具体做法见下面「这串哈希怎么生成？」。<br>
-    写入后请<b>用真实口令登录一次</b>：能登进去，才说明这串哈希确实对应你手里那个口令。
+    这里建的是<b>第一个账号</b>，自动带管理员权限：它既是输入法里登录的同步账号，
+    也是本页的登录账号 —— 只有一套账号，同一个令牌两边通用。<br>
+    口令明文只在这一次请求里出现，落库的是 Argon2id 哈希；至少 8 位，不能用
+    <code>heng</code>。<br>
+    建完之后这个入口就关闭（库里有账号即一律拒绝），账号由本页「用户」标签继续创建。
   </p>
   <div class="field"><label>用户名</label><input id="iu" type="text" autocomplete="username" placeholder="admin"></div>
-  <div class="field"><label>口令哈希串（Argon2id PHC，不是口令本身）</label>
-    <textarea id="ih" rows="4" placeholder="$argon2id$v=19$m=19456,t=2,p=1$..."></textarea></div>
-  <button class="primary" onclick="doInit()">写入并启用</button>
+  <div class="field"><label>口令（至少 8 位）</label><input id="ih" type="password" autocomplete="new-password"></div>
+  <div class="field"><label>再输一遍</label><input id="ih2" type="password" autocomplete="new-password"></div>
+  <button class="primary" onclick="doInit()">创建并启用</button>
   <div id="imsg" class="msg err"></div>
   <details>
-    <summary>这串哈希怎么生成？</summary>
-    <pre># 推荐：服务端自带命令（输入不回显，参数与服务端校验完全一致）
-heng-sync-server hash
-
-# 或用三方工具生成，只要指定这几个参数即可：
-#   算法 argon2id，m=19456 KiB，t=2，p=1，输出 PHC 格式串
-#   （形如 $argon2id$v=19$m=19456,t=2,p=1$&lt;盐&gt;$&lt;哈希&gt;）</pre>
+    <summary>忘了口令怎么办？</summary>
     <p class="hint" style="margin-top:8px">
-      任何能输出 <b>argon2id</b> PHC 串的工具都可以。口令只在你本机出现一次，
-      不会经过网络，也不会被写进服务端的任何文件。<br>
-      <b>盐不用另外记</b>：它就明文写在这串哈希里（<code>…$&lt;盐&gt;$&lt;哈希&gt;</code> 这两段），
-      登录时服务端从串里读出同一个盐、同样的参数再算一遍比对。所以盐是随机值也<b>不会登不上</b>——
-      它的作用只是让同一个口令每次生成的串都不一样（防彩虹表）。<br>
-      忘记口令：停服，删掉数据目录下的 <code>admin.json</code>，重启后重新走一遍本流程。
+      管理员就是普通账号加了 <code>is_admin</code> 标记，口令存在数据库里，
+      <b>没有任何后门口令</b>。真忘了只能停服、删掉数据目录下的
+      <code>heng-sync.db</code>（连同所有账号与词库快照一起没了），重启后重新走本流程。
     </p>
   </details>
 </div>
@@ -581,7 +579,7 @@ heng-sync-server hash
 <!-- ========== 已初始化未登录：登录卡片 ========== -->
 <div id="login" class="card center-card" hidden>
   <h1>HengIME 同步服务</h1>
-  <div class="sub">管理员登录。普通用户无需访问本页。</div>
+  <div class="sub">管理员登录。非管理员账号只能用输入法同步，进不了本页。</div>
   <div class="field"><label>用户名</label><input id="lu" type="text" autocomplete="username"></div>
   <div class="field"><label>密码</label><input id="lp" type="password" autocomplete="current-password"></div>
   <button class="primary" onclick="doLogin()">登录</button>
@@ -641,9 +639,10 @@ heng-sync-server hash
     </div>
     <div id="pane-pwd" hidden>
       <div class="card">
-        <h2>修改管理员密码</h2>
+        <h2>修改我的密码</h2>
         <div class="muted" style="font-size:12px;margin-bottom:12px">
-          至少 8 位，不能是默认口令。改完后所有已登录会话立即失效，需要重新登录。
+          改的是当前管理员账号（也是输入法里同步用的那个）的口令。至少 8 位，不能是默认口令。
+          改完后该账号的全部令牌失效：本页需要重新登录，其它设备上的输入法也要重新登录。
         </div>
         <div class="field"><label>当前密码</label><input id="op" type="password" autocomplete="current-password" style="max-width:320px"></div>
         <div class="field"><label>新密码</label><input id="npw" type="password" autocomplete="new-password" style="max-width:320px"></div>
@@ -673,25 +672,23 @@ let TOKEN = null;
 
 // ---------- 工具 ----------
 const $ = (id) => document.getElementById(id);
-// 令牌落 localStorage：JWT 自包含 exp，前端解码 payload 判断过期，
-// 无需网络往返；过期即丢、走正常登录。改密后服务端按 pwd 版本号作废
-// 旧令牌（admin.rs:328），那种失效靠 api() 的 401 兜底处理。
+// 令牌是不透明随机串（服务端 `token` 表），本身不带过期时间：是否有效只能
+// 问服务端，`boot()` 拉一次 stats 就用它的 401 兜住。改密会删掉该账号全部
+// 令牌，旧令牌下一次请求即 401。
 const TOKEN_KEY = "heng-admin-token";
-const tokenSave = (t, who) => { try { localStorage.setItem(TOKEN_KEY, JSON.stringify({ t, who })); } catch {} };
+const tokenSave = (t) => { try { localStorage.setItem(TOKEN_KEY, t); } catch {} };
 const tokenClear = () => { try { localStorage.removeItem(TOKEN_KEY); } catch {} };
 const tokenLoad = () => {
-  try {
-    const raw = localStorage.getItem(TOKEN_KEY);
-    if (!raw) return null;
-    const { t, who } = JSON.parse(raw);
-    if (!t || !who) return null;
-    // 前端只查 exp（payload 第二段 base64url）；不验签——验签是服务端的事，
-    // 篡改 payload 过不了服务端 hmac 校验，最坏结果是提前跳登录卡片。
-    const payload = JSON.parse(atob(t.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
-    if (!payload.exp || payload.exp * 1000 <= Date.now()) return null;
-    return { t, who };
-  } catch { return null; }
+  try { return localStorage.getItem(TOKEN_KEY) || null; } catch { return null; }
 };
+// `/admin#t=<令牌>`：设置页「打开管理后台」用系统浏览器打开时就带这个。
+// 读到先落 localStorage，再从地址栏和历史记录里抹掉（令牌不该留在那两处）。
+function takeTokenFromHash() {
+  const m = /^#t=([0-9a-f]{32,})$/.exec(location.hash || "");
+  if (!m) return null;
+  history.replaceState(null, "", location.pathname + location.search);
+  return m[1];
+}
 const api = async (path, opts = {}) => {
   const res = await fetch(path, {
     ...opts,
@@ -700,6 +697,10 @@ const api = async (path, opts = {}) => {
   const body = await res.json().catch(() => ({}));
   if (res.status === 409 && body.code === "not_initialized") { boot(); throw new Error(""); }
   if (res.status === 401) { tokenClear(); boot(); throw new Error("会话已过期，请重新登录"); }
+  // 令牌有效但不是管理员：清掉它，回登录卡片说清楚原因，别让人对着主界面干等
+  if (res.status === 403 && body.code === "not_admin") {
+    tokenClear(); boot(); throw new Error(body.error || "该账号不是管理员");
+  }
   if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
   return body;
 };
@@ -826,6 +827,9 @@ async function boot() {
   TOKEN = null;
   stopStatsPolling();
   $("app").hidden = true;
+  // 地址栏带来的令牌优先（设置页「打开管理后台」），先落盘再从 URL 抹掉
+  const fromHash = takeTokenFromHash();
+  if (fromHash) tokenSave(fromHash);
   let initialized = false;
   try {
     const res = await fetch("/api/admin/init-status");
@@ -833,39 +837,45 @@ async function boot() {
   } catch { /* 网络异常按未初始化处理 */ }
   $("init").hidden = initialized;
   $("login").hidden = !initialized;
-  // 已初始化且 localStorage 里有未过期令牌 → 免登录直进主界面
-  if (initialized) {
-    const saved = tokenLoad();
-    if (saved) {
-      TOKEN = saved.t;
-      // 轻量验证：拉一次 stats，401 时 api() 已自动 tokenClear + boot（重入安全）
-      try {
-        await api("/api/admin/stats");
-        $("login").hidden = true;
-        $("app").hidden = false;
-        $("who").textContent = saved.who;
-        startStatsPolling();
-        showTab("devices");
-        return;
-      } catch { /* 已过期或被改密作废：boot 会重跑一遍落到登录卡片 */ return; }
-    }
+  // 库是空的：只显示创建卡片，别拿任何旧令牌去试
+  if (!initialized) return;
+  const saved = tokenLoad();
+  if (!saved) return;
+  TOKEN = saved;
+  // 轻量验证：拉一次 stats，401 / 403 时 api() 已自动 tokenClear + boot（重入安全）
+  try {
+    const st = await api("/api/admin/stats");
+    $("login").hidden = true;
+    $("app").hidden = false;
+    $("who").textContent = st.user || "";
+    startStatsPolling();
+    showTab("devices");
+  } catch (e) {
+    if (e.message) $("lmsg").textContent = e.message;
   }
 }
 
 async function doInit() {
   $("imsg").className = "msg err"; $("imsg").textContent = "";
+  const user = $("iu").value.trim();
+  const pass = $("ih").value;
+  if (pass !== $("ih2").value) {
+    $("imsg").textContent = "两次输入的口令不一样";
+    return;
+  }
   try {
     const res = await fetch("/api/admin/init", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user: $("iu").value.trim(), pass_hash: $("ih").value.trim() }),
+      body: JSON.stringify({ user, pass }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
     $("imsg").className = "msg ok";
-    $("imsg").textContent = "已初始化，请用刚才的口令登录";
+    $("imsg").textContent = "已创建，正在登录…";
     $("init").hidden = true; $("login").hidden = false;
-    $("lu").value = $("iu").value.trim(); $("lp").focus();
+    $("lu").value = user; $("lp").value = pass;
+    await doLogin();
   } catch (e) { $("imsg").textContent = e.message; }
 }
 
@@ -880,9 +890,10 @@ async function doLogin() {
     const body = await res.json().catch(() => ({}));
     if (!res.ok || body.error) throw new Error(body.error || "登录失败");
     TOKEN = body.token;
-    tokenSave(TOKEN, $("lu").value.trim());
+    tokenSave(TOKEN);
+    $("lp").value = "";
     $("login").hidden = true; $("app").hidden = false;
-    $("who").textContent = $("lu").value.trim();
+    $("who").textContent = body.username || "";
     startStatsPolling();
     showTab("devices");
   } catch (e) { $("lmsg").textContent = e.message; }
@@ -964,6 +975,7 @@ async function loadDevices() {
         <div class="cell-head">
           <span class="cell-title">${esc(d.display_name)}</span>
           <span class="tag">${esc(d.platform)}</span>
+          ${d.revoked_at ? '<span class="tag warn">已断开</span>' : ""}
         </div>
         <div class="cell-sub">${esc(d.account)} · <code>${esc(d.installation_id)}</code></div>
         <div class="cell-meta">
@@ -971,9 +983,14 @@ async function loadDevices() {
           <span class="k">最近同步</span><span class="v">${esc(fmtTime(d.last_sync_at))}</span>
           <span class="k">快照</span><span class="v">${d.file_count}</span>
           <span class="k">占用</span><span class="v">${esc(fmtSize(d.total_size))}</span>
+          ${d.revoked_at ? `<span class="k">断开于</span><span class="v">${esc(fmtTime(d.revoked_at))}</span>` : ""}
         </div>
         <div class="cell-acts">
-          <button class="act danger" data-unbind="${esc(d.installation_id)}">解绑</button>
+          ${d.revoked_at
+            ? `<span class="muted" style="font-size:12px">在该设备上重新登录即可恢复</span>
+               <button class="act" data-purge="${esc(d.installation_id)}">移除记录</button>`
+            : `<button class="act" data-revoke="${esc(d.installation_id)}">断开</button>
+               <button class="act danger" data-wipe="${esc(d.installation_id)}">删除数据</button>`}
         </div>
       </div>`).join("") + `</div>` + renderPager(p, "devices");
     bindPager(body, "devices", loadDevices);
@@ -984,20 +1001,73 @@ async function loadDevices() {
   }
 }
 const onDevicesClick = (e) => {
-  const t = e.target.closest("button[data-unbind]");
-  if (!t) return;
-  const id = t.dataset.unbind;
+  const rev = e.target.closest("button[data-revoke]");
+  if (rev) return openRevokeModal(rev.dataset.revoke);
+  const wipe = e.target.closest("button[data-wipe]");
+  if (wipe) return openWipeModal(wipe.dataset.wipe);
+  const purge = e.target.closest("button[data-purge]");
+  if (purge) return openPurgeModal(purge.dataset.purge);
+};
+
+// 断开 = 踢下线但保留槽位：那台设备下次同步会收到 403，输入法随即清掉令牌
+// 回到未登录；在设备上重新登录同一账号即恢复绑定。与「删除数据」的区别在弹窗里写清楚。
+function openRevokeModal(id) {
   modal.open({
-    title: "解绑设备",
-    body: `<p>解绑 <code>${esc(id)}</code>？</p><p class="muted">该设备的全部快照将被删除，且不可恢复。</p>`,
+    title: "断开设备",
+    body: `<p>断开 <code>${esc(id)}</code>？</p>
+           <p class="muted">该设备下一次同步（最多 30 分钟内，或它下次打字时）会退出登录并停止自动同步，
+           词库快照仍保留。要立刻生效，可在那台设备的设置页点「立即同步」。</p>
+           <p class="muted">恢复方式：在那台设备上重新登录同一账号 —— 断开不会自动解除。</p>`,
     actions: [
       { label: "取消" },
-      { label: "解绑", kind: "danger", onClick: async () => {
+      { label: "断开", kind: "danger", onClick: async () => {
+        try {
+          await api("/api/admin/devices/" + encodeURIComponent(id) + "/revoke", { method: "POST" });
+          toast("已断开 " + id, "success");
+          loadDevices();
+        } catch (err) { toast("断开失败：" + err.message, "error"); }
+      }},
+    ],
+  });
+}
+
+// 删除数据 = 断开 + 抹掉快照，设备记录留成墓碑 —— 记录一起删的话，那台设备
+// 下一轮同步就会作为新设备重新注册（等于又绑回来了）。
+function openWipeModal(id) {
+  modal.open({
+    title: "删除该设备的数据",
+    body: `<p>删除 <code>${esc(id)}</code> 的全部词库快照？</p>
+           <p class="muted">同时断开这台设备：它下次同步会退出登录并停止自动同步。
+           设备记录会保留为「已断开」，要恢复仍是在那台设备上重新登录。</p>`,
+    actions: [
+      { label: "取消" },
+      { label: "删除", kind: "danger", onClick: async () => {
         try {
           await api("/api/admin/devices/" + encodeURIComponent(id), { method: "DELETE" });
-          toast("已解绑 " + id, "success");
+          toast("已删除 " + id + " 的快照并断开", "success");
           loadDevices(); loadStats();
-        } catch (err) { toast("解绑失败：" + err.message, "error"); }
+        } catch (err) { toast("删除失败：" + err.message, "error"); }
+      }},
+    ],
+  });
+}
+
+// 移除记录：连墓碑行一起删。删完之后那台设备若再同步会作为新设备重新注册，
+// 所以只用于确认不会再上线的旧记录。
+function openPurgeModal(id) {
+  modal.open({
+    title: "移除设备记录",
+    body: `<p>把 <code>${esc(id)}</code> 从设备列表里彻底移除？</p>
+           <p class="muted">移除后这台设备不再受「已断开」限制：它下次同步会作为新设备重新注册，
+           重新出现在列表里。</p>`,
+    actions: [
+      { label: "取消" },
+      { label: "移除", kind: "danger", onClick: async () => {
+        try {
+          await api("/api/admin/devices/" + encodeURIComponent(id) + "?purge=1", { method: "DELETE" });
+          toast("已移除记录 " + id, "success");
+          loadDevices(); loadStats();
+        } catch (err) { toast("移除失败：" + err.message, "error"); }
       }},
     ],
   });
@@ -1012,18 +1082,22 @@ async function loadUsers() {
     const { users } = await api("/api/admin/users");
     if (!users.length) { body.innerHTML = renderEmpty("users"); return; }
     const p = paginate(users, "users");
+    // 管理员与普通账号同表：管理员那行打标记，并收起改密/删除按钮 ——
+    // 口令只能在本页「改密码」里凭旧口令改，账号删了就再没有后台
     body.innerHTML = `<div class="grid-cards">` + p.slice.map((u) => `
       <div class="cell-card">
         <div class="cell-head">
           <span class="cell-title">${esc(u.username)}</span>
+          ${u.is_admin ? '<span class="tag">管理员</span>' : ""}
           <span class="tag">${u.device_count} 台设备</span>
         </div>
         <div class="cell-meta">
           <span class="k">创建时间</span><span class="v">${esc(fmtTime(u.created_at))}</span>
         </div>
         <div class="cell-acts">
-          <button class="act" data-chpass="${esc(u.username)}">改密码</button>
-          <button class="act danger" data-deluser="${esc(u.username)}">删除</button>
+          ${u.is_admin ? '<span class="muted" style="font-size:12px">口令请在「改密码」页修改</span>'
+            : `<button class="act" data-chpass="${esc(u.username)}">改密码</button>
+          <button class="act danger" data-deluser="${esc(u.username)}">删除</button>`}
         </div>
       </div>`).join("") + `</div>` + renderPager(p, "users");
     bindPager(body, "users", loadUsers);
@@ -1103,7 +1177,7 @@ async function changePass() {
       body: JSON.stringify({ old_pass: $("op").value, new_pass: $("npw").value }),
     });
     $("pmsg").className = "msg ok";
-    $("pmsg").textContent = "已修改，全部会话已失效，请重新登录";
+    $("pmsg").textContent = "已修改，该账号的全部令牌已失效，请重新登录";
     $("op").value = ""; $("npw").value = "";
     toast("管理员密码已修改，即将退出登录…", "success");
     setTimeout(logout, 1200);

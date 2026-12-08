@@ -1,8 +1,8 @@
 //! HTTP 接口（docs/SYNC-PLAN.md §5）。
 //!
-//! 客户端接口 7 个 + 管理接口（数据面 5 个 + 认证面 4 个）+ 管理页面。
+//! 客户端接口 7 个 + 管理接口（数据面 6 个 + 认证面 3 个）+ 管理页面。
 //! 客户端鉴权 `Authorization: Bearer <token>`（token 为库内随机值）；
-//! 管理接口走 JWT 会话（`admin.rs`：init / login / password + 中间件）。
+//! 管理接口用**同一套**令牌，只是额外要求账号 `is_admin = 1`（见 `admin.rs`）。
 //!
 //! 服务端**不解析、不合并快照**：PUT 只做整份覆盖（重算 sha256 后落盘），
 //! GET 原样返回字节。合并由各端 librime 在 `sync_user_data()` 时完成。
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::admin;
-use crate::auth::{self, AdminStore};
+use crate::auth;
 use crate::db;
 
 /// 单次上传体积上限：用户词库快照通常是几十 KB～几 MB，64MB 留足余量。
@@ -33,25 +33,23 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub data_dir: Arc<PathBuf>,
-    /// 管理员凭据（`admin.json` 的内存态；`None` = 尚未初始化）。
-    pub admin_creds: Arc<Mutex<Option<auth::AdminCreds>>>,
-    /// 会话签名密钥（`server.key`）。
-    pub server_key: String,
-    /// admin.json / server.key 的文件存储。
-    pub admin_store: AdminStore,
     /// 受信反向代理出口 IP（`HENG_SYNC_TRUSTED_PROXIES`，逗号分隔）：
     /// 登录退避的源 IP 判定用，见 `auth::client_throttle_key`。
     pub trusted_proxies: Vec<IpAddr>,
 }
 
 pub fn router(state: AppState) -> Router {
-    // 管理数据面：JWT 中间件统一鉴权（未初始化 409、令牌不对 401）。
+    // 管理数据面：中间件统一鉴权（未初始化 409、令牌不对 401、非管理员 403）。
     // 挂在子 Router 上，只影响这一组路由；认证面四个端点保持公开。
     let admin_data = Router::new()
         .route("/api/admin/users", get(admin_list_users).post(admin_create_user))
         .route("/api/admin/users/{name}/passwd", post(admin_change_password))
         .route("/api/admin/users/{name}", delete(admin_delete_user))
         .route("/api/admin/devices", get(admin_list_devices))
+        .route(
+            "/api/admin/devices/{installation_id}/revoke",
+            post(admin_revoke_device),
+        )
         .route("/api/admin/devices/{installation_id}", delete(admin_unbind_device))
         .route("/api/admin/password", post(admin::change_password))
         .route("/api/admin/stats", get(admin::admin_stats))
@@ -74,7 +72,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/admin/init-status", get(admin::admin_init_status))
         .route("/api/admin/init", post(admin::admin_init))
         .route("/api/admin/login", post(admin::admin_login))
-        // ---- 管理：数据面（JWT 守卫） ----
+        // ---- 管理：数据面（令牌守卫） ----
         .merge(admin_data)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
@@ -82,16 +80,48 @@ pub fn router(state: AppState) -> Router {
 
 // ---- 错误与鉴权 ----
 
-pub struct ApiError(pub StatusCode, pub String);
+pub struct ApiError {
+    pub status: StatusCode,
+    pub msg: String,
+    /// 机器可读的错误标签（响应里多一个 `"code"` 字段）。只有客户端需要按原因
+    /// 分支处理时才填 —— 客户端同步会把 `device_revoked` 当成「登录态没了」，
+    /// 凭文案判断不可靠。
+    pub tag: Option<&'static str>,
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        let mut body = json!({ "error": self.msg });
+        if let Some(tag) = self.tag {
+            body["code"] = json!(tag);
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> ApiError {
-    ApiError(code, msg.into())
+    ApiError {
+        status: code,
+        msg: msg.into(),
+        tag: None,
+    }
+}
+
+fn err_tag(code: StatusCode, msg: impl Into<String>, tag: &'static str) -> ApiError {
+    ApiError {
+        status: code,
+        msg: msg.into(),
+        tag: Some(tag),
+    }
+}
+
+/// 这台设备被管理员断开了：`403 device_revoked`。客户端见码即清本地令牌。
+fn err_device_revoked() -> ApiError {
+    err_tag(
+        StatusCode::FORBIDDEN,
+        "这台设备已被服务端断开，请在这台设备上重新登录",
+        "device_revoked",
+    )
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -151,6 +181,10 @@ fn valid_username(name: &str) -> bool {
 struct LoginReq {
     username: String,
     password: String,
+    /// 本机 installation_id（可选）：带上它登录即「重新绑定」—— 管理端断开过的
+    /// 设备靠这一步恢复。老客户端不带也能登录，只是恢复不了断开标记。
+    #[serde(default)]
+    installation_id: Option<String>,
 }
 
 async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Result<Json<Value>, ApiError> {
@@ -168,9 +202,18 @@ async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Resu
     let token = auth::random_token();
     db::issue_token(&conn, account.id, &token)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // 带上 installation_id 的登录同时「重新绑定」：管理端把这台设备断开过的话，
+    // 标记在这里清掉。设备的自动同步不经过这条路径，所以断开的设备不会自己回来，
+    // 必须有人在这台机器上重新输一次口令。
+    let rebound = match req.installation_id.as_deref() {
+        Some(id) if valid_installation_id(id) => db::clear_revocation(&conn, account.id, id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        _ => false,
+    };
     Ok(Json(json!({
         "token": token,
         "username": account.username,
+        "rebound": rebound,
     })))
 }
 
@@ -196,6 +239,8 @@ async fn list_devices(
             "platform": d.platform,
             "last_seen_at": d.last_seen_at,
             "last_sync_at": d.last_sync_at,
+            // 自己名下已被断开的设备：界面据此提示「需要重新登录」
+            "revoked_at": d.revoked_at,
         })).collect::<Vec<_>>(),
     })))
 }
@@ -216,11 +261,23 @@ async fn register_device(
     };
     let platform = req.platform.chars().take(16).collect::<String>();
     let conn = state.db.lock().unwrap();
+    // 被断开的设备不能靠「自动注册」把自己绑回来：这里只读标记、不清它。
+    // 解除只能通过 `/api/auth/login`（有人在这台机器上重新输口令）。
+    if db::is_device_revoked(&conn, acc.id, &req.installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        return Err(err_device_revoked());
+    }
     db::upsert_device(&conn, acc.id, &req.installation_id, &display, &platform)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "ok": true })))
 }
 
+/// DELETE /api/devices/{installation_id} —— 本账号设备自行下线。
+///
+/// 与管理员「断开」同一语义：删快照、写 `revoked_at` 留墓碑。不删行的原因
+/// 同 `admin_unbind_device` —— 删了行，这台设备下一轮 `POST /api/devices`
+/// 会当场注册回来，「解绑」等于没做。
 async fn unbind_device(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -231,18 +288,19 @@ async fn unbind_device(
         return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
     }
     let conn = state.db.lock().unwrap();
-    let Some(device) = db::find_device(&conn, acc.id, &installation_id)
+    if db::find_device(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    else {
+        .is_none()
+    {
         return Err(err(StatusCode::NOT_FOUND, "设备不存在"));
-    };
+    }
     db::delete_snapshots_of(&conn, acc.id, &installation_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    db::delete_device(&conn, device.id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let dir = db::device_dir(&state.data_dir, acc.id, &installation_id);
     let _ = std::fs::remove_dir_all(dir);
-    Ok(Json(json!({ "ok": true })))
+    let changed = db::revoke_device(&conn, acc.id, &installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "already_revoked": !changed })))
 }
 
 /// 全部设备的文件清单。客户端自行剔除本机槽位后按 sha256 决定下载。
@@ -323,6 +381,13 @@ async fn upload_file(
     {
         return Err(err(StatusCode::NOT_FOUND, "设备未注册，请先 POST /api/devices"));
     }
+    // 被断开的设备连上传也拒：注册那一步虽然已经拦住，但断开可能发生在
+    // 「已注册、正在上传」之间，这一层保证它不会把数据写进槽位
+    if db::is_device_revoked(&conn, acc.id, &installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        return Err(err_device_revoked());
+    }
     let sha256 = auth_sha256(&body);
     let tick = parse_tick(&body);
     let size = body.len() as i64;
@@ -364,7 +429,7 @@ fn parse_tick(bytes: &[u8]) -> Option<i64> {
     None
 }
 
-// ---- 管理接口（数据面，JWT 鉴权由 admin::admin_auth 中间件统一完成） ----
+// ---- 管理接口（数据面，令牌鉴权由 admin::admin_auth 中间件统一完成） ----
 
 async fn admin_page() -> Response {
     (
@@ -388,6 +453,8 @@ async fn admin_list_users(State(state): State<AppState>) -> Result<Json<Value>, 
             "username": a.username,
             "created_at": a.created_at,
             "device_count": device_count,
+            // 管理员也在这张表里（单套账号），页面据此打标记并禁掉改名/删除按钮
+            "is_admin": a.is_admin,
         }));
     }
     Ok(Json(json!({ "users": out })))
@@ -417,7 +484,8 @@ async fn admin_create_user(
     {
         return Err(err(StatusCode::CONFLICT, "用户名已存在"));
     }
-    let id = db::create_account(&conn, &req.username, &hash)
+    // 管理页新建的账号都是普通用户；提权用 `db::set_admin`（暂无接口暴露）。
+    let id = db::create_account(&conn, &req.username, &hash, false)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "id": id })))
 }
@@ -442,6 +510,14 @@ async fn admin_change_password(
     else {
         return Err(err(StatusCode::NOT_FOUND, "用户不存在"));
     };
+    // 管理员口令只能走 /api/admin/password（必须验旧口令）；这里放开就是一条
+    // 绕过旧口令的旁路
+    if acc.is_admin {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "管理员口令请用「修改我的口令」（须验旧口令）",
+        ));
+    }
     db::update_password(&conn, acc.id, &hash)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // 改密即失效该用户全部既有令牌
@@ -460,6 +536,10 @@ async fn admin_delete_user(
     else {
         return Err(err(StatusCode::NOT_FOUND, "用户不存在"));
     };
+    // 删掉最后一个管理员 = 后台永久锁死（没有降级/重建入口），直接拒
+    if acc.is_admin {
+        return Err(err(StatusCode::BAD_REQUEST, "管理员账号不能删除"));
+    }
     // 先收磁盘文件，再删行
     let _ = std::fs::remove_dir_all(db::account_dir(&state.data_dir, acc.id));
     db::delete_account(&conn, acc.id)
@@ -487,6 +567,8 @@ async fn admin_list_devices(State(state): State<AppState>) -> Result<Json<Value>
             "platform": d.platform,
             "last_seen_at": d.last_seen_at,
             "last_sync_at": d.last_sync_at,
+            // 非 null = 已断开（踢下线但槽位保留），客户端下次同步会收到 403
+            "revoked_at": d.revoked_at,
             "file_count": mine.map(|s| s.file_count).unwrap_or(0),
             "total_size": mine.map(|s| s.total_size).unwrap_or(0),
         }));
@@ -494,7 +576,13 @@ async fn admin_list_devices(State(state): State<AppState>) -> Result<Json<Value>
     Ok(Json(json!({ "devices": out })))
 }
 
-async fn admin_unbind_device(
+/// POST /api/admin/devices/{installation_id}/revoke —— 断开一台设备。
+///
+/// 只打标记，不删槽位与快照：那台设备下一次同步（第一步就是注册设备）会拿到
+/// `403 device_revoked`，客户端据此清掉本地令牌、退出登录；它在设置页里重新
+/// 登录同一账号即恢复绑定（`/api/auth/login` 带 installation_id 会清标记）。
+/// 想彻底清掉槽位与文件用 `DELETE /api/admin/devices/{id}`。
+async fn admin_revoke_device(
     State(state): State<AppState>,
     Path(installation_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
@@ -507,11 +595,58 @@ async fn admin_unbind_device(
     else {
         return Err(err(StatusCode::NOT_FOUND, "设备不存在"));
     };
-    db::delete_snapshots_of(&conn, device.account_id, &installation_id)
+    let changed = db::revoke_device(&conn, device.account_id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    db::delete_device(&conn, device.id)
+    Ok(Json(json!({ "ok": true, "already_revoked": !changed })))
+}
+
+#[derive(Deserialize)]
+struct UnbindQuery {
+    /// 连设备记录一起删掉（墓碑行不留）。不留行 = 那台设备下次同步会作为
+    /// 新设备重新注册，只用于清理长期不用、确认不会再上线的记录。
+    ///
+    /// 收字符串而不是 `bool`：`?purge=1` 是常见写法，serde 的 bool 只认
+    /// `true`/`false`，用 `1` 会整个查询串解析失败并回 400。
+    #[serde(default)]
+    purge: Option<String>,
+}
+
+impl UnbindQuery {
+    fn purge(&self) -> bool {
+        matches!(self.purge.as_deref(), Some("1") | Some("true"))
+    }
+}
+
+/// DELETE /api/admin/devices/{installation_id} —— 删掉这台设备的快照。
+///
+/// **默认不删设备行，只把它标成已断开**：删了行，那台设备下一轮同步就会
+/// 作为新设备重新注册（`POST /api/devices` 建行成功），「断开」等于没做。
+/// 保留行做墓碑，它的注册/上传继续 403，客户端才会真正退出登录。
+/// `?purge=1` 才是连行一起删 —— 用于清理确认不会再上线的旧记录。
+async fn admin_unbind_device(
+    State(state): State<AppState>,
+    Path(installation_id): Path<String>,
+    Query(q): Query<UnbindQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_installation_id(&installation_id) {
+        return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
+    }
+    let conn = state.db.lock().unwrap();
+    let Some(device) = db::find_any_device(&conn, &installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    else {
+        return Err(err(StatusCode::NOT_FOUND, "设备不存在"));
+    };
+    db::delete_snapshots_of(&conn, device.account_id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let dir = db::device_dir(&state.data_dir, device.account_id, &installation_id);
     let _ = std::fs::remove_dir_all(dir);
-    Ok(Json(json!({ "ok": true })))
+    if q.purge() {
+        db::delete_device(&conn, device.id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    } else {
+        db::revoke_device(&conn, device.account_id, &installation_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    Ok(Json(json!({ "ok": true, "purged": q.purge() })))
 }

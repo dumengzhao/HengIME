@@ -4,8 +4,8 @@
 //! 令牌。快照本体不落库，只存元数据；文件本体在磁盘
 //! `<data_dir>/<account_id>/<installation_id>/<file_name>`。
 //!
-//! `account` 只服务**客户端**登录（输入法六端）；管理端凭据不走库，见
-//! `admin.json`（`auth::AdminStore`）。
+//! `account` 同时服务**客户端登录**与**管理后台**：`is_admin = 1` 的账号既能
+//! 同步词库，也能用同一个令牌进 `/admin`。管理端没有独立凭据文件。
 //!
 //! `Connection` 非 `Sync`，整个服务用一把 `Mutex` 串行化写路径。同步是低频
 //! 操作（默认 30 分钟一轮），锁不构成瓶颈。
@@ -30,6 +30,8 @@ pub struct Account {
     pub username: String,
     pub password_hash: String,
     pub created_at: i64,
+    /// 能进 `/admin`。库为空时创建的第一个账号自动为管理员。
+    pub is_admin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +43,10 @@ pub struct Device {
     pub platform: String,
     pub last_seen_at: Option<i64>,
     pub last_sync_at: Option<i64>,
+    /// 被管理员断开的时间（Unix 秒，NULL = 正常）。断开只踢下线、不删槽位：
+    /// 该设备的同步请求一律 403 `device_revoked`，客户端据此清掉本地令牌；
+    /// 在设备上重新登录同一账号会清空这一列，绑定随即恢复。
+    pub revoked_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +65,8 @@ CREATE TABLE IF NOT EXISTS account (
   id            INTEGER PRIMARY KEY,
   username      TEXT    NOT NULL UNIQUE,
   password_hash TEXT    NOT NULL,
-  created_at    INTEGER NOT NULL
+  created_at    INTEGER NOT NULL,
+  is_admin      INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS device (
   id              INTEGER PRIMARY KEY,
@@ -69,6 +76,7 @@ CREATE TABLE IF NOT EXISTS device (
   platform        TEXT    NOT NULL,
   last_seen_at    INTEGER,
   last_sync_at    INTEGER,
+  revoked_at      INTEGER,
   UNIQUE (account_id, installation_id)
 );
 CREATE TABLE IF NOT EXISTS snapshot (
@@ -93,7 +101,34 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
     conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
     Ok(conn)
+}
+
+/// 老库补列：`is_admin` 是后加的，`CREATE TABLE IF NOT EXISTS` 不会给已存在的
+/// 表补。重复执行会返回「duplicate column」，忽略即可。补完后确保**至少有一个**
+/// 管理员 —— 升级前唯一的那个账号本来就等于管理员（那时后台只认 admin.json，
+/// 库里每个账号都是自己），不提升它会让升级后的管理后台无人可进。
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let _ = conn.execute(
+        "ALTER TABLE account ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    // 断开标记：既能踢掉长时间不用的设备，又不会让它在下一轮同步里自动绑回来
+    let _ = conn.execute("ALTER TABLE device ADD COLUMN revoked_at INTEGER", []);
+    conn.execute(
+        "UPDATE account SET is_admin = 1
+         WHERE id = (SELECT MIN(id) FROM account)
+           AND NOT EXISTS (SELECT 1 FROM account WHERE is_admin = 1)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// 账上有没有任何账号（管理端据此判断要不要显示「创建管理员」卡片）。
+pub fn has_any_account(conn: &Connection) -> rusqlite::Result<bool> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM account", [], |r| r.get(0))?;
+    Ok(n > 0)
 }
 
 // ---- 账号 ----
@@ -102,63 +137,64 @@ pub fn create_account(
     conn: &Connection,
     username: &str,
     password_hash: &str,
+    is_admin: bool,
 ) -> rusqlite::Result<i64> {
     conn.execute(
-        "INSERT INTO account (username, password_hash, created_at)
-         VALUES (:username, :hash, :now)",
+        "INSERT INTO account (username, password_hash, created_at, is_admin)
+         VALUES (:username, :hash, :now, :admin)",
         named_params! {
             ":username": username,
             ":hash": password_hash,
             ":now": now_unix(),
+            ":admin": if is_admin { 1 } else { 0 },
         },
     )?;
     Ok(conn.last_insert_rowid())
 }
 
+pub fn set_admin(conn: &Connection, id: i64, on: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE account SET is_admin = :a WHERE id = :i",
+        named_params! { ":a": if on { 1 } else { 0 }, ":i": id },
+    )?;
+    Ok(())
+}
+
+fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: r.get(0)?,
+        username: r.get(1)?,
+        password_hash: r.get(2)?,
+        created_at: r.get(3)?,
+        is_admin: r.get::<_, i64>(4)? != 0,
+    })
+}
+
 pub fn find_account_by_name(conn: &Connection, username: &str) -> rusqlite::Result<Option<Account>> {
     conn.query_row(
-        "SELECT id, username, password_hash, created_at FROM account WHERE username = :u",
+        "SELECT id, username, password_hash, created_at, is_admin
+         FROM account WHERE username = :u",
         named_params! { ":u": username },
-        |r| {
-            Ok(Account {
-                id: r.get(0)?,
-                username: r.get(1)?,
-                password_hash: r.get(2)?,
-                created_at: r.get(3)?,
-            })
-        },
+        row_to_account,
     )
     .optional()
 }
 
 pub fn find_account_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Account>> {
     conn.query_row(
-        "SELECT id, username, password_hash, created_at FROM account WHERE id = :i",
+        "SELECT id, username, password_hash, created_at, is_admin
+         FROM account WHERE id = :i",
         named_params! { ":i": id },
-        |r| {
-            Ok(Account {
-                id: r.get(0)?,
-                username: r.get(1)?,
-                password_hash: r.get(2)?,
-                created_at: r.get(3)?,
-            })
-        },
+        row_to_account,
     )
     .optional()
 }
 
 pub fn list_accounts(conn: &Connection) -> rusqlite::Result<Vec<Account>> {
     let mut stmt = conn.prepare(
-        "SELECT id, username, password_hash, created_at FROM account ORDER BY id",
+        "SELECT id, username, password_hash, created_at, is_admin FROM account ORDER BY id",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(Account {
-            id: r.get(0)?,
-            username: r.get(1)?,
-            password_hash: r.get(2)?,
-            created_at: r.get(3)?,
-        })
-    })?;
+    let rows = stmt.query_map([], row_to_account)?;
     rows.collect()
 }
 
@@ -195,17 +231,10 @@ pub fn issue_token(conn: &Connection, account_id: i64, token: &str) -> rusqlite:
 
 pub fn account_for_token(conn: &Connection, token: &str) -> rusqlite::Result<Option<Account>> {
     conn.query_row(
-        "SELECT a.id, a.username, a.password_hash, a.created_at
+        "SELECT a.id, a.username, a.password_hash, a.created_at, a.is_admin
          FROM token t JOIN account a ON a.id = t.account_id WHERE t.token = :t",
         named_params! { ":t": token },
-        |r| {
-            Ok(Account {
-                id: r.get(0)?,
-                username: r.get(1)?,
-                password_hash: r.get(2)?,
-                created_at: r.get(3)?,
-            })
-        },
+        row_to_account,
     )
     .optional()
 }
@@ -248,41 +277,36 @@ pub fn upsert_device(
     Ok(id)
 }
 
+/// device 表的统一读法：四处查询用同一份列序，加列时只改这里。
+fn row_to_device(r: &rusqlite::Row) -> rusqlite::Result<Device> {
+    Ok(Device {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        installation_id: r.get(2)?,
+        display_name: r.get(3)?,
+        platform: r.get(4)?,
+        last_seen_at: r.get(5)?,
+        last_sync_at: r.get(6)?,
+        revoked_at: r.get(7)?,
+    })
+}
+
+const DEVICE_COLS: &str =
+    "id, account_id, installation_id, display_name, platform, last_seen_at, last_sync_at, revoked_at";
+
 pub fn list_devices(conn: &Connection, account_id: i64) -> rusqlite::Result<Vec<Device>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, account_id, installation_id, display_name, platform, last_seen_at, last_sync_at
-         FROM device WHERE account_id = :a ORDER BY id",
-    )?;
-    let rows = stmt.query_map(named_params! { ":a": account_id }, |r| {
-        Ok(Device {
-            id: r.get(0)?,
-            account_id: r.get(1)?,
-            installation_id: r.get(2)?,
-            display_name: r.get(3)?,
-            platform: r.get(4)?,
-            last_seen_at: r.get(5)?,
-            last_sync_at: r.get(6)?,
-        })
-    })?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DEVICE_COLS} FROM device WHERE account_id = :a ORDER BY id"
+    ))?;
+    let rows = stmt.query_map(named_params! { ":a": account_id }, row_to_device)?;
     rows.collect()
 }
 
 pub fn list_all_devices(conn: &Connection) -> rusqlite::Result<Vec<Device>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, account_id, installation_id, display_name, platform, last_seen_at, last_sync_at
-         FROM device ORDER BY account_id, id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(Device {
-            id: r.get(0)?,
-            account_id: r.get(1)?,
-            installation_id: r.get(2)?,
-            display_name: r.get(3)?,
-            platform: r.get(4)?,
-            last_seen_at: r.get(5)?,
-            last_sync_at: r.get(6)?,
-        })
-    })?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DEVICE_COLS} FROM device ORDER BY account_id, id"
+    ))?;
+    let rows = stmt.query_map([], row_to_device)?;
     rows.collect()
 }
 
@@ -292,40 +316,18 @@ pub fn find_device(
     installation_id: &str,
 ) -> rusqlite::Result<Option<Device>> {
     conn.query_row(
-        "SELECT id, account_id, installation_id, display_name, platform, last_seen_at, last_sync_at
-         FROM device WHERE account_id = :a AND installation_id = :i",
+        &format!("SELECT {DEVICE_COLS} FROM device WHERE account_id = :a AND installation_id = :i"),
         named_params! { ":a": account_id, ":i": installation_id },
-        |r| {
-            Ok(Device {
-                id: r.get(0)?,
-                account_id: r.get(1)?,
-                installation_id: r.get(2)?,
-                display_name: r.get(3)?,
-                platform: r.get(4)?,
-                last_seen_at: r.get(5)?,
-                last_sync_at: r.get(6)?,
-            })
-        },
+        row_to_device,
     )
     .optional()
 }
 
 pub fn find_any_device(conn: &Connection, installation_id: &str) -> rusqlite::Result<Option<Device>> {
     conn.query_row(
-        "SELECT id, account_id, installation_id, display_name, platform, last_seen_at, last_sync_at
-         FROM device WHERE installation_id = :i",
+        &format!("SELECT {DEVICE_COLS} FROM device WHERE installation_id = :i"),
         named_params! { ":i": installation_id },
-        |r| {
-            Ok(Device {
-                id: r.get(0)?,
-                account_id: r.get(1)?,
-                installation_id: r.get(2)?,
-                display_name: r.get(3)?,
-                platform: r.get(4)?,
-                last_seen_at: r.get(5)?,
-                last_sync_at: r.get(6)?,
-            })
-        },
+        row_to_device,
     )
     .optional()
 }
@@ -342,6 +344,55 @@ pub fn touch_device_seen(conn: &Connection, device_id: i64) -> rusqlite::Result<
 pub fn delete_device(conn: &Connection, device_id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM device WHERE id = :i", named_params! { ":i": device_id })?;
     Ok(())
+}
+
+/// 断开一台设备：只打标记，不动槽位与快照。返回是否真的改了
+/// （`false` = 这台设备已经是断开态）。
+///
+/// 不删行的原因：删了之后客户端下一轮 `POST /api/devices` 会当场重新注册，
+/// 「断开」瞬间失效。标记留下来，注册/上传一律拒绝，客户端才能被踢下线；
+/// 只有在设备上重新登录（`clear_revocation`）才会恢复绑定。
+pub fn revoke_device(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE device SET revoked_at = :now
+         WHERE account_id = :a AND installation_id = :i AND revoked_at IS NULL",
+        named_params! { ":a": account_id, ":i": installation_id, ":now": now_unix() },
+    )?;
+    Ok(n > 0)
+}
+
+/// 解除断开标记：该设备重新登录同一账号时调用。
+pub fn clear_revocation(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE device SET revoked_at = NULL
+         WHERE account_id = :a AND installation_id = :i AND revoked_at IS NOT NULL",
+        named_params! { ":a": account_id, ":i": installation_id },
+    )?;
+    Ok(n > 0)
+}
+
+/// 该设备是否处于断开态。设备不存在按「未断开」处理（会走正常注册流程）。
+pub fn is_device_revoked(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<bool> {
+    let v: i64 = conn.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM device
+           WHERE account_id = :a AND installation_id = :i AND revoked_at IS NOT NULL)",
+        named_params! { ":a": account_id, ":i": installation_id },
+        |r| r.get(0),
+    )?;
+    Ok(v != 0)
 }
 
 // ---- 快照 ----
@@ -514,7 +565,7 @@ mod tests {
     #[test]
     fn schema_and_account_crud() {
         let conn = tmp_conn();
-        let id = create_account(&conn, "alice", "hash").unwrap();
+        let id = create_account(&conn, "alice", "hash", true).unwrap();
         assert!(find_account_by_name(&conn, "alice").unwrap().is_some());
         assert!(find_account_by_name(&conn, "bob").unwrap().is_none());
         update_password(&conn, id, "hash2").unwrap();
@@ -523,7 +574,7 @@ mod tests {
             "hash2"
         );
         // 同名唯一约束
-        assert!(create_account(&conn, "alice", "x").is_err());
+        assert!(create_account(&conn, "alice", "x", false).is_err());
         delete_account(&conn, id).unwrap();
         assert!(find_account_by_name(&conn, "alice").unwrap().is_none());
     }
@@ -531,7 +582,7 @@ mod tests {
     #[test]
     fn device_upsert_and_cascade() {
         let conn = tmp_conn();
-        let acc = create_account(&conn, "alice", "h").unwrap();
+        let acc = create_account(&conn, "alice", "h", false).unwrap();
         upsert_device(&conn, acc, "win-a-1A2B3C", "台式机", "windows").unwrap();
         upsert_device(&conn, acc, "win-a-1A2B3C", "台式机2", "windows").unwrap();
         let devs = list_devices(&conn, acc).unwrap();
@@ -555,7 +606,7 @@ mod tests {
     #[test]
     fn token_roundtrip() {
         let conn = tmp_conn();
-        let acc = create_account(&conn, "alice", "h").unwrap();
+        let acc = create_account(&conn, "alice", "h", false).unwrap();
         issue_token(&conn, acc, "tok123").unwrap();
         let a = account_for_token(&conn, "tok123").unwrap().unwrap();
         assert_eq!(a.username, "alice");
