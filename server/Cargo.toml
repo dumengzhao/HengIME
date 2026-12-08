@@ -19,11 +19,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 argon2 = { version = "0.5", features = ["password-hash"] }
 # 盐的随机源（SaltString::generate 需要 RngCore）。
 rand = "0.8"
-# 管理员会话 JWT（HS256）：HMAC-SHA256 + base64url。
-hmac = "0.12"
-base64 = "0.22"
-# `hash` 子命令交互读口令不回显（--stdin 走管道）。
-rpassword = "7"
 # 快照上传时由服务端重算 sha256（不信任客户端自述值）。
 sha2 = "0.10"
 getrandom = "0.3"

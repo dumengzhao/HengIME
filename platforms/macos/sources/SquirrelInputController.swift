@@ -722,8 +722,8 @@ final class SquirrelInputController: IMKInputController {
 
   // core 设置窗口的页号契约（core/src/ui.rs SET_NAV 下标，改那边必须同步这里）
   private enum SettingsPage: Int32 {
-    case service = 5   // 服务（重新部署 / 日志目录 / 程序目录）
-    case about = 6     // 关于（版本 / 版权）
+    case service = 6   // 服务（重新部署 / 日志目录 / 程序目录）
+    case about = 8     // 关于（版本 / 版权）
   }
 
   override func menu() -> NSMenu! {

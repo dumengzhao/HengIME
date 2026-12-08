@@ -1,8 +1,8 @@
 //! heng-sync-server 的库形态：集成测试与将来的嵌入方（如 core 的诊断接口）
 //! 复用同一套路由与数据层。二进制只是薄壳（参数解析 + 启动加载 + serve）。
 //!
-//! 管理端凭据不走库：`<data_dir>/admin.json` 只存 Argon2id 哈希（见
-//! `auth::AdminStore`），与客户端账号体系（`db::account`）完全分离。
+//! 账号只有一套：`db::account` 同时服务客户端登录与管理后台，`is_admin = 1`
+//! 的账号用同一个令牌进 `/admin`（见 `admin::admin_auth`）。
 
 pub mod admin;
 pub mod api;

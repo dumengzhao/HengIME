@@ -5,7 +5,7 @@ Windows 外壳：小狼毫 0.17.4 改造为衡的数据源。
 apply 于 weasel 0.17.4 源码树（tag 0.17.4）。
 
 diff --git a/RimeWithWeasel/RimeWithWeasel.cpp b/RimeWithWeasel/RimeWithWeasel.cpp
-index 709cd7e..2a837c5 100644
+index 709cd7e..139df87 100644
 --- a/RimeWithWeasel/RimeWithWeasel.cpp
 +++ b/RimeWithWeasel/RimeWithWeasel.cpp
 @@ -5,14 +5,23 @@
@@ -1563,7 +1563,7 @@ index 709cd7e..2a837c5 100644
  }
  
  bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
-@@ -745,770 +1203,334 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
+@@ -745,770 +1203,338 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
    actions.reserve(8);
  
    SessionStatus& session_status = get_session_status(ipc_id);
@@ -2533,6 +2533,10 @@ index 709cd7e..2a837c5 100644
 +  if (rc == 1) {
 +    if (ctx.preedit && strlen(ctx.preedit) > 0) {
 +      weasel_context.preedit.str = u8tow(ctx.preedit);
++      // 与 IPC 通道同一口径：插入点按 UTF-16 字符下标存，cursor_pos 是 UTF-8
++      // 字节偏移（拼音全 ASCII 时两者相等，含已转换中文时不等）。
++      weasel_context.preedit.cursor =
++          ctx.cursor_pos > 0 ? utf8towcslen(ctx.preedit, ctx.cursor_pos) : 0;
 +      // 用户要求：不显示选中高亮段（HIGHLIGHTED 下划线），仅保留纯文本 preedit。
 +      // if (ctx.sel_start < ctx.sel_end) { ... HIGHLIGHTED attr ... }
      }
@@ -2729,10 +2733,15 @@ index 88fbaa2..aa9a42f 100644
      <Manifest>
        <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
 diff --git a/WeaselIPC/ContextUpdater.cpp b/WeaselIPC/ContextUpdater.cpp
-index 8d8c2f0..1f7b664 100644
+index 8d8c2f0..9a803dc 100644
 --- a/WeaselIPC/ContextUpdater.cpp
 +++ b/WeaselIPC/ContextUpdater.cpp
-@@ -56,12 +56,14 @@ void ContextUpdater::_StoreText(Text& target,
+@@ -52,16 +52,20 @@ void ContextUpdater::_StoreText(Text& target,
+     if (k[2] == L"cursor") {
+       std::vector<std::wstring> vec;
+       split(vec, value, L",");
+-      if (vec.size() < 2)
++      if (vec.size() < 3)
          return;
  
        weasel::TextAttribute attr;
@@ -2742,7 +2751,9 @@ index 8d8c2f0..1f7b664 100644
        attr.range.cursor = _wtoi(vec[2].c_str());
 -
 -      target.attributes.push_back(attr);
-+      // 零宽区间（start==end）不生成 HIGHLIGHTED，避免画出选中阴影
++      // 插入点单独存：零宽区间（start==end）不生成 HIGHLIGHTED，避免画出选中
++      // 阴影，但这种区间恰恰是常态——把光标也一起丢掉，接收方就只剩「串尾」可选。
++      target.cursor = attr.range.cursor;
 +      if (attr.range.start < attr.range.end) {
 +        attr.type = HIGHLIGHTED;
 +        target.attributes.push_back(attr);
@@ -3842,7 +3853,7 @@ index 8b6b571..0c962ee 100644
        <GenerateDebugInformation>false</GenerateDebugInformation>
        <SubSystem>Windows</SubSystem>
 diff --git a/WeaselServer/WeaselServerApp.cpp b/WeaselServer/WeaselServerApp.cpp
-index 6696b98..b80a7b3 100644
+index 6696b98..d3d23f0 100644
 --- a/WeaselServer/WeaselServerApp.cpp
 +++ b/WeaselServer/WeaselServerApp.cpp
 @@ -1,6 +1,27 @@
@@ -4011,7 +4022,7 @@ index 6696b98..b80a7b3 100644
    tray_icon.DisableRefresh();
    m_handler->Finalize();
    m_ui.Destroy();
-@@ -47,32 +189,4389 @@ int WeaselServerApp::Run() {
+@@ -47,32 +189,4833 @@ int WeaselServerApp::Run() {
    return ret;
  }
  
@@ -4232,6 +4243,10 @@ index 6696b98..b80a7b3 100644
 +  heng_session_t text_sess = 0;   // 专用会话，0 = 未在编辑
 +  std::wstring text_buf;          // 已上屏的文本
 +  std::wstring text_comp;         // 组字串（preedit）
++  // 组字串内的光标（字符下标）。core 的 cursor_pos 是 UTF-8 字节偏移，
++  // 由 text_feed_core 换算后存这里；不读它的话按左右键时 preedit 里的光标
++  // 位置没有视觉反馈，看起来像「移到第一个就卡住」。
++  size_t text_comp_caret = 0;
 +  size_t text_caret = 0;          // 光标在 text_buf 里的字符下标
 +  RECT text_edit_rect{};          // 编辑框当前矩形（物理像素）
 +  POINT text_anchor{};
@@ -6044,7 +6059,13 @@ index 6696b98..b80a7b3 100644
 +  if (ov.text_sess == 0) return;
 +  const RECT r = ov.text_edit_rect;
 +  const std::wstring before = ov.text_buf.substr(0, ov.text_caret);
-+  const int cx = r.left + text_pad() + text_width_px(before, ov.font_size);
++  int cx = r.left + text_pad() + text_width_px(before, ov.font_size);
++  // 组字中候选窗跟的是组字串里的光标，不是已上屏文本的末尾。
++  if (!ov.text_comp.empty()) {
++    size_t cc = ov.text_comp_caret;
++    if (cc > ov.text_comp.size()) cc = ov.text_comp.size();
++    cx += text_width_px(ov.text_comp.substr(0, cc), ov.font_size);
++  }
 +  heng_ui_sync_ex(ov.text_sess, cx, r.bottom - U(2), r.top + U(2));
 +}
 +
@@ -6057,6 +6078,7 @@ index 6696b98..b80a7b3 100644
 +  heng_set_option(ov.text_sess, "ascii_mode", cur ? 0 : 1);
 +  heng_clear(ov.text_sess);  // 切换前没上屏的组字串作废，避免残留拼音
 +  ov.text_comp.clear();
++  ov.text_comp_caret = 0;
 +  text_relayout(ov);
 +  text_sync_ui(ov);
 +  logf(L"text: 中英切换 ascii_mode=%d", cur ? 0 : 1);
@@ -6071,6 +6093,7 @@ index 6696b98..b80a7b3 100644
 +  }
 +  ov.text_buf.clear();
 +  ov.text_comp.clear();
++  ov.text_comp_caret = 0;
 +  ov.text_caret = 0;
 +  ov.input_mode = 0;
 +  ov.editing_index = -1;
@@ -6132,6 +6155,7 @@ index 6696b98..b80a7b3 100644
 +                    : std::wstring();
 +  ov.text_caret = ov.text_buf.size();
 +  ov.text_comp.clear();
++  ov.text_comp_caret = 0;
 +  // 会话按窗口登记归属：选项初值与日常输入一致（ascii_mode 等随全局策略）。
 +  ov.text_sess = heng_start_session("heng-shot-text");
 +  ov.input_mode = 2;
@@ -6195,7 +6219,20 @@ index 6696b98..b80a7b3 100644
 +    text_insert(ov, text_u8(commit));
 +    heng_free_string(commit);
 +  }
-+  ov.text_comp = text_u8(ctx.preedit);
++  // cursor_pos 是组合串的 UTF-8 字节偏移（librime 的 caret_pos）。拼音全是 ASCII，
++  // 字节数就等于字符数；含中文的已转换段按「前 N 字节转成 UTF-16 后的长度」对齐，
++  // 不做字节数直接当字符数的近似。mac 侧 stringIndex(utf8Offset:) 与 Linux 的
++  // text.setCursor(cursor_pos) 都吃这个字段。
++  const std::string full = ctx.preedit ? ctx.preedit : "";
++  ov.text_comp = text_u8(full.c_str());
++  ov.text_comp_caret = 0;
++  if (ctx.cursor_pos > 0 && !full.empty()) {
++    size_t n = (size_t)ctx.cursor_pos;
++    if (n > full.size()) n = full.size();
++    size_t cc = text_u8(full.substr(0, n).c_str()).size();
++    if (cc > ov.text_comp.size()) cc = ov.text_comp.size();
++    ov.text_comp_caret = cc;
++  }
 +  heng_free_context(&ctx);
 +  text_relayout(ov);
 +  text_sync_ui(ov);
@@ -6233,6 +6270,7 @@ index 6696b98..b80a7b3 100644
 +    if (composing && ov.text_sess != 0) {
 +      heng_clear(ov.text_sess);  // 先撤组字，再按一次才退出
 +      ov.text_comp.clear();
++  ov.text_comp_caret = 0;
 +      text_relayout(ov);
 +      text_sync_ui(ov);
 +      return true;
@@ -6365,17 +6403,26 @@ index 6696b98..b80a7b3 100644
 +    x += text_width_px(s, ov.font_size);
 +  };
 +  put(before);
-+  const int caret_x = x;
-+  put(ov.text_comp);
++  int caret_x = x;  // 不在组字中时光标就在已上屏文本的末尾
 +  if (!ov.text_comp.empty()) {
++    size_t cc = ov.text_comp_caret;
++    if (cc > ov.text_comp.size()) cc = ov.text_comp.size();
++    const int comp_start = x;
++    put(ov.text_comp.substr(0, cc));
++    caret_x = x;  // 组字中光标在拼音串内部（core 的 cursor_pos）
++    put(ov.text_comp.substr(cc));
 +    Gdiplus::Pen ul(col, 1.0f);
-+    g.DrawLine(&ul, (Gdiplus::REAL)caret_x, (Gdiplus::REAL)(ty + lh - 1), (Gdiplus::REAL)x,
-+               (Gdiplus::REAL)(ty + lh - 1));
++    g.DrawLine(&ul, (Gdiplus::REAL)comp_start, (Gdiplus::REAL)(ty + lh - 1),
++               (Gdiplus::REAL)x, (Gdiplus::REAL)(ty + lh - 1));
 +  }
 +  put(after);
-+  Gdiplus::Pen cp(col, 1.0f);
-+  g.DrawLine(&cp, (Gdiplus::REAL)caret_x, (Gdiplus::REAL)(r.top + U(3)), (Gdiplus::REAL)caret_x,
-+             (Gdiplus::REAL)(r.bottom - U(3)));
++  // 光标画成实心竖条而不是 1px 线：150% 缩放下 1px 线与相邻字形的边缘分不开，
++  // 移动时看不出变化。位置仍取「已上屏文字 + 组字串前缀」的宽度。
++  Gdiplus::SolidBrush cbr(col);
++  const int cwid = imax(1, U(2));
++  g.FillRectangle(&cbr, (Gdiplus::REAL)(caret_x - cwid / 2),
++                  (Gdiplus::REAL)(r.top + U(3)), (Gdiplus::REAL)cwid,
++                  (Gdiplus::REAL)(r.bottom - r.top - U(6)));
 +}
 +
 +
@@ -7574,6 +7621,13 @@ index 6696b98..b80a7b3 100644
 +  HBITMAP back_old = nullptr;
 +  int back_w = 0;
 +  int back_h = 0;
++  // 按钮是自绘的深色圆角块，悬停高亮靠子类化追踪（系统按钮没有 hover 状态）。
++  HWND hot_btn = nullptr;
++  // 文字区的滚动条自绘：EDIT 不带 WS_VSCROLL，右侧留一条自己画，
++  // 系统那套浅色箭头面板在深底上没法看（DarkMode_Explorer 只换槽和滑块）。
++  RECT vbar{};
++  bool bar_drag = false;
++  int bar_grab = 0;   // 按下时鼠标相对滑块顶部的偏移
 +};
 +static OcrPanel g_panel;
 +
@@ -7583,6 +7637,231 @@ index 6696b98..b80a7b3 100644
 +static bool g_out_ok = false;
 +
 +static int pscale(int px) { return MulDiv(px, g_panel.dpi, 96); }
++
++// ---- 深色外观 ----
++// 面板是标准窗口 + 系统控件：浅色主题下标题栏、按钮、只读编辑框的滚动条都是
++// 白底，内容区却是深色，割裂得厉害。标题栏走 DWM 的沉浸式深色，滚动条换
++// Explorer 的深色主题变体，按钮系统主题换不掉浅底，改为自绘。
++// dwmapi / uxtheme 各只用一个函数，动态取，免得为它改链接项。
++
++using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
++using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
++
++static DwmSetAttrFn dwm_set_attr_fn() {
++  static DwmSetAttrFn fn = []() -> DwmSetAttrFn {
++    HMODULE lib = LoadLibraryW(L"dwmapi.dll");
++    if (!lib) return nullptr;
++    return (DwmSetAttrFn)GetProcAddress(lib, "DwmSetWindowAttribute");
++  }();
++  return fn;
++}
++
++static SetWindowThemeFn set_window_theme_fn() {
++  static SetWindowThemeFn fn = []() -> SetWindowThemeFn {
++    HMODULE lib = LoadLibraryW(L"uxtheme.dll");
++    if (!lib) return nullptr;
++    return (SetWindowThemeFn)GetProcAddress(lib, "SetWindowTheme");
++  }();
++  return fn;
++}
++
++/// 标题栏深色：Win10 1809+ 用属性 20，更早的实现是 19（失败再试一次）；
++/// Win11 另外支持显式指定标题栏 / 文字 / 边框颜色，老系统上这几条返回
++/// E_INVALIDARG，忽略即可。
++static void panel_apply_dark(HWND hwnd) {
++  DwmSetAttrFn fn = dwm_set_attr_fn();
++  if (!fn || !hwnd) return;
++  BOOL on = TRUE;
++  if (FAILED(fn(hwnd, 20, &on, sizeof(on))))
++    fn(hwnd, 19, &on, sizeof(on));
++  const COLORREF caption = RGB(31, 31, 34);
++  const COLORREF text = RGB(238, 238, 242);
++  fn(hwnd, 35, &caption, sizeof(caption));  // DWMWA_CAPTION_COLOR
++  fn(hwnd, 36, &text, sizeof(text));        // DWMWA_TEXT_COLOR
++  fn(hwnd, 34, &caption, sizeof(caption));  // DWMWA_BORDER_COLOR
++}
++
++/// 只读编辑框的滚动条由视觉样式绘制，深色主题下要显式换到 Explorer 的
++/// 深色变体，否则一直是系统浅色滚动条。
++static void panel_dark_scroll(HWND edit) {
++  SetWindowThemeFn fn = set_window_theme_fn();
++  if (fn && edit) fn(edit, L"DarkMode_Explorer", nullptr);
++}
++
++/// 自绘按钮：圆角深色块 + 细边框 + 居中文字。按下比常态更暗，悬停更亮。
++static void panel_draw_button(const DRAWITEMSTRUCT& d) {
++  if (d.CtlType != ODT_BUTTON) return;
++  const RECT r = d.rcItem;
++  const bool pressed = (d.itemState & ODS_SELECTED) != 0;
++  const bool hot = g_panel.hot_btn == d.hwndItem;
++  const COLORREF fill = pressed ? RGB(36, 36, 41)
++                                : (hot ? RGB(58, 58, 65) : RGB(45, 45, 51));
++  Gdiplus::Graphics g(d.hDC);
++  g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
++  // 先铺满整块：圆角外侧露出的是按钮自己那块矩形，owner-draw 之前系统已用
++  // 按钮类的浅色背景刷擦过，不盖掉就是四个白角。用 GDI 的 FillRect 而不是
++  // GDI+ 的 FillRectangle —— 后者在 AntiAlias 下边缘会留半透明像素。
++  HBRUSH base = CreateSolidBrush(RGB(31, 31, 34));
++  FillRect(d.hDC, &r, base);
++  DeleteObject(base);
++  Gdiplus::GraphicsPath path;
++  build_round(path, (Gdiplus::REAL)r.left, (Gdiplus::REAL)r.top,
++              (Gdiplus::REAL)(r.right - r.left),
++              (Gdiplus::REAL)(r.bottom - r.top), (Gdiplus::REAL)pscale(4));
++  Gdiplus::SolidBrush fb(gdic(fill));
++  g.FillPath(&fb, &path);
++  Gdiplus::Pen pen(gdic(RGB(66, 66, 74)), 1.0f);
++  g.DrawPath(&pen, &path);
++  wchar_t text[64] = L"";
++  GetWindowTextW(d.hwndItem, text, 64);
++  draw_text(g, text, r, 13, pressed ? RGB(210, 210, 218) : RGB(232, 232, 238));
++}
++
++// ---- 文字区滚动条（客户区自绘）----
++// EDIT 不带 WS_VSCROLL：系统滚动条由视觉样式绘制，DarkMode_Explorer 只把滑槽与
++// 滑块换成深色，上下两个箭头仍是旧主题的浅色位图，在深底上格外扎眼；在非客户区
++// 上覆盖绘制又会被系统的后续重绘冲掉。这里在文字区右侧留一条空白，自己画槽和
++// 滑块，滚动仍交给 EDIT（EM_LINESCROLL），滚轮与键盘导致的滚动由子类化回调负责
++// 让面板重画那一条。
++
++static WNDPROC g_edit_old = nullptr;
++
++struct BarInfo {
++  int lines = 0;    // 总行数
++  int visible = 1;  // 可见行数
++  int first = 0;    // 首行行号
++};
++
++static BarInfo panel_bar_info(const OcrPanel& p) {
++  BarInfo b;
++  if (!p.edit || !IsWindow(p.edit)) return b;
++  b.lines = (int)SendMessageW(p.edit, EM_GETLINECOUNT, 0, 0);
++  b.first = (int)SendMessageW(p.edit, EM_GETFIRSTVISIBLELINE, 0, 0);
++  RECT fr{};
++  SendMessageW(p.edit, EM_GETRECT, 0, (LPARAM)&fr);
++  int lh = imax(1, pscale(18));
++  HDC dc = GetDC(p.edit);
++  if (dc) {
++    HGDIOBJ old = p.font ? SelectObject(dc, p.font) : nullptr;
++    TEXTMETRICW tm{};
++    if (GetTextMetricsW(dc, &tm))
++      lh = imax(1, (int)tm.tmHeight + (int)tm.tmExternalLeading);
++    if (old) SelectObject(dc, old);
++    ReleaseDC(p.edit, dc);
++  }
++  b.visible = imax(1, (fr.bottom - fr.top) / lh);
++  return b;
++}
++
++/// 滑块矩形（客户区坐标）。返回 false 表示内容不超一屏，没有滑块。
++static bool panel_thumb_rect(const OcrPanel& p, const BarInfo& b, RECT* out) {
++  const RECT r = p.vbar;
++  const int h = r.bottom - r.top;
++  if (h < 8 || b.lines <= b.visible) return false;
++  int thumbH = imax(pscale(28), MulDiv(h, b.visible, imax(1, b.lines)));
++  if (thumbH > h) thumbH = h;
++  const int span = imax(1, b.lines - b.visible);
++  const int y = r.top + MulDiv(h - thumbH, iclamp(b.first, 0, span), span);
++  const int inset = imax(1, pscale(2));
++  *out = RECT{r.left + inset, y + inset, r.right - inset, y + thumbH - inset};
++  return out->bottom - out->top >= 2;
++}
++
++static void panel_draw_bar(const OcrPanel& p, Gdiplus::Graphics& g) {
++  const RECT r = p.vbar;
++  if (r.right - r.left < 2 || r.bottom - r.top < 2) return;
++  Gdiplus::SolidBrush track(gdic(RGB(24, 24, 27)));
++  g.FillRectangle(&track, (INT)r.left, (INT)r.top, (INT)(r.right - r.left),
++                  (INT)(r.bottom - r.top));
++  const BarInfo b = panel_bar_info(p);
++  RECT tb{};
++  if (!panel_thumb_rect(p, b, &tb)) return;
++  Gdiplus::GraphicsPath path;
++  build_round(path, (Gdiplus::REAL)tb.left, (Gdiplus::REAL)tb.top,
++              (Gdiplus::REAL)(tb.right - tb.left),
++              (Gdiplus::REAL)(tb.bottom - tb.top),
++              (Gdiplus::REAL)imax(2, pscale(3)));
++  Gdiplus::SolidBrush th(gdic(RGB(96, 96, 106)));
++  g.FillPath(&th, &path);
++}
++
++/// 按行滚动（正数向下）。
++static void panel_bar_scroll(OcrPanel& p, int delta) {
++  if (!p.edit || !IsWindow(p.edit) || delta == 0) return;
++  SendMessageW(p.edit, EM_LINESCROLL, 0, (LPARAM)delta);
++  if (p.hwnd) InvalidateRect(p.hwnd, &p.vbar, FALSE);
++}
++
++/// 拖动滑块：把鼠标 y 换成目标首行。
++static void panel_bar_drag_to(OcrPanel& p, int y) {
++  if (!p.edit || !IsWindow(p.edit)) return;
++  const BarInfo b = panel_bar_info(p);
++  RECT tb{};
++  if (!panel_thumb_rect(p, b, &tb)) return;
++  const int h = p.vbar.bottom - p.vbar.top;
++  const int thumbH = tb.bottom - tb.top;
++  int top = y - p.bar_grab;
++  if (top < p.vbar.top) top = p.vbar.top;
++  if (top + thumbH > p.vbar.top + h) top = p.vbar.top + h - thumbH;
++  const int span = imax(1, b.lines - b.visible);
++  const int target = MulDiv(top - p.vbar.top, span, imax(1, h - thumbH));
++  panel_bar_scroll(p, target - b.first);
++}
++
++static LRESULT CALLBACK panel_edit_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
++  // 没有 WS_VSCROLL 的多行 EDIT 不一定响应滚轮，自己按行滚，顺带保证滚动条
++  // 跟着重画。
++  if (msg == WM_MOUSEWHEEL) {
++    const int delta = GET_WHEEL_DELTA_WPARAM(wp);
++    const int lines = -delta * 3 / WHEEL_DELTA;
++    if (lines != 0) {
++      panel_bar_scroll(g_panel, lines);
++      return 0;
++    }
++  }
++  const LRESULT r = g_edit_old ? CallWindowProcW(g_edit_old, hwnd, msg, wp, lp)
++                               : DefWindowProcW(hwnd, msg, wp, lp);
++  switch (msg) {
++    case WM_VSCROLL:      // 光标移动 / 键盘翻页引起的自动滚动
++    case WM_KEYDOWN:
++    case WM_SIZE:
++      if (g_panel.hwnd) InvalidateRect(g_panel.hwnd, &g_panel.vbar, FALSE);
++      break;
++    default:
++      break;
++  }
++  return r;
++}
++
++/// 按钮子类化：只为了拿 hover（系统按钮没有 hot 状态），其余照旧交给原窗口过程。
++static WNDPROC g_btn_old[4] = {};
++
++static LRESULT CALLBACK panel_btn_hook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
++  // owner-draw 按钮在 WM_DRAWITEM 之前会被按钮类的浅色背景刷擦一遍，四个圆角
++  // 外侧露出的就是那层白。背景由 panel_draw_button 自己铺，这里不让系统擦。
++  if (msg == WM_ERASEBKGND) return 1;
++  const int i = (int)(INT_PTR)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
++  if (i >= 0 && i < 4) {
++    if (msg == WM_MOUSEMOVE) {
++      if (g_panel.hot_btn != hwnd) {
++        g_panel.hot_btn = hwnd;
++        InvalidateRect(hwnd, nullptr, FALSE);
++      }
++      TRACKMOUSEEVENT t{};
++      t.cbSize = sizeof(t);
++      t.dwFlags = TME_LEAVE;
++      t.hwndTrack = hwnd;
++      TrackMouseEvent(&t);
++    } else if (msg == WM_MOUSELEAVE) {
++      if (g_panel.hot_btn == hwnd) {
++        g_panel.hot_btn = nullptr;
++        InvalidateRect(hwnd, nullptr, FALSE);
++      }
++    }
++    if (g_btn_old[i]) return CallWindowProcW(g_btn_old[i], hwnd, msg, wp, lp);
++  }
++  return DefWindowProcW(hwnd, msg, wp, lp);
++}
 +
 +static std::wstring ocr_save_path() {
 +  wchar_t desktop[MAX_PATH] = L"";
@@ -7638,12 +7917,17 @@ index 6696b98..b80a7b3 100644
 +    x += btnW + pscale(6);
 +  }
 +
-+  // 右侧文字区：从预览区右缘 + pad/2 起，到右边界
++  // 右侧文字区：从预览区右缘 + pad/2 起，到右边界；右缘留一条自己画的滚动条。
 +  const int textX = pad + pw + pad / 2;
-+  if (p.edit && IsWindow(p.edit))
-+    SetWindowPos(p.edit, nullptr, textX, pad,
-+                 imax(pscale(60), rc.right - textX - pad), rc.bottom - pad * 2,
++  const int barW = pscale(12);
++  if (p.edit && IsWindow(p.edit)) {
++    const int editW = imax(pscale(60), rc.right - textX - pad - barW);
++    SetWindowPos(p.edit, nullptr, textX, pad, editW, rc.bottom - pad * 2,
 +                 SWP_NOZORDER | SWP_NOACTIVATE);
++    p.vbar = RECT{textX + editW, pad, rc.right - pad, rc.bottom - pad * 2};
++  } else {
++    p.vbar = RECT{};
++  }
 +}
 +
 +/// 图片预览占用的矩形：左栏、按钮行之上。
@@ -7744,6 +8028,11 @@ index 6696b98..b80a7b3 100644
 +    // 空结果 / 失败：文字区居中一行灰字，与 mac `statusLabel` 一致
 +    Gdiplus::Graphics g(target);
 +    draw_text(g, p.status.c_str(), panel_text_rect(p), 12, RGB(158, 158, 158));
++  }
++  {
++    Gdiplus::Graphics g(target);
++    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
++    panel_draw_bar(p, g);
 +  }
 +  if (target != dc) BitBlt(dc, 0, 0, cw, ch, target, 0, 0, SRCCOPY);
 +  EndPaint(p.hwnd, &ps);
@@ -7857,21 +8146,28 @@ index 6696b98..b80a7b3 100644
 +                           L"Microsoft YaHei UI");
 +      p.edit = CreateWindowExW(
 +          0, L"EDIT", L"",
-+          WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
-+              ES_AUTOVSCROLL,
++          WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
 +          0, 0, 10, 10, hwnd, (HMENU)100, nullptr, nullptr);
-+      if (p.edit && p.font)
-+        SendMessageW(p.edit, WM_SETFONT, (WPARAM)p.font, TRUE);
++      if (p.edit) {
++        if (p.font) SendMessageW(p.edit, WM_SETFONT, (WPARAM)p.font, TRUE);
++        g_edit_old = (WNDPROC)SetWindowLongPtrW(p.edit, GWLP_WNDPROC,
++                                                (LONG_PTR)panel_edit_hook);
++      }
 +      const wchar_t* names[4] = {L"复制", L"保存", L"重新识别", L"关闭"};
 +      const int ids[4] = {kIdCopy, kIdSave, kIdRetry, kIdClose};
 +      HWND* slots[4] = {&p.btn_copy, &p.btn_save, &p.btn_retry, &p.btn_close};
 +      for (int i = 0; i < 4; ++i) {
 +        *slots[i] = CreateWindowExW(
-+            0, L"BUTTON", names[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0,
++            0, L"BUTTON", names[i], WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0,
 +            10, 10, hwnd, (HMENU)(INT_PTR)ids[i], nullptr, nullptr);
-+        if (*slots[i] && p.font)
-+          SendMessageW(*slots[i], WM_SETFONT, (WPARAM)p.font, TRUE);
++        if (!*slots[i]) continue;
++        if (p.font) SendMessageW(*slots[i], WM_SETFONT, (WPARAM)p.font, TRUE);
++        SetWindowLongPtrW(*slots[i], GWLP_USERDATA, (LONG_PTR)i);
++        g_btn_old[i] = (WNDPROC)SetWindowLongPtrW(*slots[i], GWLP_WNDPROC,
++                                                  (LONG_PTR)panel_btn_hook);
 +      }
++      panel_apply_dark(hwnd);
++      panel_dark_scroll(p.edit);
 +      return 0;
 +    }
 +    case WM_SIZE:
@@ -7879,6 +8175,40 @@ index 6696b98..b80a7b3 100644
 +      return 0;
 +    case WM_ERASEBKGND: return 1;
 +    case WM_PAINT: panel_paint(p); return 0;
++    case WM_LBUTTONDOWN: {
++      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
++      if (!hit(p.vbar, pt)) break;
++      const BarInfo b = panel_bar_info(p);
++      RECT tb{};
++      if (b.lines <= b.visible || !panel_thumb_rect(p, b, &tb)) break;
++      if (hit(tb, pt)) {
++        p.bar_drag = true;
++        p.bar_grab = pt.y - tb.top;
++        SetCapture(hwnd);
++      } else {
++        // 点滑槽空白：向点击的一侧翻一页
++        const int page = imax(1, b.visible - 1);
++        panel_bar_scroll(p, pt.y < tb.top ? -page : page);
++      }
++      InvalidateRect(hwnd, &p.vbar, FALSE);
++      return 0;
++    }
++    case WM_MOUSEMOVE:
++      if (p.bar_drag) {
++        panel_bar_drag_to(p, GET_Y_LPARAM(lp));
++        return 0;
++      }
++      break;
++    case WM_LBUTTONUP:
++      if (p.bar_drag) {
++        p.bar_drag = false;
++        ReleaseCapture();
++        return 0;
++      }
++      break;
++    case WM_DRAWITEM:
++      if (lp) panel_draw_button(*(const DRAWITEMSTRUCT*)lp);
++      return TRUE;
 +    case WM_CTLCOLOREDIT:
 +    case WM_CTLCOLORSTATIC: {
 +      HDC dc = (HDC)wp;
@@ -8016,6 +8346,8 @@ index 6696b98..b80a7b3 100644
 +      p.hwnd = nullptr;
 +      p.edit = nullptr;
 +      p.btn_copy = p.btn_save = p.btn_retry = p.btn_close = nullptr;
++      p.hot_btn = nullptr;
++      g_edit_old = nullptr;
 +      p.busy = false;
 +      p.waiting = false;
 +      p.status.clear();
@@ -8096,6 +8428,13 @@ index 6696b98..b80a7b3 100644
 +  if (!hwnd) {
 +    logf(L"ocr: 面板创建失败 err=%lu", GetLastError());
 +    return false;
++  }
++  // 标题栏图标：类注册时没给（wcex 的 hIcon 为空）就显示系统默认的白色窗口框。
++  // 用本 exe 的资源（IDI_WEASEL，含 16/20/24/32/48/64），与托盘同一枚。
++  HICON hi = (HICON)LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_WEASEL));
++  if (hi != nullptr) {
++    SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hi);
++    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hi);
 +  }
 +  p.hwnd = hwnd;
 +  if (g_host) KillTimer(g_host, kOcrIdle);
@@ -8335,13 +8674,127 @@ index 6696b98..b80a7b3 100644
 +
 +}  // namespace shot
 +
++// —— HTML 设置窗口（heng-settings.exe）——
++// 与 macOS / Linux 同一套页面：HTML 与脚本编在 exe 里，单实例走环回 TCP，
++// 改配置仍走 user\.heng\cmd。WebView2 运行时缺失时它起不来，菜单回落 core 的
++// Slint 设置窗 —— 两条路径都要留，否则没装运行时的机器就没法改设置。
++static bool webview2_available() {
++  static int cached = -1;  // -1 未探测，0 无，1 有
++  if (cached >= 0) return cached != 0;
++  // 运行时由 Edge 更新服务登记在 Clients 键下；32/64 位视图各一份，
++  // 按机器装的是哪一版其中之一会有值。
++  const wchar_t* const kClient = L"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
++  const std::wstring keys[] = {
++      std::wstring(L"SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\") + kClient,
++      std::wstring(L"SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\") + kClient,
++  };
++  bool ok = false;
++  for (const auto& k : keys) {
++    std::wstring pv;
++    if (RegGetStringValue(HKEY_LOCAL_MACHINE, k.c_str(), L"pv", pv) == ERROR_SUCCESS &&
++        !pv.empty()) {
++      ok = true;
++      break;
++    }
++  }
++  if (!ok) {
++    std::wstring pv;
++    if (RegGetStringValue(HKEY_CURRENT_USER, keys[1].c_str(), L"pv", pv) ==
++            ERROR_SUCCESS &&
++        !pv.empty())
++      ok = true;
++  }
++  cached = ok ? 1 : 0;
++  return ok;
++}
++
++/// 助手路径：HENG_SETTINGS_APP 覆盖 → exe 同级 heng-settings.exe
++static std::wstring settings_helper_path() {
++  wchar_t env[MAX_PATH] = L"";
++  const DWORD n = GetEnvironmentVariableW(L"HENG_SETTINGS_APP", env, MAX_PATH);
++  if (n > 0 && n < MAX_PATH) return std::wstring(env, n);
++  wchar_t self[MAX_PATH] = L"";
++  if (GetModuleFileNameW(nullptr, self, MAX_PATH) == 0) return std::wstring();
++  std::error_code ec;
++  std::filesystem::path p = std::filesystem::path(self).parent_path() /
++                            L"heng-settings.exe";
++  if (!std::filesystem::exists(p, ec)) return std::wstring();
++  return p.wstring();
++}
++
++/// 去掉路径尾部分隔符。`--user "C:\dir\"` 里的 `\"` 会被命令行解析成字面
++/// 引号，整个参数当场坏掉：助手退回 `%APPDATA%\Rime`，设置写进用户没指定的
++/// 目录，且没有任何提示。驱动器根（`C:\`）剥成 `C:` 会变成「当前目录」，
++/// 所以只剩盘符时把分隔符补回去。
++static std::wstring strip_trailing_sep(std::wstring p) {
++  while (p.size() > 2 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
++  if (p.size() == 2 && p[1] == L':') p.push_back(L'\\');
++  return p;
++}
++
++/// 拉起设置助手。true = 已交给它；false = 调用方回落 Slint 设置窗。
++static bool launch_settings_helper(const wchar_t* page) {
++  if (!webview2_available()) {
++    shot::logf(L"settings: 没有 WebView2 运行时，回落 Slint");
++    return false;
++  }
++  const std::wstring exe = settings_helper_path();
++  if (exe.empty()) {
++    shot::logf(L"settings: 找不到 heng-settings.exe，回落 Slint");
++    return false;
++  }
++  // 目录必须显式传：dev 与正式两套用户目录（Rime / Rime-Dev）共用一个 exe，
++  // 助手自己按 APPDATA 猜会猜错；共享目录同理（已安装的 data\ 与仓库里的不同）。
++  std::wstring cmd = L"\"" + exe + L"\"";
++  cmd += L" --user \"" + strip_trailing_sep(WeaselUserDataPath().wstring()) + L"\"";
++  cmd += L" --shared \"" + strip_trailing_sep(WeaselSharedDataPath().wstring()) + L"\"";
++  if (page != nullptr && page[0] != L'\0') {
++    cmd += L" --page ";
++    cmd += page;
++  }
++  STARTUPINFOW si{};
++  si.cb = sizeof(si);
++  PROCESS_INFORMATION pi{};
++  std::vector<wchar_t> buf(cmd.begin(), cmd.end());  // CreateProcessW 要可写缓冲
++  buf.push_back(L'\0');
++  // 独立进程组：服务重启/退出不该带走设置窗
++  const BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
++                                 CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi);
++  if (!ok) {
++    shot::logf(L"settings: CreateProcess 失败 err=%lu", (unsigned long)GetLastError());
++    return false;
++  }
++  // 助手是 GUI 子系统，起不来也只是一闪即退（退出码非 0），没有任何窗口提示。
++  // 判据取「进程已建好消息队列」：WaitForInputIdle 在窗口初始化完成、转入等消息
++  // 时返回，常态 100~200ms；这条调用跑在服务消息线程上（OnCommand ← WM_COMMAND），
++  // 固定等满 800ms 会把托盘交互与投给服务窗口的消息一起压住。
++  // 三种返回：0 = 已 idle，再看退出码；WAIT_TIMEOUT = 800ms 内还在初始化
++  // （WebView2 首次起来偏慢），按启动成功算；WAIT_FAILED = 判不了，同样按成功算，
++  // 因为 CreateProcess 已经成功且没有报告退出。
++  const DWORD wr = WaitForInputIdle(pi.hProcess, 800);
++  DWORD code = STILL_ACTIVE;
++  if (wr == 0) GetExitCodeProcess(pi.hProcess, &code);
++  CloseHandle(pi.hThread);
++  CloseHandle(pi.hProcess);
++  // 退出码 0 是另一回事 —— 已有实例接待了这次请求，本次进程正常结束。
++  if (wr == 0 && code != STILL_ACTIVE && code != 0) {
++    shot::logf(L"settings: 助手启动即退出 code=%lu，回落 Slint", (unsigned long)code);
++    return false;
++  }
++  shot::logf(L"settings: 已拉起 %s%s", exe.c_str(),
++             page != nullptr && page[0] != L'\0' ? page : L"(默认页)");
++  return true;
++}
++
  void WeaselServerApp::SetupMenuHandlers() {
    std::filesystem::path dir = install_dir();
    m_server.AddMenuHandler(ID_WEASELTRAY_QUIT,
                            [this] { return m_server.Stop() == 0; });
-+  // 托盘「设置」：打开 core 内部设置窗口（页 0 = 输入方案，即设置首页）
-+  m_server.AddMenuHandler(ID_WEASELTRAY_SETTINGS,
-+                          [] { return heng_settings_show(0) != 0; });
++  // 托盘「设置」：优先 HTML 设置窗口（与 macOS/Linux 同一套页面），
++  // 没有 WebView2 运行时或没部署助手时回落 core 的 Slint 设置窗（页 0 = 输入方案）
++  m_server.AddMenuHandler(ID_WEASELTRAY_SETTINGS, [] {
++    return launch_settings_helper(nullptr) || heng_settings_show(0) != 0;
++  });
 +  // 托盘「表情」「符号」：与候选窗 ☰ 菜单同一入口，直接开 core 的工具窗。
 +  // 两个窗互相独立，可同时开，也可与设置窗并存。
 +  m_server.AddMenuHandler(ID_WEASELTRAY_EMOJI,
@@ -8358,10 +8811,11 @@ index 6696b98..b80a7b3 100644
 +    shot::logf(L"menu: 收到截图命令");
 +    return shot::request();
 +  });
-+  // 托盘「关于」：打开设置窗口「关于」页（页 6）。
-+  // 注意：页号必须与 core SET_NAV 下标一致 —— 5 是「服务」页，6 才是「关于」。
-+  m_server.AddMenuHandler(ID_WEASELTRAY_ABOUT,
-+                          [] { return heng_settings_show(6) != 0; });
++  // 托盘「关于」：HTML 设置窗口的「关于」页（--page about），回落 Slint 页 8。
++  // 页号必须与 core SET_NAV 下标一致，改导航顺序要同步改这里。
++  m_server.AddMenuHandler(ID_WEASELTRAY_ABOUT, [] {
++    return launch_settings_helper(L"about") || heng_settings_show(8) != 0;
++  });
 +  // 「检查更新」预留：上游实现拉的是小狼毫官方 appcast
 +  //（http://rime.github.io/release/weasel/appcast.xml），点了会下载 weasel
 +  // 安装包覆盖我们的目录 —— 对衡有害，故先禁用。等自建更新通道就绪后再启用。
@@ -8413,9 +8867,10 @@ index 6696b98..b80a7b3 100644
 +  m_server.AddMenuHandler(ID_WEASELTRAY_WIKI, [] { return true; });
 +  m_server.AddMenuHandler(ID_WEASELTRAY_HOMEPAGE, [] { return true; });
 +  m_server.AddMenuHandler(ID_WEASELTRAY_FORUM, [] { return true; });
-+  // 「词典管理」保留兼容入口（跳设置页词库页）
-+  m_server.AddMenuHandler(ID_WEASELTRAY_DICT_MANAGEMENT,
-+                          [] { return heng_settings_show(4) != 0; });
++  // 「词典管理」保留兼容入口（HTML 设置的词库页 / Slint 页 5）
++  m_server.AddMenuHandler(ID_WEASELTRAY_DICT_MANAGEMENT, [] {
++    return launch_settings_helper(L"dict") || heng_settings_show(5) != 0;
++  });
  }
 diff --git a/WeaselServer/WeaselServerApp.h b/WeaselServer/WeaselServerApp.h
 index d5e32e0..b590746 100644
@@ -8559,6 +9014,160 @@ index a22a525..02be483 100644
    return S_OK;
  }
  
+diff --git a/WeaselTSF/Composition.cpp b/WeaselTSF/Composition.cpp
+index 533a054..e940b0d 100644
+--- a/WeaselTSF/Composition.cpp
++++ b/WeaselTSF/Composition.cpp
+@@ -3,6 +3,54 @@
+ #include "EditSession.h"
+ #include "ResponseParser.h"
+ #include "CandidateList.h"
++#include <cstdarg>
++
++// 诊断日志：这段代码跑在宿主应用进程里，没有服务端那套 logf，出问题时唯一的
++// 外部痕迹就是这个文件。用 CreateFile 追加写（不在注入进程里跑 CRT 的文件
++// 缓冲），多进程同时写互不阻塞。
++// 默认关闭：每重组一次 preedit 就写一行，常开会让每个宿主进程的
++// %TEMP%\heng-tsf.log 无限增长。排查时设环境变量 HENG_TSF_LOG=1 再复现
++// （宿主进程已启动的话需要重启宿主，dll 里的静态开关读一次就缓存）。
++static void tsf_log(const wchar_t* fmt, ...) {
++  static int enabled = -1;
++  if (enabled < 0) {
++    wchar_t v[8] = L"";
++    enabled = (GetEnvironmentVariableW(L"HENG_TSF_LOG", v, 8) && v[0] == L'1')
++                  ? 1
++                  : 0;
++  }
++  if (!enabled)
++    return;
++
++  wchar_t buf[1024];
++  va_list ap;
++  va_start(ap, fmt);
++  vswprintf_s(buf, fmt, ap);
++  va_end(ap);
++
++  wchar_t path[MAX_PATH] = L"";
++  if (!GetEnvironmentVariableW(L"TEMP", path, MAX_PATH - 16))
++    return;
++  wcscat_s(path, L"\\heng-tsf.log");
++  HANDLE h = CreateFileW(path, FILE_APPEND_DATA,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
++                         FILE_ATTRIBUTE_NORMAL, NULL);
++  if (h == INVALID_HANDLE_VALUE)
++    return;
++  wcscat_s(buf, L"\r\n");
++  const int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, NULL, 0, NULL, NULL);
++  if (n > 1) {
++    char stack_buf[2048];
++    int need = n;
++    char* out = need <= (int)sizeof(stack_buf) ? stack_buf : new char[need];
++    WideCharToMultiByte(CP_UTF8, 0, buf, -1, out, need, NULL, NULL);
++    DWORD wrote = 0;
++    WriteFile(h, out, (DWORD)(need - 1), &wrote, NULL);
++    if (out != stack_buf)
++      delete[] out;
++  }
++  CloseHandle(h);
++}
+ 
+ /* Start Composition */
+ class CStartCompositionEditSession : public CEditSession {
+@@ -266,6 +314,13 @@ class CInlinePreeditEditSession : public CEditSession {
+ STDMETHODIMP CInlinePreeditEditSession::DoEditSession(TfEditCookie ec) {
+   std::wstring preedit = _context->preedit.str;
+ 
++  // 只记数据，不改行为：``preedit.cursor`` 是 IPC 送上来的插入点（UTF-16 下标，
++  // -1 表示没送到），``attrs`` 是高亮段个数。宿主里跑，没有别的观察窗口。
++  tsf_log(L"inline preedit=\"%s\" ctx_cursor=%d attrs=%d comp=%d",
++          preedit.c_str(), _context->preedit.cursor,
++          (int)_context->preedit.attributes.size(),
++          _pComposition != nullptr);
++
+   com_ptr<ITfRange> pRangeComposition;
+   if (_pComposition == nullptr)
+     return E_FAIL;
+@@ -277,11 +332,17 @@ STDMETHODIMP CInlinePreeditEditSession::DoEditSession(TfEditCookie ec) {
+     return E_FAIL;
+ 
+   /* TODO: Check the availability and correctness of these values */
+-  int sel_cursor = -1;
+-  for (size_t i = 0; i < _context->preedit.attributes.size(); i++) {
+-    if (_context->preedit.attributes.at(i).type == weasel::HIGHLIGHTED) {
+-      sel_cursor = _context->preedit.attributes.at(i).range.cursor;
+-      break;
++  // 插入点优先取 preedit.cursor：core 的 cursor_pos 换成 UTF-16 下标后随 IPC
++  // 过来（mac 用 setMarkedText 的 selectionRange、Linux 用 text.setCursor，
++  // 同一份数据）。高亮段在「不画选中阴影」的配置下根本不存在（attrs=0），
++  // 只认它的话插入点永远停在串尾。
++  int sel_cursor = _context->preedit.cursor;
++  if (sel_cursor < 0) {
++    for (size_t i = 0; i < _context->preedit.attributes.size(); i++) {
++      if (_context->preedit.attributes.at(i).type == weasel::HIGHLIGHTED) {
++        sel_cursor = _context->preedit.attributes.at(i).range.cursor;
++        break;
++      }
+     }
+   }
+ 
+@@ -289,18 +350,48 @@ STDMETHODIMP CInlinePreeditEditSession::DoEditSession(TfEditCookie ec) {
+                                                   pRangeComposition);
+ 
+   /* Set caret */
+-  LONG cch;
++  // 插入点必须是**空** range：把起点移过去会得到 [起点, 起点+光标] 这个非空
++  // range，宿主收到的是一段选区，拼音前几个字被反色、下一次按键还可能被替换。
++  // 步骤：取组合串 range 的副本（不动原件）→ 收起到起点 → 活动端右移 →
++  // 再收成空区间。
++  // 每一步失败都回退到「串尾」这条老路，绝不中途 return：SetText 已经生效，
++  // 编辑会话半路失败会让宿主反复重试。
++  LONG cch = 0;
+   TF_SELECTION tfSelection;
+-  if (sel_cursor < 0) {
+-    pRangeComposition->Collapse(ec, TF_ANCHOR_END);
+-  } else {
+-    pRangeComposition->Collapse(ec, TF_ANCHOR_START);
+-    pRangeComposition->ShiftStart(ec, sel_cursor, &cch, NULL);
+-  }
+-  tfSelection.range = pRangeComposition;
+   tfSelection.style.ase = TF_AE_NONE;
+   tfSelection.style.fInterimChar = FALSE;
+-  _pContext->SetSelection(ec, 1, &tfSelection);
++
++  const int max_cursor = static_cast<int>(preedit.length());
++  com_ptr<ITfRange> pCaret;
++  HRESULT hr_clone = E_FAIL, hr_collapse = E_FAIL, hr_shift = E_FAIL,
++          hr_collapse2 = E_FAIL;
++  bool placed = false;
++  if (sel_cursor >= 0 && sel_cursor <= max_cursor) {
++    hr_clone = pRangeComposition->Clone(&pCaret);
++    if (SUCCEEDED(hr_clone) && pCaret != nullptr) {
++      hr_collapse = pCaret->Collapse(ec, TF_ANCHOR_START);
++      if (SUCCEEDED(hr_collapse)) {
++        hr_shift = pCaret->ShiftEnd(ec, (LONG)sel_cursor, &cch, NULL);
++        if (SUCCEEDED(hr_shift)) {
++          hr_collapse2 = pCaret->Collapse(ec, TF_ANCHOR_END);
++          if (SUCCEEDED(hr_collapse2)) {
++            tfSelection.range = pCaret;
++            placed = true;
++          }
++        }
++      }
++    }
++  }
++  if (!placed) {
++    pRangeComposition->Collapse(ec, TF_ANCHOR_END);
++    tfSelection.range = pRangeComposition;
++  }
++  const HRESULT hr_sel = _pContext->SetSelection(ec, 1, &tfSelection);
++
++  tsf_log(L"caret cur=%d placed=%d cch=%d hr=0x%08X/0x%08X/0x%08X/0x%08X sel=0x%08X",
++          sel_cursor, placed ? 1 : 0, (int)cch, (unsigned)hr_clone,
++          (unsigned)hr_collapse, (unsigned)hr_shift, (unsigned)hr_collapse2,
++          (unsigned)hr_sel);
+ 
+   return S_OK;
+ }
 diff --git a/WeaselTSF/Globals.cpp b/WeaselTSF/Globals.cpp
 index c5d28b9..a5fa30b 100644
 --- a/WeaselTSF/Globals.cpp
@@ -8653,7 +9262,7 @@ index 6a18c13..379775e 100644
      _AbortComposition();
    }
 diff --git a/WeaselTSF/LanguageBar.cpp b/WeaselTSF/LanguageBar.cpp
-index 41d8f0d..f160e75 100644
+index 41d8f0d..53f5bac 100644
 --- a/WeaselTSF/LanguageBar.cpp
 +++ b/WeaselTSF/LanguageBar.cpp
 @@ -1,6 +1,5 @@
@@ -8732,7 +9341,7 @@ index 41d8f0d..f160e75 100644
 +  // 菜单项（见 WeaselTSF.rc）全部由 WeaselServer 侧处理，经 IPC 转发：
 +  //   设置 → heng_settings_show(0)（设置首页）
 +  //   表情 / 符号 → heng_emoji_show / heng_symbols_show
-+  //   关于 → heng_settings_show(5)
++  //   关于 → 服务端 heng_settings_show(8)
 +  //   检查更新 → 预留占位，弹「尚未开放」
 +  // 本函数不再自己处理任何目录/外链分支。
 +  //
@@ -9694,10 +10303,10 @@ index 7b3bafe..b5227c4 100644
    <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
 diff --git a/build-core.bat b/build-core.bat
 new file mode 100644
-index 0000000..2d647ef
+index 0000000..9692251
 --- /dev/null
 +++ b/build-core.bat
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,192 @@
 +@echo off
 +rem ============================================================================
 +rem build-core.bat - build heng_core.dll with cargo and deploy to weasel output
@@ -9850,6 +10459,45 @@ index 0000000..2d647ef
 +  exit /b 1
 +)
 +echo [ocr] deployed heng_ocr.dll and data\ocr to %DEPLOY_DIR%
++rem ---------------------------------------------------------------------------
++rem Settings: heng-settings.exe is the HTML settings window (wry + WebView2) that
++rem the shell launches from its menu; it shows the same pages macOS and Linux do.
++rem It lives in its own cargo workspace (settings-app) because wry/tao and slint
++rem fight over dependency versions, so it needs a separate cargo invocation. The
++rem HTML and the script are embedded at compile time, so the exe is all that has
++rem to be deployed.
++rem
++rem The install script robocopies this whole directory into Program Files, so
++rem staging it here is what makes it available to the shell afterwards.
++rem ---------------------------------------------------------------------------
++echo [settings] building heng-settings (release)...
++pushd "%REPO_ROOT%"
++"%CARGO%" build --release --manifest-path settings-app\Cargo.toml
++if errorlevel 1 (
++  popd
++  echo ERROR: cargo build of settings-app failed.
++  exit /b 1
++)
++popd
++
++set SETTINGS_BUILT=%REPO_ROOT%\settings-app\target\release\heng-settings.exe
++if not exist "%SETTINGS_BUILT%" (
++  echo ERROR: %SETTINGS_BUILT% not found after cargo build.
++  exit /b 1
++)
++rem A running instance keeps its own image mapped: park it aside first, sweep the
++rem leftovers that are already unmapped.
++for %%F in ("%DEPLOY_DIR%\heng-settings.exe.parked*") do del /q "%%~fF" >nul 2>&1
++if exist "%DEPLOY_DIR%\heng-settings.exe" (
++  move "%DEPLOY_DIR%\heng-settings.exe" "%DEPLOY_DIR%\heng-settings.exe.parked%RANDOM%" >nul 2>&1
++)
++copy /y "%SETTINGS_BUILT%" "%DEPLOY_DIR%\heng-settings.exe" >nul
++if errorlevel 1 (
++  echo ERROR: failed to copy heng-settings.exe into %DEPLOY_DIR%
++  exit /b 1
++)
++echo [settings] deployed to %DEPLOY_DIR%\heng-settings.exe
++
 +endlocal
 \ No newline at end of file
 diff --git a/build-x64-dev.bat b/build-x64-dev.bat
@@ -10175,6 +10823,54 @@ index 27bfd63..82ed689 100644
    // 读取server返回的数据
    bool GetResponseData(ResponseHandler handler);
  
+diff --git a/include/WeaselIPCData.h b/include/WeaselIPCData.h
+index 09f22f9..97890e9 100644
+--- a/include/WeaselIPCData.h
++++ b/include/WeaselIPCData.h
+@@ -39,15 +39,17 @@ struct TextAttribute {
+ };
+ 
+ struct Text {
+-  Text() : str(L"") {}
+-  Text(std::wstring const& _str) : str(_str) {}
++  Text() : str(L""), cursor(-1) {}
++  Text(std::wstring const& _str) : str(_str), cursor(-1) {}
+   void clear() {
+     str.clear();
+     attributes.clear();
++    cursor = -1;
+   }
+   bool empty() const { return str.empty(); }
+   bool operator==(const Text& txt) {
+-    if (str != txt.str || (attributes.size() != txt.attributes.size()))
++    if (str != txt.str || cursor != txt.cursor ||
++        (attributes.size() != txt.attributes.size()))
+       return false;
+     for (size_t i = 0; i < attributes.size(); i++) {
+       if ((attributes[i] != txt.attributes[i]))
+@@ -56,7 +58,8 @@ struct Text {
+     return true;
+   }
+   bool operator!=(const Text& txt) {
+-    if (str != txt.str || (attributes.size() != txt.attributes.size()))
++    if (str != txt.str || cursor != txt.cursor ||
++        (attributes.size() != txt.attributes.size()))
+       return true;
+     for (size_t i = 0; i < attributes.size(); i++) {
+       if ((attributes[i] != txt.attributes[i]))
+@@ -66,6 +69,12 @@ struct Text {
+   }
+   std::wstring str;
+   std::vector<TextAttribute> attributes;
++  // 组字串内的插入点（UTF-16 字符下标，-1 表示未提供）。
++  // 与高亮段分开存：preedit 不画选中高亮时 sel 区间是零宽的，那种区间按约定
++  // 不进 attributes，光标若只挂在高亮段上就会跟着丢，接收方只能把插入点钉在
++  // 串尾——按 ←/→ 时串本身会重新分节（`nihao` ↔ `ni hao`），看起来就是文字在
++  // 变、光标不动。
++  int cursor;
+ };
+ 
+ struct CandidateInfo {
 diff --git a/include/WeaselUtility.h b/include/WeaselUtility.h
 index 742f157..7ee8937 100755
 --- a/include/WeaselUtility.h

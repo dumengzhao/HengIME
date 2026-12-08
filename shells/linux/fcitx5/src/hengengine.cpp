@@ -1040,7 +1040,7 @@ HengEngine::HengEngine(Instance *instance)
       symbolsAction_([] { heng_symbols_show(); }),
       screenshotAction_([] { open_system_screenshot(); }),
       aboutAction_([] {
-          if (!launch_settings_helper("about")) heng_settings_show(7);
+          if (!launch_settings_helper("about")) heng_settings_show(8);
       }),
       updateAction_([] {
           open_url("https://github.com/dumengzhao/HengIME/releases");

@@ -49,13 +49,16 @@ if (-not $isAdmin) {
 $targetExe = Join-Path $Target 'WeaselServer.exe'
 $targetDll = Join-Path $Target 'weaselx64.dll'
 $targetCore = Join-Path $Target 'heng_core.dll'
+$targetSettings = Join-Path $Target 'heng-settings.exe'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
 # 停掉所有 WeaselServer：安装会把 TSF 重注册到新目录，旧目录（如 output-dev）
 # 里的服务若还在跑，命名管道与用户词库都握在它手上，新服务起不来或起成哑的。
 # 必须等进程真正退出——Stop-Process 是异步的，紧接着复制会撞上「文件被占用」。
 function Stop-ServerProcess {
-    $procs = @(Get-Process -Name WeaselServer,WeaselDeployer -ErrorAction SilentlyContinue)
+    # heng-settings 也在这里停：它是 HTML 设置窗口，装新版本时若开着，
+    # robocopy 覆盖 heng-settings.exe 会撞「文件被占用」并让整个安装中断。
+    $procs = @(Get-Process -Name WeaselServer,WeaselDeployer,heng-settings -ErrorAction SilentlyContinue)
     foreach ($p in $procs) {
         $path = '?'
         try { $path = $p.Path } catch { }
@@ -269,7 +272,7 @@ if (Test-Path $targetDll) {
 # 覆盖前先解占用：服务已停，但 weaselx64.dll 还被接过输入法的宿主进程映射着
 # （记事本、浏览器……），直接 robocopy 会撞「另一个程序正在使用此文件」。
 Sweep-Parked $Target
-foreach ($f in @($targetCore, $targetDll, $targetExe)) { Clear-LockedTarget $f }
+foreach ($f in @($targetCore, $targetDll, $targetExe, $targetSettings)) { Clear-LockedTarget $f }
 $rc = (Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\robocopy.exe') -Wait -PassThru -NoNewWindow `
         -ArgumentList @("`"$Source`"", "`"$Target`"", '/E', '/COPY:DAT', '/R:1', '/W:1', '/XD', 'runtime-user', '/NFL', '/NDL', '/NJH', '/NJS')).ExitCode
 if ($rc -gt 7) { Write-Host "[FAIL] robocopy 退出码 $rc"; exit 1 }

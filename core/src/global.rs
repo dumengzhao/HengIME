@@ -576,7 +576,7 @@ fn handle_sync_login(eng: &Engine) {
 /// 支持：
 /// - option <name> <0|1>   运行时选项（ascii_punct 等），作用于最近会话
 /// - service redeploy|backup|open-install|open-log|restart|quit
-/// - sync now|on|off|logout
+/// - sync now|on|off|logout|check
 fn run_cmds(eng: &Engine) {
     let path = eng.user_data_dir().join(".heng/cmd");
     let Ok(text) = std::fs::read_to_string(&path) else { return };
@@ -636,6 +636,11 @@ fn run_cmds(eng: &Engine) {
             "sync" => match it.next().unwrap_or("") {
                 "now" => {
                     crate::sync::request_sync_now();
+                }
+                // 只校验登录态（不碰 librime）：设置页定时叫它，被断开的设备
+                // 才能在几十秒内退出登录
+                "check" => {
+                    crate::sync::check_login();
                 }
                 "on" => {
                     let _ = crate::sync::set_enabled(true);

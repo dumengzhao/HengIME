@@ -1244,10 +1244,13 @@ slint::slint! {
         in property <[string]> nav-names;
         in property <string> head-text;
         in property <[SetRow]> page-rows;
-        in property <int> pack-count;   // 页4：前几条是词库（带启停胶囊）
+        in property <int> pack-count;   // 页5：前几条是词库（带启停胶囊）
         in property <int> font-size;
         in property <bool> inline-preedit;
         in property <bool> ascii-punct;
+        // 页4 候选：显示层两个功能位（core 功能位，不是 rime option）
+        in property <bool> english-priority;
+        in property <bool> emoji-candidates;
         in property <string> about-lines;
         // —— 自定义配色页 ——
         in property <[color]> color-vals;   // 4 项当前色（顺序：容器/选中底/选中字/候选字）
@@ -1612,7 +1615,7 @@ slint::slint! {
                         Rectangle { horizontal-stretch: 1; }
                         Text { text: row.sub; font-size: 12px; color: #999999; vertical-alignment: center; overflow: elide; }
                         // 布局会把子项纵向拉满行高，所以外层只做占位，内层绝对定位居中
-                        if root.page == 4 && r < root.pack-count: Rectangle {
+                        if root.page == 5 && r < root.pack-count: Rectangle {
                             width: 52px;
                             Rectangle {
                                 y: (parent.height - 22px) / 2;
@@ -1650,16 +1653,57 @@ slint::slint! {
                     }
                     pta3 := TouchArea { clicked => { root.toggle_clicked("punct"); } }
                 }
-                // —— 页4 词库：只留导入；部署/目录/备份归「服务」页 ——
-                if root.page == 4: HorizontalLayout {
+                // —— 页4 候选：两个显示层功能位，拨杆即时生效（不重部署）——
+                // 与 macOS 设置助手的「候选」页同名同义，值存 heng_options.yaml 的
+                // heng/ 前缀（core 功能位，不灌 librime）。
+                if root.page == 4: Rectangle {
+                    height: 44px; border-radius: 8px; background: #ffffff;
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; spacing: 8px;
+                        Text { text: "英文词优先"; font-size: 14px; color: #1f2328; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: "整串是英文单词时把英文顶到第一"; font-size: 12px; color: #999999; vertical-alignment: center; overflow: elide; }
+                        Rectangle {
+                            width: 40px; height: 22px; border-radius: 11px; y: 11px;
+                            background: root.english-priority ? #2164f1 : #c9ced6;
+                            Rectangle {
+                                x: root.english-priority ? 20px : 2px; y: 2px;
+                                width: 18px; height: 18px; border-radius: 9px;
+                                background: #ffffff;
+                            }
+                        }
+                    }
+                    epa := TouchArea { mouse-cursor: pointer; clicked => { root.toggle_clicked("english"); } }
+                }
+                if root.page == 4: Rectangle {
+                    height: 44px; border-radius: 8px; background: #ffffff;
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; spacing: 8px;
+                        Text { text: "表情候选"; font-size: 14px; color: #1f2328; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: "命中词后插一个对应表情"; font-size: 12px; color: #999999; vertical-alignment: center; overflow: elide; }
+                        Rectangle {
+                            width: 40px; height: 22px; border-radius: 11px; y: 11px;
+                            background: root.emoji-candidates ? #2164f1 : #c9ced6;
+                            Rectangle {
+                                x: root.emoji-candidates ? 20px : 2px; y: 2px;
+                                width: 18px; height: 18px; border-radius: 9px;
+                                background: #ffffff;
+                            }
+                        }
+                    }
+                    mpa := TouchArea { mouse-cursor: pointer; clicked => { root.toggle_clicked("emoji"); } }
+                }
+                // —— 页5 词库：只留导入；部署/目录/备份归「服务」页 ——
+                if root.page == 5: HorizontalLayout {
                     height: 40px; spacing: 8px;
                     SetBtn { text: "导入词库"; clicked => { root.action_clicked("import-dict"); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
-                // —— 页5 服务：原托盘/语言栏菜单里搬过来的运维类功能 ——
+                // —— 页6 服务：原托盘/语言栏菜单里搬过来的运维类功能 ——
                 // 分三组：服务生命周期 / 数据与部署 / 目录与诊断。
                 // 每组一个标题行 + 一行按钮，语义与旧菜单的四组对应。
-                if root.page == 5: Rectangle {
+                if root.page == 6: Rectangle {
                     // 分组标题：裸 Text 放进 VerticalLayout 会被拉伸占满剩余高度
                     // （实测留出大片空白），故显式钉高 + 内部 Text 垂直居中
                     height: 22px;
@@ -1669,13 +1713,13 @@ slint::slint! {
                         vertical-alignment: center;
                     }
                 }
-                if root.page == 5: HorizontalLayout {
+                if root.page == 6: HorizontalLayout {
                     height: 40px; spacing: 8px;
                     SetBtn { text: "重启算法服务"; clicked => { root.action_clicked("restart-service"); } }
                     SetBtn { text: "退出算法服务"; clicked => { root.action_clicked("quit-service"); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
-                if root.page == 5: Rectangle {
+                if root.page == 6: Rectangle {
                     height: 22px;
                     Text {
                         x: 2px; y: 0; width: parent.width; height: parent.height;
@@ -1683,14 +1727,14 @@ slint::slint! {
                         vertical-alignment: center;
                     }
                 }
-                if root.page == 5: HorizontalLayout {
+                if root.page == 6: HorizontalLayout {
                     height: 40px; spacing: 8px;
                     SetBtn { text: "重新部署"; clicked => { root.action_clicked("redeploy"); } }
                     SetBtn { text: "备份用户词典"; clicked => { root.action_clicked("backup"); } }
                     SetBtn { text: "词典管理"; clicked => { root.action_clicked("dict"); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
-                if root.page == 5: Rectangle {
+                if root.page == 6: Rectangle {
                     height: 22px;
                     Text {
                         x: 2px; y: 0; width: parent.width; height: parent.height;
@@ -1698,18 +1742,18 @@ slint::slint! {
                         vertical-alignment: center;
                     }
                 }
-                if root.page == 5: HorizontalLayout {
+                if root.page == 6: HorizontalLayout {
                     height: 40px; spacing: 8px;
                     SetBtn { text: "打开用户目录"; clicked => { root.action_clicked("open-user"); } }
                     SetBtn { text: "打开程序目录"; clicked => { root.action_clicked("open-install"); } }
                     SetBtn { text: "打开日志目录"; clicked => { root.action_clicked("open-log"); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
-                // —— 页6 同步 ——
+                // —— 页7 同步 ——
                 // 账号录入不在设置窗做（设置窗无键盘输入通路）：走 CLI
                 // `heng-cli sync login <地址> <用户名>`，密码经 stdin 或第三参数。
                 // 本页只承载状态卡、开关、两个动作与登录指引。
-                if root.page == 6: Rectangle {
+                if root.page == 7: Rectangle {
                     height: 118px; border-radius: 8px; background: #ffffff;
                     HorizontalLayout {
                         padding: 12px;
@@ -1743,7 +1787,7 @@ slint::slint! {
                         }
                     }
                 }
-                if root.page == 6: Rectangle {
+                if root.page == 7: Rectangle {
                     height: 44px; border-radius: 8px; background: #ffffff;
                     HorizontalLayout {
                         padding-left: 12px; padding-right: 12px; spacing: 8px;
@@ -1762,13 +1806,13 @@ slint::slint! {
                     }
                     sta6 := TouchArea { clicked => { root.toggle_clicked("sync"); } }
                 }
-                if root.page == 6: HorizontalLayout {
+                if root.page == 7: HorizontalLayout {
                     height: 40px; spacing: 8px;
                     SetBtn { text: "立即同步"; clicked => { root.action_clicked("sync-now"); } }
                     SetBtn { text: "退出登录"; clicked => { root.action_clicked("sync-logout"); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
-                if root.page == 6: Rectangle {
+                if root.page == 7: Rectangle {
                     min-height: 96px; border-radius: 8px; background: #ffffff;
                     HorizontalLayout {
                         padding: 12px;
@@ -1780,8 +1824,8 @@ slint::slint! {
                         }
                     }
                 }
-                // —— 页7 关于 ——
-                if root.page == 7: Rectangle {
+                // —— 页8 关于 ——
+                if root.page == 8: Rectangle {
                     min-height: 120px; border-radius: 8px; background: #ffffff;
                     HorizontalLayout {
                         padding: 12px;
@@ -3252,11 +3296,42 @@ fn create_backend() -> Option<Box<dyn UiBackend>> {
 ///
 /// `HENG_UI_SCALE` 可显式指定缩放（0.5–4.0），用于多屏异构与无显示面环境。
 /// 多屏异构缩放下取的是前台窗口所在屏的 DPI，窗口拖到另一屏后下一次取值才更新。
+///
+/// 调用点在布局与绘制路径上有十几处，探测结果带 500ms 缓存。
 #[cfg(target_os = "windows")]
 fn ui_scale() -> f32 {
     if let Some(v) = ui_scale_env() {
         return v;
     }
+    ui_scale_probe()
+}
+
+/// 平台探测结果，短 TTL 缓存：一帧里被调用多次时不重复问前台窗口与注册表；
+/// 窗口拖到另一屏后最多 500ms 跟上。
+#[cfg(target_os = "windows")]
+fn ui_scale_probe() -> f32 {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    const TTL: Duration = Duration::from_millis(500);
+    static CACHE: Mutex<Option<(Instant, f32)>> = Mutex::new(None);
+
+    let now = Instant::now();
+    if let Ok(g) = CACHE.lock() {
+        if let Some((t, v)) = *g {
+            if now.duration_since(t) < TTL {
+                return v;
+            }
+        }
+    }
+    let v = ui_scale_detect();
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((now, v));
+    }
+    v
+}
+
+#[cfg(target_os = "windows")]
+fn ui_scale_detect() -> f32 {
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetDesktopWindow, GetForegroundWindow,
@@ -3316,11 +3391,15 @@ fn ui_scale_registry() -> Option<f32> {
     }
 }
 
-/// `HENG_UI_SCALE` 覆盖平台探测结果。
+/// `HENG_UI_SCALE` 覆盖平台探测结果。进程内不会变，取一次即可。
 #[cfg(target_os = "windows")]
 fn ui_scale_env() -> Option<f32> {
-    let v = std::env::var("HENG_UI_SCALE").ok()?.parse::<f32>().ok()?;
-    (0.5..=4.0).contains(&v).then_some(v)
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<f32>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let v = std::env::var("HENG_UI_SCALE").ok()?.parse::<f32>().ok()?;
+        (0.5..=4.0).contains(&v).then_some(v)
+    })
 }
 
 /// 老系统（< Win10 1607）回落：GetDC(NULL) + LOGPIXELSX
@@ -5353,10 +5432,10 @@ use std::cell::RefCell;
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetForegroundWindow,
-        GetWindowRect, HWND_TOPMOST,
+        GetWindowRect, HWND_TOPMOST, LoadIconW, SendMessageW,
         LoadCursorW, PeekMessageW, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
-        TranslateMessage, UpdateLayeredWindow, HTCAPTION, HTCLIENT, HTTRANSPARENT, IDC_ARROW, MSG,
-        PM_REMOVE,
+        TranslateMessage, UpdateLayeredWindow, HTCAPTION, HTCLIENT, HTTRANSPARENT, ICON_BIG,
+        ICON_SMALL, IDC_ARROW, MSG, PM_REMOVE, WM_SETICON,
         SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
         ULW_ALPHA, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
         WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
@@ -6173,6 +6252,15 @@ use std::cell::RefCell;
                     GetLastError()
                 );
                 return None;
+            }
+            // 带标题栏的窗口（设置窗）不设图标就是系统默认的那枚白框。
+            // 图标取宿主 exe 的资源（weasel `resource.h` 的 IDI_WEASEL=100，含
+            // 16/20/24/32/48/64 多尺寸），与托盘、任务栏同一枚；core 不自带图标资源。
+            // 资源号缺失时 LoadIconW 返回空，窗口退回系统默认图标，不影响功能。
+            let hicon = LoadIconW(hinstance, 100 as *const u16);
+            if !hicon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, hicon as isize);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, hicon as isize);
             }
             let memdc = CreateCompatibleDC(std::ptr::null_mut());
             if memdc.is_null() {
@@ -12378,7 +12466,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                     };
                     changed = settings.set_bindings(build_bindings(si, pu, fu)).is_ok();
                 }
-                // 页4 的启停走行内胶囊（pack_toggled），整行点击不切换
+                // 页5 的启停走行内胶囊（pack_toggled），整行点击不切换
                 _ => {}
             }
             if changed {
@@ -12571,6 +12659,33 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                             *sstate.borrow_mut() = ns;
                         }
                     }
+                }
+                "english" | "emoji" => {
+                    // core 功能位：只进 heng_options.yaml 的 heng/ 前缀，不灌 librime；
+                    // 取值在候选第 1 页合成时读，改完下一次按键就生效。
+                    let (key, cur) = if tag == "english" {
+                        (
+                            crate::global::FEATURE_ENGLISH_PRIORITY,
+                            crate::global::feature_enabled(
+                                crate::global::FEATURE_ENGLISH_PRIORITY,
+                            ),
+                        )
+                    } else {
+                        (
+                            crate::global::FEATURE_EMOJI_CANDIDATES,
+                            crate::global::feature_enabled(
+                                crate::global::FEATURE_EMOJI_CANDIDATES,
+                            ),
+                        )
+                    };
+                    let on = !cur;
+                    crate::global::record_option_change(&engine, key, on);
+                    if tag == "english" {
+                        sui.set_english_priority(on);
+                    } else {
+                        sui.set_emoji_candidates(on);
+                    }
+                    ui_log(&format!("toggle_clicked: {key}={on}"));
                 }
                 "sync" => {
                     // 未登录时不给开（没有令牌，timer 起了也只能空转）
@@ -13081,7 +13196,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>) {
                         settings_visible.set(true);
                     }
                     if let Some(st) = sstate.borrow().as_ref() {
-                        // 页号契约 = SET_NAV 下标，8 页（0-7）。原来写死 clamp(0, 5)，
+                        // 页号契约 = SET_NAV 下标，9 页（0-8）。原来写死 clamp(0, 5)，
                         // 会让第 6 页「关于」永远打不开。
                         let max_page = (SET_NAV.len() - 1) as i32;
                         settings_apply_page(&sui, st, page.clamp(0, max_page));
@@ -14138,9 +14253,10 @@ fn scale_pointer_event(event: WindowEvent, scale: f32) -> WindowEvent {
 // ============================ 设置窗口（S0-S3） ============================
 
 /// 设置页左侧导航。顺序即页号：
-/// 0 输入方案 / 1 外观 / 2 快捷键 / 3 标点符号 / 4 词库 / 5 服务 / 6 同步 / 7 关于
-const SET_NAV: [&str; 8] = [
-    "输入方案", "外观", "快捷键", "标点符号", "词库", "服务", "同步", "关于",
+/// 0 输入方案 / 1 外观 / 2 快捷键 / 3 标点符号 / 4 候选 / 5 词库 / 6 服务 /
+/// 7 同步 / 8 关于
+const SET_NAV: [&str; 9] = [
+    "输入方案", "外观", "快捷键", "标点符号", "候选", "词库", "服务", "同步", "关于",
 ];
 
 /// 页号契约：与 SET_NAV 下标一一对应，也是托盘/语言栏「关于」菜单的跳转目标。
@@ -14151,10 +14267,11 @@ mod page_id {
     pub const APPEARANCE: i32 = 1;
     pub const KEYS: i32 = 2;
     pub const PUNCT: i32 = 3;
-    pub const DICT: i32 = 4;
-    pub const SERVICE: i32 = 5;
-    pub const SYNC: i32 = 6;
-    pub const ABOUT: i32 = 7;
+    pub const CANDIDATE: i32 = 4;
+    pub const DICT: i32 = 5;
+    pub const SERVICE: i32 = 6;
+    pub const SYNC: i32 = 7;
+    pub const ABOUT: i32 = 8;
 }
 use page_id::{ABOUT as PAGE_ABOUT, DICT as PAGE_DICT, SYNC as PAGE_SYNC};
 
@@ -14546,6 +14663,14 @@ fn settings_apply_page(sui: &SettingsWindow, st: &SettingsState, page: i32) {
             head = "标点符号 · 拨杆立即生效".into();
         }
         4 => {
+            // 候选页两个拨杆由 slint! 里的专属块渲染，行点击不参与
+            let en = crate::global::feature_enabled(crate::global::FEATURE_ENGLISH_PRIORITY);
+            let em = crate::global::feature_enabled(crate::global::FEATURE_EMOJI_CANDIDATES);
+            sui.set_english_priority(en);
+            sui.set_emoji_candidates(em);
+            head = "候选 · 显示层两个开关，拨杆即时生效（不重部署）".into();
+        }
+        5 => {
             head = format!(
                 "词库 · {} 个行业词库，点击可启用/停用",
                 st.packs.iter().filter(|p| p.enabled).count()
@@ -14574,10 +14699,10 @@ fn settings_apply_page(sui: &SettingsWindow, st: &SettingsState, page: i32) {
                 ));
             }
         }
-        5 => {
+        6 => {
             head = "服务 · 进程运维、数据部署与目录诊断".into();
         }
-        6 => {
+        7 => {
             head = "同步 · 账号经命令行登录，本页管状态与开关".into();
         }
         _ => {
@@ -14652,6 +14777,8 @@ fn sync_state_label(st: &crate::sync::SyncStatus) -> String {
         "error" => "失败".into(),
         "deferred" => "等待空闲".into(),
         "skipped" => "已跳过".into(),
+        // 服务端把这台设备断开了（管理页「断开」）：令牌已清，重新登录即恢复
+        "revoked" => "已被服务端断开".into(),
         other => other.into(),
     }
 }
@@ -14888,6 +15015,8 @@ mod tests {
         assert_eq!(sync_state_label(&st), "失败");
         st.state = "deferred".into();
         assert_eq!(sync_state_label(&st), "等待空闲");
+        st.state = "revoked".into();
+        assert_eq!(sync_state_label(&st), "已被服务端断开");
         st.state = "weird-new-state".into();
         assert_eq!(sync_state_label(&st), "weird-new-state");
         // 详情行：错误优先于一切统计

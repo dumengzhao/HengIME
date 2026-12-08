@@ -54,24 +54,70 @@ rimesync 会随快照单向备份配置目录**根目录**的 YAML/TXT，因此�
 
 | 项 | 设计 |
 |---|---|
-| 账号来源 | 管理页面新增，无自助注册接口 |
+| 账号来源 | 管理页面新增，无自助注册接口；库为空时管理页可创建第一个账号（自动为管理员） |
 | 客户端认证 | 用户名 + 密码（argon2id，PHC 串），登录返回长期 token，无 refresh |
-| 管理端认证 | 独立体系：凭据存 `admin.json`（只有 Argon2id 哈希），会话为 JWT（HS256），详见 §5.2 |
+| 管理端认证 | **同一套账号与同一个 token**：`account.is_admin = 1` 才允许进 `/admin`，见 §5.2 |
 | 设备标识 | `installation_id`，同账号内唯一 |
 | `installation_id` 生成 | 由 core 接管，格式 `<platform>-<hostname>-<6 位大写十六进制>` |
 
 口令一律 Argon2id，存储为 PHC 标准串
 `$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>`：算法与参数记录在串里，
-以后调参数，历史哈希仍按串内声明验过。客户端账号口令存
-`account.password_hash`；管理端口令与账号表分离，明文不经过服务端——
-首次初始化时管理员粘贴本地 `heng-sync-server hash` 生成的哈希串，落盘到
-`<data_dir>/admin.json`（0600）。
+以后调参数，历史哈希仍按串内声明验过。客户端账号与管理账号是同一张表、
+同一列 `account.password_hash`；管理页也只收明文口令，哈希由服务端算。
 
 `installation_id` 的 hostname 段截断至 24 字符（总长 ≤64），非法字符替换为
 `-`；`InstallationUpdate` 只在该字段缺失时写入，故 core 先落一个可读 id 即被
 librime 采用。已是 core 格式时原样保留（不反复重写）；librime 遗留的 UUID
 或缺格式时生成新 id 写回 `installation.yaml`（保留文件其余键）。id 在同一
 用户目录内跨重启保持稳定；目录重建（重装/迁移）会生成新 id，服务端视为新设备。
+
+### 令牌有效期
+
+令牌是 `token` 表里的 256 位随机串，**没有过期时间，也没有 refresh token**。
+输入法全天候在后台跑，几小时或几天就失效只会让人不断重输口令，因此不做
+TTL。令牌只在三种情况下失效：
+
+| 触发 | 范围 |
+|---|---|
+| 该账号改口令 | 该账号全部令牌（`delete_tokens_of`） |
+| 账号被删 | 同左（外键级联） |
+| 设备被断开 | 该设备本地令牌由客户端自己清掉（服务端不动 token 表） |
+
+### 断开与解绑
+
+两台同账号设备的管理动作是两件事，判据都在 `device.revoked_at`：
+
+| | 断开（`POST .../revoke`） | 解绑（`DELETE ...`） |
+|---|---|---|
+| 服务端动作 | 只写 `revoked_at` | 删槽位快照与目录，同时写 `revoked_at` |
+| 该设备下次同步 | 403 `device_revoked` | 同左（墓碑还在） |
+| 客户端处置 | 清本地令牌、停自动同步、状态 `revoked` | 同左 |
+| 槽位与快照 | 保留 | 快照与目录删除，槽位行留墓碑 |
+| 恢复绑定 | 在该设备上重新登录（带 `installation_id`） | 同左 |
+| 彻底移除记录 | — | `DELETE ...?purge=1`，删行后该设备作为新设备重新注册 |
+
+断开的语义是「让长时间不用的设备下线」：注册与上传两条路都返回
+403 `device_revoked`（`code` 字段供客户端分支，不靠文案），客户端见码即清掉
+`.heng/sync.yaml` 的令牌并停下自动同步；`server_url` / `username` 保留供重新
+登录回显。设备不能靠自动同步把自己绑回来 —— 只有 `POST /api/auth/login` 带
+`installation_id` 时才清 `revoked_at`，也就是必须有人在那台机器上重新输口令。
+
+解绑默认留墓碑而不删行：行一旦消失，该设备下一轮 `POST /api/devices` 会当场
+重新注册，断开在几秒内就被自己撤销。「槽位与快照一起清掉、记录彻底删掉」是
+两件不同的事，后者要显式带 `?purge=1`。
+
+客户端发现被断开有两条路。定时器每轮同步会碰 `POST /api/devices`，命中即清
+令牌；但一轮同步要碰 librime（导出 + 合并 + 部署），且有活动会话时整轮推迟，
+最坏要等半个周期。设置页因此每秒轮询时向输入法进程投一条 `sync check`，那边
+只发一次设备注册、不碰 librime，命中 401 / 403 `device_revoked` 就清令牌并把
+状态写成 `revoked`。设置窗按 15 秒节流这条命令，所以管理端断开后十几秒内
+「个人中心」就变成未登录。
+
+管理页设备卡片上「断开」与「解绑」并排，已断开的设备带红色「已断开」标签与
+断开时间，另给「移除记录」。
+
+客户端侧同一条语义也留了入口：`DELETE /api/devices/{installation_id}` 删快照 +
+写 `revoked_at`，不删行。
 
 core 接管 `installation_id` 的原因：现实现在由 librime 自行生成 UUID（见
 [ARCHITECTURE.md](ARCHITECTURE.md) §10 第 6 条），既不可读也无法保证跨设备唯一，
@@ -87,7 +133,8 @@ CREATE TABLE account (
   id            INTEGER PRIMARY KEY,
   username      TEXT    NOT NULL UNIQUE,
   password_hash TEXT    NOT NULL,
-  created_at    INTEGER NOT NULL
+  created_at    INTEGER NOT NULL,
+  is_admin      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE device (
@@ -98,6 +145,7 @@ CREATE TABLE device (
   platform        TEXT    NOT NULL,
   last_seen_at    INTEGER,
   last_sync_at    INTEGER,
+  revoked_at      INTEGER,
   UNIQUE (account_id, installation_id)
 );
 
@@ -117,8 +165,8 @@ CREATE TABLE snapshot (
 快照本体落磁盘（`data/<account_id>/<installation_id>/<file_name>`），
 表中只存元数据。`sha256` 用于客户端判断是否需要传输，`tick` 用于管理页面显示。
 
-`account` 表只服务**客户端**登录（输入法六端）；管理端凭据不落库，
-见 §5.2 的 `admin.json`。
+`account` 表服务**客户端登录**与**管理后台**：`is_admin = 1` 的账号既能同步
+词库，也能用同一个 token 进 `/admin`。库为空时创建的第一个账号自动为管理员。
 
 不存同步历史流水，管理页面只展示各设备的最后一次同步状态。
 
@@ -130,10 +178,10 @@ CREATE TABLE snapshot (
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/auth/login` | 登录，返回 token |
+| POST | `/api/auth/login` | 登录，返回 token；可选带 `installation_id`，带上即「重新绑定」断开过的设备 |
 | GET | `/api/devices` | 本账号设备列表 |
-| POST | `/api/devices` | 注册或更新本机设备 |
-| DELETE | `/api/devices/{installation_id}` | 解绑设备 |
+| POST | `/api/devices` | 注册或更新本机设备（被断开的设备返回 403 `device_revoked`） |
+| DELETE | `/api/devices/{installation_id}` | 解绑本机（删快照 + 留墓碑，与后台「断开」同语义；要重新登录才能绑回来） |
 | GET | `/api/sync/manifest` | 全部设备的文件清单（名称 + sha256 + tick） |
 | GET | `/api/sync/file/{installation_id}/{name}` | 下载单个快照 |
 | PUT | `/api/sync/file/{installation_id}/{name}` | 上传，整份覆盖本机槽位 |
@@ -172,28 +220,37 @@ CREATE TABLE snapshot (
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/admin` | 管理页面（单文件 HTML） |
-| GET | `/api/admin/init-status` | 管理员凭据是否已初始化（公开） |
-| POST | `/api/admin/init` | 初始化：用户名 + 口令哈希串（公开、仅一次、不签发会话） |
-| POST | `/api/admin/login` | 管理员登录，返回 JWT |
+| GET | `/api/admin/init-status` | 库里有没有账号（公开） |
+| POST | `/api/admin/init` | 创建第一个账号（自动为管理员）：用户名 + 明文口令（公开、仅一次、不签发会话） |
+| POST | `/api/admin/login` | 管理员登录，返回与客户端同款的 token |
 | POST | `/api/admin/password` | 修改管理员密码（须验旧口令，旧会话全部失效） |
 | GET / POST | `/api/admin/users` | 用户列表 / 新增用户 |
 | POST | `/api/admin/users/{name}/passwd` | 改密码 |
 | DELETE | `/api/admin/users/{name}` | 删除用户（级联其设备与快照） |
 | GET | `/api/admin/devices` | 全部设备，按账号分组 |
-| DELETE | `/api/admin/devices/{installation_id}` | 强制解绑 |
+| POST | `/api/admin/devices/{installation_id}/revoke` | 断开设备（踢下线，保留槽位） |
+| DELETE | `/api/admin/devices/{installation_id}` | 强制解绑（删槽位与快照，留墓碑） |
+| DELETE | `/api/admin/devices/{installation_id}?purge=1` | 连槽位行一起删（该设备下轮同步当新设备重新注册） |
 
-管理数据面（users / devices / password）由 JWT 中间件统一鉴权：未初始化
-返回 409（`code: not_initialized`），令牌缺失或无效返回 401。认证面端点中
-init-status / init / login 公开，password 在守卫组内。
+管理数据面（users / devices / password）由中间件统一鉴权：库里没有任何账号
+返回 409（`code: not_initialized`），令牌缺失或无效返回 401，令牌有效但账号
+不是管理员返回 403（`code: not_admin`）。认证面端点中 init-status / init /
+login 公开，password 在守卫组内。
 
-口令模式与 ClipSync 服务端一致：明文口令不经过服务端，`admin.json` 只存
-Argon2id 哈希（0600），会话签名密钥在 `server.key`；JWT claims 带密码版本号，
-改密后旧令牌全部失效。登录按源 IP 退避：5 次失败锁 30s、逐次倍增封顶
-900s，锁定期内不做口令校验。重置 = 删 `admin.json` 重启。
+口令模式：管理页只收明文口令，服务端自己算 Argon2id 哈希后写
+`account.password_hash`；没有独立的凭据文件，也没有会话签名密钥——令牌就是
+`token` 表里的随机串，与客户端用的是同一套。改密会删掉该账号的全部令牌。
+登录按源 IP 退避：5 次失败锁 30s、逐次倍增封顶 900s，锁定期内不做口令校验。
+口令无法找回：管理员就是普通账号加了 `is_admin` 标记，重置要重建库。
 
-未初始化时 `/admin` 显示初始化卡片（用户名 + 哈希串粘贴 + 生成说明），
-已初始化未登录显示登录卡片；管理端只有一个账号，与客户端账号体系
-（§5.1）完全分离。
+未初始化时 `/admin` 显示「创建管理员账号」卡片（用户名 + 口令 + 确认），
+已初始化未登录显示登录卡片。管理员账号与普通账号同表，列表里打「管理员」
+标记，且不能用「改密码／删除」两个普通用户入口动它（前者要求验旧口令，
+后者会让后台永久无人可进）。普通用户即使拿到自己的令牌也进不了后台（403）。
+
+`/admin#t=<token>` 可直接免口令进主界面：设置页「个人中心 → 管理后台」就是
+把 `.heng/sync.yaml` 里的令牌拼进这个 fragment 用系统浏览器打开，页面读到后
+立即落 `localStorage` 并从地址栏抹掉。
 
 ---
 
@@ -277,12 +334,16 @@ manifest 的 sha256 与本地一致时不写标记、不传输。
 | 用户 | 用户列表、新增用户、改密码、删除 |
 | 同步记录 | 各设备的最后一次同步状态，不存历史流水 |
 
-另有「改密码」标签：修改管理员自己的口令（验旧口令，改完会话全失效）。
+另有「改密码」标签：修改当前管理员账号自己的口令（验旧口令，改完该账号的
+全部令牌失效，需要重新登录）。
 
-初始化流程：服务端启动时 `admin.json` 不存在 → 管理页显示初始化卡片 →
-管理员在服务器上跑 `heng-sync-server hash`（交互读口令、不回显，stdout 只出
-哈希串）得到 Argon2id PHC 串 → 粘贴用户名与哈希串完成 init → 用真实口令
-登录一次验证。忘记口令 = 删 `admin.json` 重启后重新初始化。
+初始化流程：库里没有任何账号 → 管理页显示「创建管理员账号」卡片 → 填用户名
+与口令（至少 8 位）→ `POST /api/admin/init` 建出第一个账号并自动标记
+`is_admin` → 页面随即用同样的口令登录。入口只开一次：库里有账号后该端点
+一律 409。忘记口令没有后门，只能重建库。
+
+设置页「个人中心」有「管理后台」一行：未登录时提示先登录，已登录则把
+`.heng/sync.yaml` 里的令牌拼成 `<server>/admin#t=<token>` 用系统浏览器打开。
 
 ---
 
@@ -292,9 +353,8 @@ Rust + axum + SQLite，单二进制，与 core、ClipSync 服务端技术栈一�
 部署在自有服务器，建议启用 HTTPS。
 
 二进制为 Windows 无控制台子系统（`#![windows_subsystem]`）：被计划任务或
-资源管理器拉起时不弹控制台窗口。从终端启动时继承父进程控制台，日志与
-`heng-sync-server hash` 的交互都走那个终端；窗口化拉起时没有 stdout，
-所以哈希串要在终端里先生成好。
+资源管理器拉起时不弹控制台窗口。从终端启动时继承父进程控制台，启动日志
+走那个终端；窗口化拉起时没有 stdout。
 
 ---
 
@@ -307,9 +367,9 @@ Rust + axum + SQLite，单二进制，与 core、ClipSync 服务端技术栈一�
 | core：统一同步目录 | 完成 | `sync_root()` = `<user_dir>/sync`，六端同一相对路径，librime sync 目录即此 |
 | ABI v11 | 完成 | `heng_sync_configure` / `heng_sync_set_enabled` / `heng_sync_now` / `heng_sync_config` / `heng_sync_status` / `heng_installation_id`；`heng.h` 与 `patches/windows/heng.def` 同步 |
 | CLI | 完成 | `heng-cli sync status\|login\|now\|on\|off`；密码经第三参数或 stdin |
-| 设置页「同步」 | 完成 | 设置窗第 6 页（页号 0-7）：状态卡、开关、立即同步、退出登录；账号录入走 CLI（设置窗无键盘输入通路），状态由主循环 500ms 轮询刷新 |
-| 服务端 | 完成 | `server/`：axum + rusqlite(bundled) + argon2id(PHC) + 自实现 JWT(HS256)，lib/bin 双目标；管理端口令模式同 ClipSync（admin.json + init + 退避 + 改密废旧） |
-| 测试 | 完成 | core sync 11 项 + ui 7 项单测；服务端 17 项单测 + 4 项集成测试；冒烟覆盖 id 接管、登录落盘、上传、第二设备收发、词条级跨设备合并 |
+| 设置页「同步」 | 完成 | 设置窗第 7 页（页号 0-8）：状态卡、开关、立即同步、退出登录；账号录入走 CLI（设置窗无键盘输入通路），状态由主循环 500ms 轮询刷新 |
+| 服务端 | 完成 | `server/`：axum + rusqlite(bundled) + argon2id(PHC)，lib/bin 双目标；单套账号（`account.is_admin`），管理端认同一个令牌，无独立凭据文件 |
+| 测试 | 完成 | core sync 11 项 + ui 7 项单测；服务端 13 项单测 + 5 项集成测试；冒烟覆盖 id 接管、登录落盘、上传、第二设备收发、词条级跨设备合并 |
 | 管理页重设计 | 完成 | 设计 token 化、暗色跟随系统、4 套内联 SVG 空态、自定义 modal/toast、表格分页（默认 50/页）、窄屏表格转卡片；顶栏状态聚合 `GET /api/admin/stats`（单 SQL 聚合 4 个数，零写入零迁移）。单文件 HTML，`include_str!` 进二进制，约束（无构建链、无外部 CDN、所有现有 DOM id/字面量）保留 |
 | 事件触发同步 | 完成 | `core/src/sync.rs`：上屏字数触发（≥200 字 + 120s 间隔闸，`Engine::get_commit` 唯一汇合点钩子）、会话结束 flush、会话启动轻拉取（≥300s，不碰 librime 绕开门闩）；30 分钟定时器降级为兜底。钩子挂 `Engine::get_commit`/`create_session`，六端自动生效。真机 E2E：fcitx5 dev 壳 XTest 打 210 字 → 会话结束 flush 上传真实词库（6.2KB）至服务端，171 秒内完成 |
 

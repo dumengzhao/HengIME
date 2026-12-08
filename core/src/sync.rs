@@ -40,6 +40,8 @@ const MAX_BACKOFF_SECS: i64 = 6 * 3600;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// 定时器睡眠上限：保证 run_asap 能在 30 秒内被唤醒。
 const MAX_SLEEP_SECS: u64 = 30;
+/// 登录态校验是否正在进行（防止设置页轮询叠加出一串请求）。
+static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 // ---- 事件触发阈值（docs/SYNC-PLAN.md §6.1）----
 /// 上屏字数触发阈值：200 字 ≈ 3~6 分钟持续输入（30~60 字/分钟）。
@@ -373,6 +375,36 @@ impl Shared {
         st.last_error = err;
     }
 
+    /// 服务端撤掉了这台设备的登录态（401，或 403 `device_revoked`）。
+    ///
+    /// 清令牌、停自动同步，`server_url`/`username` 保留供重新登录回显；状态写
+    /// `revoked`，设置页据此提示「已被服务端断开，请重新登录」。与 `logout()`
+    /// 的差别只在状态文案：一个是用户自己点的，一个是被服务端踢的。
+    fn drop_login(&self, reason: &str) {
+        {
+            let mut cfg = self.config.lock().unwrap();
+            cfg.token.clear();
+            cfg.enabled = false;
+        }
+        let _ = self.save_config();
+        self.set_state("revoked", Some(reason.to_string()));
+    }
+
+    /// 一轮同步失败的统一出口：登录态没了就清令牌（状态 `revoked`），其余按
+    /// 普通失败记账。两者都返回 `Failed`，区别只在本地怎么收场。
+    fn note_failure(&self, e: SyncError) -> SyncOutcome {
+        match e {
+            SyncError::AuthLost(msg) => {
+                self.drop_login(&msg);
+                SyncOutcome::Failed(msg)
+            }
+            SyncError::Other(msg) => {
+                self.set_state("error", Some(msg.clone()));
+                SyncOutcome::Failed(msg)
+            }
+        }
+    }
+
     /// 请求定时器尽快跑一轮（设置页「立即同步」/ CLI / 活动会话结束补跑）。
     fn request_run(&self) {
         self.ctl.lock().unwrap().run_asap = true;
@@ -393,18 +425,42 @@ pub fn init(user_dir: &Path) {
     let shared = SHARED.get_or_init(|| Shared::new(user_dir.to_path_buf()));
     shared.load_config();
     let id = ensure_installation_id(&shared.user_dir);
+    let (ready, enabled) = {
+        let cfg = shared.config.lock().unwrap();
+        (cfg.is_ready(), cfg.enabled)
+    };
     {
         let mut st = shared.status.lock().unwrap();
         st.installation_id = id;
-        st.state = "idle".into();
+        // 未登录时是「未配置」而不是「待同步」；上一次如果是被服务端断开，
+        // 沿用那条说明 —— 令牌已经清掉，重启后光看 `configured` 分不清
+        // 「没登录过」和「被踢下线了」。
+        st.state = if ready {
+            "idle".into()
+        } else if last_state_was_revoked(&shared.user_dir) {
+            "revoked".into()
+        } else {
+            "not_configured".into()
+        };
     }
-    if shared.config.lock().unwrap().is_ready() && shared.config.lock().unwrap().enabled {
+    if ready && enabled {
         start_timer(shared);
     }
     // 上次因活动会话留下的未合并快照：启动即补
     if shared.pending_path().exists() {
         shared.request_run();
     }
+}
+
+/// 上一轮写下的 state.json 里是不是 `revoked`（见 `global::write_state`）。
+fn last_state_was_revoked(user_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(user_dir.join(CONFIG_DIR).join("state.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    v.get("sync").and_then(|s| s.get("state")).and_then(|s| s.as_str()) == Some("revoked")
 }
 
 fn shared() -> Option<&'static Shared> {
@@ -439,10 +495,24 @@ pub fn status_snapshot() -> SyncStatus {
 /// 登录并保存账号（设置页/CLI 调）。成功后启用同步并拉起定时器。
 pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(), String> {
     let base = normalize_base(server_url)?;
+    // init() 可能尚未跑过（CLI 不经 heng_create 时）：先拿到 user_dir 补一次
+    let user_dir = match shared() {
+        Some(s) => s.user_dir.clone(),
+        None => return Err("引擎未初始化".into()),
+    };
+    let shared = SHARED.get_or_init(|| Shared::new(user_dir.clone()));
+    // 登录时带上 installation_id：管理端断开过的设备靠这一步恢复绑定。
+    // 自动同步那条路径只会收到 403 `device_revoked`，它不会自己解绑。
+    let id = ensure_installation_id(&user_dir);
+
     let agent = http_agent();
     let res: serde_json::Value = agent
         .post(&format!("{base}/api/auth/login"))
-        .send_json(serde_json::json!({ "username": username, "password": password }))
+        .send_json(serde_json::json!({
+            "username": username,
+            "password": password,
+            "installation_id": id,
+        }))
         .map_err(|e| format!("登录失败: {e}"))?
         .into_json()
         .map_err(|e| format!("登录响应解析失败: {e}"))?;
@@ -453,12 +523,6 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
         .ok_or_else(|| "登录响应无 token".to_string())?
         .to_string();
 
-    // init() 可能尚未跑过（CLI 不经 heng_create 时）：补一次
-    let user_dir = match shared() {
-        Some(s) => s.user_dir.clone(),
-        None => return Err("引擎未初始化".into()),
-    };
-    let shared = SHARED.get_or_init(|| Shared::new(user_dir));
     {
         let mut cfg = shared.config.lock().unwrap();
         cfg.server_url = base;
@@ -467,7 +531,11 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
         cfg.enabled = true;
     }
     shared.save_config().map_err(|e| format!("配置保存失败: {e}"))?;
-    shared.status.lock().unwrap().state = "idle".into();
+    {
+        let mut st = shared.status.lock().unwrap();
+        st.installation_id = id;
+        st.state = "idle".into();
+    }
     start_timer(shared);
     shared.request_run();
     Ok(())
@@ -515,6 +583,47 @@ pub fn request_sync_now() -> bool {
     drop(cfg);
     shared.request_run();
     true
+}
+
+/// 只校验登录态：发一次设备注册，命中 401 / 403 `device_revoked` 就清令牌退出
+/// 登录，其它结果（网络不通、5xx）一律不动。
+///
+/// 为什么单开一条路：完整一轮同步要碰 librime（导出 + 合并 + 部署），只为知道
+/// 「我是不是被服务端断开了」代价太大，而且有活动会话时整轮会被推迟。设置页
+/// 每隔几十秒叫一次这个，管理端断开才能很快反映到界面上，而不是等 30 分钟。
+pub fn check_login() {
+    // 网络请求不能占着调用线程：这条命令由 cmd 心跳线程消费，同一线程还要
+    // 回写 state.json、补部署；一次超时就能把界面刷新一起卡住。
+    if CHECK_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return; // 上一次还没回来，不叠加
+    }
+    let spawned = std::thread::Builder::new()
+        .name("heng-sync-check".into())
+        .spawn(|| {
+            check_login_once();
+            CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+        })
+        .is_ok();
+    if !spawned {
+        CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+fn check_login_once() {
+    let Some(shared) = shared() else { return };
+    let cfg = shared.config.lock().unwrap().clone();
+    if !cfg.is_ready() {
+        return; // 本来就没登录，没什么可校验的
+    }
+    let id = shared.status.lock().unwrap().installation_id.clone();
+    if id.is_empty() {
+        return;
+    }
+    let base = cfg.server_url.trim_end_matches('/').to_string();
+    let auth = format!("Bearer {}", cfg.token);
+    if let Err(SyncError::AuthLost(msg)) = register_device(&http_agent(), &base, &auth, &id) {
+        shared.drop_login(&msg);
+    }
 }
 
 /// 会话计数归零（`heng_end_session` 末尾调用）：有待合并标记则补跑一轮。
@@ -599,7 +708,12 @@ fn session_pull() {
     let agent = http_agent();
     let auth = format!("Bearer {}", cfg.token);
     // 注册幂等，顺带刷新 last_seen_at（管理页"在线"语义 = 最近联系）
-    if register_device(&agent, &base, &auth, &id).is_err() {
+    if let Err(e) = register_device(&agent, &base, &auth, &id) {
+        // 会话启动这条轻量路径也可能撞上「已被断开」：同样清登录态，
+        // 否则用户要等到下一轮定时同步才会看到提示
+        if let SyncError::AuthLost(msg) = e {
+            shared.drop_login(&msg);
+        }
         return;
     }
     let Ok(n) = pull_snapshots(&agent, &base, &auth, &id, shared) else {
@@ -659,10 +773,16 @@ fn timer_loop(shared: &'static Shared) {
             };
             let now = now_unix();
             let interval = shared.config.lock().unwrap().interval_secs.max(60);
+            // 没有登录态（退出登录 / 被服务端断开）：没有可轮询的东西，
+            // 直接睡到最长间隔，等「登录」或「立即同步」唤醒 —— 否则每
+            // RETRY_SOON_SECS 醒一次空转
+            let ready = shared.config.lock().unwrap().is_ready();
             let mut ctl = shared.ctl.lock().unwrap();
             let mut st = shared.status.lock().unwrap();
             match outcome {
-                SyncOutcome::Skipped => ctl.next_due = now + RETRY_SOON_SECS,
+                SyncOutcome::Skipped => {
+                    ctl.next_due = now + if ready { RETRY_SOON_SECS } else { MAX_SLEEP_SECS as i64 }
+                }
                 SyncOutcome::Deferred => ctl.next_due = now + RETRY_SOON_SECS,
                 SyncOutcome::Ok { downloaded, uploaded } => {
                     ctl.next_due = now + interval;
@@ -711,8 +831,10 @@ fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
 
     let cfg = shared.config.lock().unwrap().clone();
     if !cfg.is_ready() {
-        shared.set_state("not_configured", Some("未配置同步账号".into()));
-        return SyncOutcome::Failed("未配置同步账号".into());
+        // 登录态本来就是空的：不覆盖状态文案。「被服务端断开」的说明（state =
+        // revoked）就是这样留在界面上的 —— 退出登录那边已经把状态写成
+        // not_configured 了，不需要这里再写一遍。
+        return SyncOutcome::Skipped;
     }
     let id = shared.status.lock().unwrap().installation_id.clone();
     if id.is_empty() {
@@ -735,17 +857,13 @@ fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
 
     // 1. 注册/更新本机设备
     if let Err(e) = register_device(&agent, &base, &auth, &id) {
-        shared.set_state("error", Some(e.clone()));
-        return SyncOutcome::Failed(e);
+        return shared.note_failure(e);
     }
 
     // 2. 拉取其他设备快照（必须早于导出：librime 只合并已存在的文件）
     let downloaded = match pull_snapshots(&agent, &base, &auth, &id, shared) {
         Ok(n) => n,
-        Err(e) => {
-            shared.set_state("error", Some(e.clone()));
-            return SyncOutcome::Failed(e);
-        }
+        Err(e) => return shared.note_failure(e),
     };
 
     // 3. 导出 + 合并 + 重导本机快照
@@ -773,10 +891,7 @@ fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
     // 4. 上传本机快照
     let uploaded = match push_snapshots(&agent, &base, &auth, &id, shared) {
         Ok(n) => n,
-        Err(e) => {
-            shared.set_state("error", Some(e.clone()));
-            return SyncOutcome::Failed(e);
-        }
+        Err(e) => return shared.note_failure(e),
     };
 
     // 5. 收尾
@@ -802,7 +917,12 @@ fn defer_sync(shared: &Shared, reason: &str) -> SyncOutcome {
     SyncOutcome::Deferred
 }
 
-fn register_device(agent: &ureq::Agent, base: &str, auth: &str, id: &str) -> Result<(), String> {
+fn register_device(
+    agent: &ureq::Agent,
+    base: &str,
+    auth: &str,
+    id: &str,
+) -> Result<(), SyncError> {
     let body = serde_json::json!({
         "installation_id": id,
         "display_name": hostname(),
@@ -812,7 +932,7 @@ fn register_device(agent: &ureq::Agent, base: &str, auth: &str, id: &str) -> Res
         .post(&format!("{base}/api/devices"))
         .set("Authorization", auth)
         .send_json(&body)
-        .map_err(|e| format!("设备注册失败: {e}"))?;
+        .map_err(|e| classify_http(e, "设备注册失败"))?;
     Ok(())
 }
 
@@ -822,14 +942,14 @@ fn pull_snapshots(
     auth: &str,
     self_id: &str,
     shared: &Shared,
-) -> Result<usize, String> {
+) -> Result<usize, SyncError> {
     let manifest: Manifest = agent
         .get(&format!("{base}/api/sync/manifest"))
         .set("Authorization", auth)
         .call()
-        .map_err(|e| format!("manifest 拉取失败: {e}"))?
+        .map_err(|e| classify_http(e, "manifest 拉取失败"))?
         .into_json()
-        .map_err(|e| format!("manifest 解析失败: {e}"))?;
+        .map_err(|e| SyncError::Other(format!("manifest 解析失败: {e}")))?;
 
     let sync_root = shared.sync_root();
     let mut count = 0usize;
@@ -852,24 +972,24 @@ fn pull_snapshots(
                 ))
                 .set("Authorization", auth)
                 .call()
-                .map_err(|e| format!("快照 {} 下载失败: {e}", f.name))?
+                .map_err(|e| classify_http(e, &format!("快照 {} 下载失败", f.name)))?
                 .into_reader();
             let mut bytes = Vec::new();
             use std::io::Read;
             reader
                 .read_to_end(&mut bytes)
-                .map_err(|e| format!("快照 {} 读取失败: {e}", f.name))?;
+                .map_err(|e| SyncError::Other(format!("快照 {} 读取失败: {e}", f.name)))?;
             // 完整性校验：不一致则丢弃（下轮重试）
             if !f.sha256.is_empty() && sha256_hex(&bytes) != f.sha256 {
                 continue;
             }
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("同步目录创建失败: {e}"))?;
+                    .map_err(|e| SyncError::Other(format!("同步目录创建失败: {e}")))?;
             }
             let tmp = dest.with_file_name(format!("{}.downloading", f.name));
             std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &dest))
-                .map_err(|e| format!("快照 {} 落盘失败: {e}", f.name))?;
+                .map_err(|e| SyncError::Other(format!("快照 {} 落盘失败: {e}", f.name)))?;
             count += 1;
         }
     }
@@ -882,7 +1002,7 @@ fn push_snapshots(
     auth: &str,
     self_id: &str,
     shared: &Shared,
-) -> Result<usize, String> {
+) -> Result<usize, SyncError> {
     let dir = shared.sync_root().join(self_id);
     let mut count = 0usize;
     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -894,7 +1014,7 @@ fn push_snapshots(
             continue;
         }
         let bytes = std::fs::read(entry.path())
-            .map_err(|e| format!("读取本机快照 {name} 失败: {e}"))?;
+            .map_err(|e| SyncError::Other(format!("读取本机快照 {name} 失败: {e}")))?;
         if bytes.is_empty() {
             continue;
         }
@@ -902,7 +1022,7 @@ fn push_snapshots(
             .put(&format!("{base}/api/sync/file/{self_id}/{name}"))
             .set("Authorization", auth)
             .send_bytes(&bytes)
-            .map_err(|e| format!("快照 {name} 上传失败: {e}"))?;
+            .map_err(|e| classify_http(e, &format!("快照 {name} 上传失败")))?;
         count += 1;
     }
     Ok(count)
@@ -943,9 +1063,83 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
+// ---- 请求失败的分类 ----
+
+/// 一轮同步可预期的两类失败，区别只在**本地怎么收场**。
+enum SyncError {
+    /// 登录态已经没了：401（口令被改过、令牌被清）或 403 `device_revoked`
+    /// （管理端把这台设备断开了）。清本地令牌、停自动同步、状态写 `revoked`，
+    /// 让用户重新登录 —— 令牌不会自己变回来，退避重试只是白耗。
+    AuthLost(String),
+    /// 网络、5xx、落盘、librime：按指数退避重试。
+    Other(String),
+}
+
+impl SyncError {
+    fn message(self) -> String {
+        match self {
+            SyncError::AuthLost(m) | SyncError::Other(m) => m,
+        }
+    }
+}
+
+/// 把 ureq 的失败分类。判定**靠响应体里的 `code`**，不靠文案：服务端只在
+/// 需要客户端分支处理时才填这个字段（目前只有 `device_revoked`）。
+///
+/// 401 一律算登录态丢失：服务端在「令牌不在库里」和「口令被改过」两种情况下
+/// 都回 401，两者对客户端的处置相同。
+fn classify_http(e: ureq::Error, what: &str) -> SyncError {
+    match e {
+        ureq::Error::Status(code, resp) => {
+            let body: serde_json::Value = resp.into_json().unwrap_or(serde_json::Value::Null);
+            let tag = body.get("code").and_then(|c| c.as_str()).unwrap_or("");
+            let text = body
+                .get("error")
+                .and_then(|c| c.as_str())
+                .unwrap_or(what)
+                .to_string();
+            classify_status(code, tag, &text, what)
+        }
+        ureq::Error::Transport(t) => SyncError::Other(format!("{what}: {t}")),
+    }
+}
+
+/// 状态码 + `code` 标签 → 处置方式（纯函数，便于单测覆盖三种分支）。
+fn classify_status(code: u16, tag: &str, text: &str, what: &str) -> SyncError {
+    if code == 401 {
+        SyncError::AuthLost(format!("登录已失效（{text}），请重新登录"))
+    } else if code == 403 && tag == "device_revoked" {
+        SyncError::AuthLost(text.to_string())
+    } else {
+        SyncError::Other(format!("{what}: HTTP {code} {text}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 服务端撤登录态的两种码都要落到「清令牌」这一路；其余按普通失败退避。
+    /// 判定靠 `code` 不靠文案 —— 改文案不该影响客户端行为。
+    #[test]
+    fn classify_status_splits_auth_lost_from_retryable() {
+        assert!(matches!(
+            classify_status(401, "", "令牌无效或已过期", "设备注册失败"),
+            SyncError::AuthLost(_)
+        ));
+        assert!(matches!(
+            classify_status(403, "device_revoked", "这台设备已被服务端断开", "设备注册失败"),
+            SyncError::AuthLost(_)
+        ));
+        // 非管理员的 403 不该清掉输入法的登录态：那说明账号没权限，不是设备被踢
+        assert!(matches!(
+            classify_status(403, "not_admin", "该账号不是管理员", "设备注册失败"),
+            SyncError::Other(_)
+        ));
+        // 5xx / 404 一律重试
+        assert!(matches!(classify_status(500, "", "内部错误", "上传"), SyncError::Other(_)));
+        assert!(matches!(classify_status(404, "", "设备未注册", "上传"), SyncError::Other(_)));
+    }
 
     #[test]
     fn installation_id_format() {
