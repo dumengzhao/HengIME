@@ -588,4 +588,47 @@ mod dispatch_tests {
         assert!(sync_login(&dir.join("nothing-here")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn upload_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "heng-dispatch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn dict_upload_rejects_unknown_extension() {
+        let user = upload_dir("ext");
+        // hello（base64）配一个 .txt 名字：扩展名不是细胞词库，必须在解码前拒绝
+        let err = dispatch(
+            "dict.upload",
+            &json!({ "name": "evil.txt", "data": "aGVsbG8=" }),
+            &user,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains(".scel"), "err={err}");
+        let _ = std::fs::remove_dir_all(&user);
+    }
+
+    #[test]
+    fn dict_upload_rejects_garbage_scel() {
+        let user = upload_dir("garbage");
+        // 扩展名对、内容不是 DCS 细胞词库：后端解析要报错，不能生成空词库
+        let err = dispatch(
+            "dict.upload",
+            &json!({ "name": "evil.scel", "data": "aGVsbG8gd29ybGQ=" }),
+            &user,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("细胞词库"), "err={err}");
+        let _ = std::fs::remove_dir_all(&user);
+    }
 }

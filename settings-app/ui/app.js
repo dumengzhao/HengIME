@@ -494,6 +494,29 @@ function pickAndImportDict() {
   input.onchange = async () => {
     const f = input.files && input.files[0];
     if (!f) { cleanup(); return; }
+    // 文件选择框的 accept 只是提示，用户仍可选「所有文件」：这里先挡一道，
+    // 别把任意文件传上去再等后端报错（大文件还要白传一遍）。
+    const lower = (f.name || "").toLowerCase();
+    const dot = lower.lastIndexOf(".");
+    const ext = dot >= 0 ? lower.slice(dot + 1) : "";
+    if (ext !== "scel" && ext !== "qcel") {
+      cleanup();
+      setToast("导入失败：只支持 .scel / .qcel 词库", true);
+      return;
+    }
+    // 搜狗细胞词库第 5–8 字节是 DCS 标记；先看 8 字节，格式不对直接拒绝。
+    // .qcel 的容器格式不同，交给后端解析，不在这里判 DCS。
+    if (ext === "scel") {
+      const head = new Uint8Array(await f.slice(0, 8).arrayBuffer());
+      const magic = head.length >= 8
+        ? String.fromCharCode(head[4], head[5], head[6], head[7])
+        : "";
+      if (magic !== "DCS") {
+        cleanup();
+        setToast("导入失败：不是搜狗细胞词库（缺少 DCS 头）", true);
+        return;
+      }
+    }
     showLoading("导入中…");
     try {
       const bytes = new Uint8Array(await f.arrayBuffer());
