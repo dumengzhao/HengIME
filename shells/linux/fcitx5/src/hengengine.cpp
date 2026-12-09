@@ -951,8 +951,39 @@ static std::string find_settings_helper() {
     return {};
 }
 
-// 返回 false = 找不到助手（调用方回落 Slint 设置窗）
-static bool launch_settings_helper(const char *page) {
+// 设置页打开方式（设置 → 服务 里切换）：window（默认）/ browser
+static std::string settings_open_mode() {
+    std::ifstream f(std::filesystem::path(HENG_USER_DIR) / ".heng" / "open_mode");
+    std::string s;
+    if (f) std::getline(f, s);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    s.erase(0, i);
+    return s == "browser" ? "browser" : "window";
+}
+
+// core 里的设置页 HTTP 服务（懒启动）：返回带 token 的地址，失败返回空串
+static std::string settings_page_url(const char *page) {
+    char *raw = page ? heng_settings_url(page) : heng_settings_url(nullptr);
+    if (!raw) return {};
+    std::string url(raw);
+    heng_free_string(raw);
+    return url;
+}
+
+// 已运行的助手收到 Reopen 时按这个文件重载新地址（端口/token 会变）
+static void write_settings_url(const std::string &url) {
+    std::error_code ec;
+    std::filesystem::create_directories(
+        std::filesystem::path(HENG_USER_DIR) / ".heng", ec);
+    std::ofstream f(std::filesystem::path(HENG_USER_DIR) / ".heng" / "settings.url",
+                    std::ios::trunc);
+    if (f) f << url;
+}
+
+// 返回 false = 找不到助手（调用方回落浏览器/Slint 设置窗）
+static bool launch_settings_helper(const char *page, const char *url = nullptr) {
     std::string exe = find_settings_helper();
     if (exe.empty()) return false;
     // 双 fork 脱钩：助手不能是 fcitx5 的直接子进程（fcitx5 重启会带走它）；
@@ -969,7 +1000,16 @@ static bool launch_settings_helper(const char *page) {
         ::unsetenv("WAYLAND_DISPLAY");
         ::setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
         ::setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 1);
-        if (page) {
+        if (url && url[0]) {
+            // 页面由输入法进程的 HTTP 服务提供，助手只当 WebView 壳
+            if (page) {
+                ::execl(exe.c_str(), exe.c_str(), "--user", HENG_USER_DIR,
+                        "--url", url, "--page", page, static_cast<char *>(nullptr));
+            } else {
+                ::execl(exe.c_str(), exe.c_str(), "--user", HENG_USER_DIR,
+                        "--url", url, static_cast<char *>(nullptr));
+            }
+        } else if (page) {
             ::execl(exe.c_str(), exe.c_str(), "--user", HENG_USER_DIR, "--shared",
                     HENG_SHARED_DIR, "--page", page, static_cast<char *>(nullptr));
         } else {
@@ -981,6 +1021,24 @@ static bool launch_settings_helper(const char *page) {
     int status = 0;
     ::waitpid(pid, &status, 0);
     return true;
+}
+
+// 打开设置：按「服务」页里的开关决定窗口还是浏览器；窗口起不来退回浏览器
+static void open_settings_page(const char *page) {
+    std::string url = settings_page_url(page);
+    if (url.empty()) {
+        // core 的设置服务没起来：退回助手自带页面，再退 Slint 设置窗
+        if (launch_settings_helper(page, nullptr)) return;
+        heng_settings_show(page && std::strcmp(page, "about") == 0 ? 8 : 0);
+        return;
+    }
+    if (settings_open_mode() == "browser") {
+        open_url(url.c_str());
+        return;
+    }
+    write_settings_url(url);
+    if (launch_settings_helper(page, url.c_str())) return;
+    open_url(url.c_str());
 }
 
 class HengEngine : public InputMethodEngineV2 {
@@ -1032,16 +1090,12 @@ private:
 
 HengEngine::HengEngine(Instance *instance)
     : instance_(instance),
-      settingsAction_([] {
-          if (!launch_settings_helper(nullptr)) heng_settings_show(0);
-      }),
+      settingsAction_([] { open_settings_page(nullptr); }),
       vkbdAction_([] { heng_vkbd_toggle(); }),
       emojiAction_([] { heng_emoji_show(); }),
       symbolsAction_([] { heng_symbols_show(); }),
       screenshotAction_([] { open_system_screenshot(); }),
-      aboutAction_([] {
-          if (!launch_settings_helper("about")) heng_settings_show(8);
-      }),
+      aboutAction_([] { open_settings_page("about"); }),
       updateAction_([] {
           open_url("https://github.com/dumengzhao/HengIME/releases");
       }) {
