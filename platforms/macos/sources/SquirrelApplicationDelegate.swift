@@ -13,6 +13,7 @@ import Sparkle
 import AppKit
 import InputMethodKit
 import UniformTypeIdentifiers
+import Carbon
 
 final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegate, UNUserNotificationCenterDelegate {
   static let rimeWikiURL = URL(string: "https://github.com/rime/home/wiki")!
@@ -68,6 +69,48 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     panel = SquirrelPanel(position: .zero)
     refreshStatusItem()
     addObservers()
+    installScreenshotHotKeys()
+  }
+
+  // MARK: - 全局截图快捷键
+  //
+  // 之前热键只在 core 的 heng_process_key 里判定，而输入法只有在「当前有文本输入
+  // 上下文、宿主把 keyDown 交给 IMK」时才收得到键 —— 桌面、Finder、菜单这类没有
+  // 输入框的地方按 Ctrl+Shift+A 根本到不了 core（表现就是「只有正在打字时才触发」）。
+  // 这里用 Carbon 注册系统级热键：由本进程直接吃掉（不会漏给宿主），再开截图窗。
+  private var shotHotKeys: [EventHotKeyRef] = []
+  private var shotHotKeyHandler: EventHandlerRef?
+
+  private func installScreenshotHotKeys() {
+    guard shotHotKeyHandler == nil else { return }
+    var spec = EventTypeSpec(
+      eventClass: OSType(kEventClassKeyboard),
+      eventKind: UInt32(kEventHotKeyPressed))
+    InstallEventHandler(
+      GetApplicationEventTarget(),
+      { _, _, _ in
+        DispatchQueue.main.async {
+          ScreenshotOverlay.shared.begin()
+        }
+        return noErr
+      },
+      1, &spec, nil, &shotHotKeyHandler)
+
+    // 与 core 的判定保持一致：Ctrl+Shift+A / Ctrl+Alt+A / Ctrl+Alt+Shift+A
+    let combos: [(UInt32, UInt32)] = [
+      (UInt32(kVK_ANSI_A), UInt32(controlKey | shiftKey)),
+      (UInt32(kVK_ANSI_A), UInt32(controlKey | optionKey)),
+      (UInt32(kVK_ANSI_A), UInt32(controlKey | optionKey | shiftKey)),
+    ]
+    for (i, combo) in combos.enumerated() {
+      var ref: EventHotKeyRef?
+      let id = EventHotKeyID(signature: OSType(0x48454E47), id: UInt32(i + 1)) // 'HENG'
+      if RegisterEventHotKey(combo.0, combo.1, id, GetApplicationEventTarget(), 0, &ref) == noErr,
+         let ref {
+        shotHotKeys.append(ref)
+      }
+    }
+    HengWindowRenderer.log("SHOT hotkeys registered=\(shotHotKeys.count)")
   }
 
   func applicationWillTerminate(_ notification: Notification) {
