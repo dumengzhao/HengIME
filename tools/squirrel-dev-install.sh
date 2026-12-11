@@ -240,6 +240,17 @@ if [ -f "$REPO_ROOT/runtime/rime-shared/rime_ice.schema.yaml" ]; then
     "$STAGING/Contents/SharedSupport/rime_ice.schema.yaml" && echo "  rime_ice.schema.yaml 已同步（来自 patches）"
 fi
 
+# 生僻字：41448 大字表（龘/鱻/𠀀…）在雾凇里默认是注释掉的，这里统一打开。
+# 装包后 staging 里的 dict 是 Xcode 从 data/plum 拷来的，可能还是上游原版，
+# 所以每次装都必须在这里补一刀；用户自己的覆盖文件（部署优先读它）也一起补。
+sh "$REPO_ROOT/tools/ci/enable_rare_dict.sh" \
+  "$STAGING/Contents/SharedSupport/rime_ice.dict.yaml" >/dev/null 2>&1 \
+  || echo "  ⚠️ 41448 未启用（staging 里的 rime_ice.dict.yaml 没找到那一行）"
+if [ -f "$HOME/Library/Rime-dev/rime_ice.dict.yaml" ]; then
+  sh "$REPO_ROOT/tools/ci/enable_rare_dict.sh" \
+    "$HOME/Library/Rime-dev/rime_ice.dict.yaml" soft >/dev/null 2>&1 || true
+fi
+
 P="$STAGING/Contents/Info.plist"
 plutil -convert xml1 "$P"
 /usr/bin/perl -pi -e "s/im\\.rime\\.inputmethod\\.Squirrel/$DEV_ID/g" "$P"

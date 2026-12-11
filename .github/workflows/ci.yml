@@ -215,6 +215,8 @@ jobs:
           cp patches/rime/rime-ice.schema.yaml ci-runtime/rime-shared/rime_ice.schema.yaml
           cp patches/rime/rime-weasel.yaml     ci-runtime/rime-shared/weasel.yaml
           cp config-center/shared/heng.yaml  ci-runtime/rime-shared/heng.yaml
+          # 生僻字：雾凇默认注释掉 41448 大字表，这里打开（同 tools/squirrel-dev-install.sh）
+          bash tools/ci/enable_rare_dict.sh ci-runtime/rime-shared/rime_ice.dict.yaml
 
           {
             echo "### rime-shared 内容"
@@ -623,6 +625,15 @@ jobs:
           Expand-Archive rime.zip -DestinationPath third_party/externals/data -Force
           if (-not (Test-Path third_party/externals/data/cn_dicts)) {
             throw "词库解压后未见 cn_dicts，资产结构与预期不符"
+          }
+          # 生僻字：打开 41448 大字表（cn_dicts.zip 不含包装文件时跳过）
+          $dict = "third_party/externals/data/rime_ice.dict.yaml"
+          if (Test-Path $dict) {
+            $lines = Get-Content $dict | ForEach-Object { $_ -replace '^  # - cn_dicts/41448', '  - cn_dicts/41448' }
+            [IO.File]::WriteAllLines((Resolve-Path $dict).Path, $lines, (New-Object System.Text.UTF8Encoding $false))
+            if (-not (Select-String -Path $dict -Pattern '^  - cn_dicts/41448' -Quiet)) {
+              Write-Host "警告：$dict 里没有 41448 那一行，生僻字未启用"
+            }
           }
 
       - name: 叠加本项目配置
@@ -1257,6 +1268,8 @@ jobs:
           cp rime-ice/*.yaml data/plum/ 2>/dev/null || true
           cp rime-ice/custom_phrase.txt data/plum/
           cp -R rime-ice/cn_dicts rime-ice/en_dicts rime-ice/lua rime-ice/opencc data/plum/
+          # 生僻字：把 41448 大字表打开（上游 full.zip 里是注释状态）
+          bash "$GITHUB_WORKSPACE/tools/ci/enable_rare_dict.sh" data/plum/rime_ice.dict.yaml
           # 雾凇的 default.yaml 列了 9 个方案，但 squirrel 的 Squirrel.app 里
           # 只随包带了 rime_ice 那套，其余 8 个（t9 + 7 个双拼）没有对应
           # schema 文件的话 librime 部署会以failure 收场。裁到只留 rime_ice。
