@@ -2,13 +2,13 @@
 
 > 本文描述系统的当前结构。功能范围与进度见 [FEATURES.md](FEATURES.md)，
 > 阶段安排见 [README.md](../README.md)。
-> 文中所有数字以代码为准，核对日期 2026-10-11。
+> 文中所有数字以代码为准，核对日期 2026-12-28。
 
 ---
 
 ## 1. 一句话
 
-一份 librime 引擎 + 桌面端的 Slint 自绘候选窗，收在 Rust 的 `heng-core` 里；
+一套双引擎输入核心（可选 C++ `librime` + 纯 Rust `heng-engine`，支持免重启热切换与纯 Rust 独立构建）+ 桌面端的 Slint 自绘候选窗，收在 Rust 的 `heng-core` 里；
 六端外壳只负责把宿主按键/触摸事件转成 core 调用——桌面外壳取 core 产出的帧缓冲
 上屏，移动外壳取候选快照填入宿主原生 UI 组件。
 
@@ -28,13 +28,21 @@ TSF / IMK / Fcitx5 / IMS / Custom Keyboard Extension / IME Kit
     │  heng_* C ABI（同进程直接函数调用）
     ▼
 heng-core（Rust，编译成 heng_core.dll / .so / .dylib）
-    ├─ engine/     librime FFI + 会话封装
-    ├─ ui.rs       Slint 自绘候选窗 + 九页设置窗
+    ├─ engine/     双后端引擎抽象（mod.rs）：
+    │              ├─ native.rs（始终编译）：纯 Rust `heng-engine`（.hdict v2 mmap + Viterbi + UserDb + 全拼/7种双拼 + 辅助翻译）
+    │              └─ rime_ffi.rs（可选 Cargo feature `librime`）：传统 librime C++ FFI，支持设置页免重启热切
+    ├─ ui/         Slint 自绘候选窗 + 九页设置窗（scene / 三端后端 / shot / settings_ui）
     ├─ settings.rs 配置读写（写 patch 文件）
+    ├─ settings_http.rs 进程内设置 HTTP 服务（127.0.0.1 随机端口 + token）
     ├─ sync.rs     用户词库同步（timer 线程 + 服务端客户端，无 feature 门控）
-    ├─ capi.rs     C ABI（66 个 heng_* 导出，abi_version=11）
+    ├─ capi.rs     C ABI（92 个 heng_* 导出，abi_version=11）
     └─ server.rs   本地 HTTP，仅诊断（127.0.0.1:9371）
 ```
+
+> **纯 Rust 裁剪与移动端零 C++ 依赖**：`heng-core` 的 Cargo features 为 `default = ["ui", "http", "librime"]`。
+> - 桌面端默认构建同时包含 `librime` 与纯 Rust `heng-engine`，可在「设置 → 服务 → 原生 Rust 引擎」中免重启热切换（首次切换自动导出并迁移 Rime 老用户词频）；
+> - 桌面纯 Rust 构建：`cargo build --release --no-default-features --features ui,http -p heng-core`（零 `librime` 动态库依赖）；
+> - 移动端纯 Rust 构建：`cargo build --release --no-default-features -p heng-core`（零 `librime` / `slint` / `axum` / `tokio`，C ABI 符号集合 100% 一致，可直接交叉编译至 Android / iOS / 鸿蒙）。
 
 **关键点：热路径上没有 IPC。** Windows 侧的 `WeaselServer.exe` 在自己进程内
 `LoadLibrary` 加载 `heng_core.dll` 并直接调用 `heng_*` —— TSF DLL 只做事件搬运，
@@ -83,7 +91,7 @@ Windows 8 起顶层窗口按 z 带分组，band 号大的整带压在号小的�
 内的候选窗，band 1 被面板盖住，band 2 正常显示。普通进程用
 `CreateWindowInBand` 建 2 带返回 `ACCESS_DENIED`，`SetWindowBand` 调用一律失败。
 
-候选窗与字母区因此优先按 2 带创建（`core/src/ui.rs` 的 `window_in_uia_band`），
+候选窗与字母区因此优先按 2 带创建（`core/src/ui/backend_win.rs` 的 `window_in_uia_band`），
 失败回退桌面带。2 带要求四个条件同时成立：
 
 | 条件 | 由谁满足 |
@@ -111,14 +119,16 @@ Windows 8 起顶层窗口按 z 带分组，band 号大的整带压在号小的�
 | `engine/mod.rs` | librime 绑定封装、会话管理、`redeploy()` |
 | `engine/rime_ffi.rs` | 手写 FFI 声明（对照 librime 1.17.0 的 `rime_api.h`） |
 | `global.rs` | 全局引擎 + 会话表 + 行为统一层（传播策略/app_options/开关记忆） |
-| `capi.rs` | C ABI，66 个 `heng_*` 导出，`abi_version = 11` |
-| `ui.rs` | 候选窗与设置窗的 Slint 场景、平台后端、事件分发 |
+| `capi.rs` | C ABI，92 个 `heng_*` 导出，`abi_version = 11` |
+| `ui/` | 候选窗与设置窗的 Slint 场景（`scene.rs`）、平台后端（`backend_{win,x11,mac}.rs`）、截图（`shot.rs`）、设置窗（`settings_ui.rs`）与事件分发 |
 | `settings.rs` | 读配置（config API v4）/ 写配置（直接改 patch 文件） |
+| `settings_http.rs` | 进程内设置页 HTTP 服务（127.0.0.1 随机端口 + 随机 token，复用 `heng-settings-core`） |
 | `sync.rs` | 用户词库同步：配置/状态、`installation_id` 接管、timer 线程、拉取-导出-上传编排 |
 | `server.rs` | 本地 HTTP，诊断用 |
 
 **ABI 是手写的**，没有 IDL 代码生成。改 ABI 时必须三处同步：
-`core/include/heng.h`、`core/src/capi.rs`、`patches/windows/heng.def`（控制 Windows 导出表）。
+`core/include/heng.h`、`core/src/capi.rs`、`patches/windows/heng.def`（控制 Windows 导出表），
+三者符号集合由单测 `capi::abi_consistency_tests::capi_header_and_def_symbols_match` 自动校验。
 导出数变了还要重建 `third_party/src/weasel/lib64/heng.lib`（导入库不跟随 dll 更新）。
 
 ### 3.1 UI 后端
@@ -614,8 +624,15 @@ Slint 窗口没有个人中心页，同步独立成页，页号是外壳契约�
 
 ```
 core/                heng-core：引擎 + 自绘 UI + ABI
-  include/heng.h     C ABI 头文件（外壳唯一定价面）
-  src/{engine,ui,settings,sync,capi,global,server}.rs
+  include/heng.h     C ABI 头文件（外壳唯一对接面）
+  src/{engine/,ui/,capi,global,settings,settings_http,sync,server,tools_data,meme}.rs
+crates/
+  heng-dict/         细胞词库与词库包
+  heng-settings-core/ 设置页配置读写与命令分发（settings-app 与 settings_http 共用）
+settings-app/        独立 HTML 设置助手（wry + 内嵌 HTML/JS）
+ocr/                 独立 ONNX OCR 推理动态库（tract-onnx，PP-OCRv4）
+platforms/
+  macos/             macOS 外壳（Squirrel 改造，源码直接入库）
 shells/
   linux/fcitx5/      Fcitx5 addon（唯一已建的 shells 子目录）
 tools/
@@ -626,7 +643,6 @@ tools/
   icons/
 patches/             按平台分组的外壳补丁与配置
   windows/           weasel 补丁 + heng.def + 编译配置
-  macos/             squirrel 补丁
   rime/              雾凇基础上叠加的 rime yaml
 config-center/       配置真源与分发
   shared/heng.yaml   行为统一层的配置
@@ -639,8 +655,8 @@ experiments/         slint-or-probe / slint-probe 实验
 docs/                文档
 ```
 
-**没有** `core/idl/`（ABI 手写）、`settings-web/`、`skins/`。
-设置界面从 HTTP+Web 改成了 Slint 原生窗口，Web 方案已废弃。
+**没有** `core/idl/`（ABI 手写）、`skins/`。
+设置界面采用「HTML 设置页优先（`settings-app` / 进程内 `settings_http`）、core 内置九页 Slint 窗口回落」（见 §5）。
 
 ---
 
@@ -649,7 +665,7 @@ docs/                文档
 | 端 | 宿主 | 外壳位置 | 候选窗 | 状态 |
 |---|---|---|---|---|
 | Windows | TSF | `third_party/src/weasel`（改动在 `patches/windows/`） | core 自绘（Win32 分层窗口） | 可用 |
-| Linux | Fcitx5 | `shells/linux/fcitx5`（310 行） | core 自绘（X11） | 可用 |
+| Linux | Fcitx5 | `shells/linux/fcitx5`（约 1,500 行） | core 自绘（X11） | 可用 |
 | macOS | IMK | `platforms/macos`（源码入库） | core 自绘（NSPanel 贴帧） | 可用 |
 | Android | IMS | 未建 | 原生 View | 未开始 |
 | iOS | Custom Keyboard Extension | 未建 | 原生 UIKit | 未开始 |
@@ -678,9 +694,9 @@ librime 的 `InstallationUpdate` 只认已存在的值）。进程内 timer 线�
 30 分钟一轮，顺序为：注册设备 → 拉取其他设备快照到 `sync/<other_id>/` →
 `sync_user_data_blocking()`（librime 内部完成导出、合并、deploy）→
 上传本机快照。**词条级合并由各端 librime 完成**，服务端按设备分槽存储，
-不解析快照内容。一轮同步全程持 `SESSION_GATE`，`heng_start_session` 持同一
-把锁，会话创建最多被推迟一轮；有活动会话时整轮推迟并写待合并标记，
-由引擎启动与会话计数归零两条路径补跑。
+不解析快照内容。`SESSION_GATE` 仅包住本地导出合并（`sync_user_data_blocking()`），
+网络注册、拉取、上传都在门闩之外执行，`heng_start_session` 不会被慢网或断网阻塞；
+有活动会话时整轮推迟并写待合并标记，由引擎启动与会话计数归零两条路径补跑。
 
 账号经 `heng-cli sync login <地址> <用户名>` 录入（密码走第三参数或 stdin；
 设置窗没有键盘输入通路），配置连 token 落 `<user_dir>/.heng/sync.yaml`。
@@ -696,8 +712,9 @@ librime 的 `InstallationUpdate` 只认已存在的值）。进程内 timer 线�
 | 环节 | 命令 |
 |---|---|
 | 构建 core | `cargo build -p heng-core --release` |
-| core 单测 | `cargo test -p heng-core --lib`（20 项） |
-| 同步服务端 | `cargo test -p heng-sync-server`（17 单测 + 4 集成） |
+| core 单测 | `cargo test -p heng-core --lib`（47 项，含 ABI 一致性校验） |
+| 移动端裁剪校验 | `cargo test -p heng-core --no-default-features --lib`（35 项） |
+| 同步服务端 | `cargo test -p heng-sync-server`（13 单测 + 6 集成） |
 | ABI 全链路 | `cargo run --release -p heng-cli -- abitest` |
 | 视觉验证 | `HENG_UI_DUMP=1 heng-cli settings <page>` 抓帧到 `%TEMP%/*.ppm` |
 | Windows 外壳 | `third_party/src/weasel/build-x64.bat`（正式）/ `build-x64-dev.bat`（dev） |
@@ -713,17 +730,19 @@ librime 的 `InstallationUpdate` 只认已存在的值）。进程内 timer 线�
 
 ## 9.1 GitHub Actions
 
-`.github/workflows/ci.yml` 六个 job，只由 `workflow_dispatch` 手动触发（Actions
-页面「Run workflow」，或 `POST /repos/dumengzhao/HengIME/actions/workflows/ci.yml/dispatches`
-带 `{"ref":"main"}`）。`push` 与 `pull_request` 不建运行：本地构建链覆盖同样的步骤，
-CI 的用途是换一台干净机器复验。
+`.github/workflows/ci.yml` 包含轻量检查与全量构建两类 job：
+- `push`（main）与 `pull_request` 自动运行 `quick-check`（Ubuntu）：跑 `heng-core` 单测（含 ABI 一致性）、
+  `--no-default-features` 移动端裁剪校验、其余 workspace crate 单测与 `clippy`。
+- 其余三平台全量构建与外壳打包 job 仍由 `workflow_dispatch` 手动触发（Actions 页面「Run workflow」，
+  或 `POST /repos/dumengzhao/HengIME/actions/workflows/ci.yml/dispatches` 带 `{"ref":"main"}`）。
 
 | job | runner | 内容 |
 |---|---|---|
+| `quick-check` | ubuntu-24.04 | push/PR 自动运行：单测、移动端裁剪校验、ABI 一致性、`clippy` |
 | `core` | ubuntu / windows / macos 三平台矩阵 | 编 core、跑单测、过 ABI 全链路 |
 | `shell-windows` | windows-2022 | 重放 weasel 补丁、装 boost 1.84、编 weasel 全链 |
 | `shell-linux` | ubuntu-24.04 | 编 fcitx5 addon |
-| `shell-macos` | macos-15 | 重放 squirrel 补丁、`xcodebuild` 编 Squirrel.app |
+| `shell-macos` | macos-26 | 直接用入库的 `platforms/macos` 跑 `xcodebuild` 编 Squirrel.app |
 
 **librime 的获取三条路**（`core/build.rs` 按target_os 分支）：Windows 与 macOS
 强制要求 `third_party/librime/dist/lib` 下有官方预编译产物，CI 从 librime release
@@ -791,21 +810,24 @@ sync-deps.bat   (msbuild 后)  补 WinSparkle.dll / rime.dll / data\
 **漏掉互斥锁会导致第二个 server 静默退出（code=-1）**，编译产物分别落在
 `output/` 与 `output-dev/`。
 
-改 ABI 的完整流程见 `.workbuddy/tools/rebuild_heng_lib.py` 的文档字符串。
+改 ABI 需同步更新 `core/src/capi.rs`、`core/include/heng.h`、`patches/windows/heng.def`
+（由 `capi::abi_consistency_tests` 自动校验），Windows 侧再以
+`lib /def:patches/windows/heng.def /machine:x64 /out:third_party/src/weasel/lib64/heng.lib` 重建导入库。
 weasel 侧改动的固化与验证流程见 [patches/README.md](../patches/README.md)。
 
 ---
 
 ## 10. 已知局限
 
-1. **UI 线程死亡不重建** —— `ensure_started()` 只在命令通道为空时 spawn，
-   线程崩溃后通道仍存在，候选窗永久失效。需要手动重启。
-2. **UI 线程 8ms 常驻轮询** —— 没有走事件驱动，是已知的 CPU 开销来源。
-3. **X11 全量 blit** —— 没做 DirtyRegion 局部刷新。
-4. **DPI 变化不即时重算** —— `ui_scale()` 的探测结果带 500ms 缓存，`HENG_UI_SCALE`
+1. **Windows / Linux 仍未接入 OS 原生多路事件唤醒** —— macOS 指针事件已改为直接唤醒 UI 线程
+   （空闲 250ms 兜底），但 Windows / Linux 的窗口事件仍需在窗口可见时以 16ms（高交互 8ms）泵取；
+   后续可接入 `MsgWaitForMultipleObjects` / X11 fd `poll`。
+2. **X11 尚未启用 MIT-SHM 共享内存传输** —— 已切到 `ReusedBuffer` + 脏行区间零拷贝 `put_image`，
+   大幅降低了局部重绘带宽，但全屏截图首帧仍经 X socket 传输，待 Linux 真机接入 MIT-SHM。
+3. **DPI 变化不即时重算** —— `ui_scale()` 的探测结果带 500ms 缓存，`HENG_UI_SCALE`
    在进程内只读一次；运行中改系统缩放或把窗口拖到另一屏，最多半秒后更新，未处理
    `WM_DPICHANGED`。无前台窗口的会话回落注册表 `AppliedDPI`（主屏缩放设置）。
-5. **窗口不可缩放** —— 设置窗固定 640×480（乘 DPI 缩放），无最小/最大尺寸约束。
-6. **`installation_id` 随用户目录重建而变** —— core 接管的可读 id 落在
+4. **窗口不可缩放** —— 设置窗固定 640×480（乘 DPI 缩放），无最小/最大尺寸约束。
+5. **`installation_id` 随用户目录重建而变** —— core 接管的可读 id 落在
    `installation.yaml`，同一目录内稳定；重装/迁移生成新 id，服务端视为新
    设备，旧槽位需在管理页面手动解绑。

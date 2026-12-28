@@ -18,18 +18,19 @@
 
 ```
 core（Rust，heng-core）             写一次 ×1
-├─ librime 封装与 FFI
+├─ 双核心引擎：纯 Rust `heng-engine`（全拼/7种双拼/.hdict v2 mmap/UserDb/中英/Emoji/OpenCC/计算器等）
+│             + 可选 `librime` feature（C++ 传统后端，支持设置页免重启热切；关闭后 100% 纯 Rust）
 ├─ 版本化 C ABI（include/heng.h，abi_version=11）
-├─ 内置自绘候选窗 + 八页设置窗口（Slint）
+├─ 内置自绘候选窗 + 九页设置窗口（Slint；桌面优先 HTML 设置页）
 ├─ 用户词库同步（sync.rs：服务端 + 账号，见 docs/SYNC-PLAN.md）
 ├─ 配置中心对接（config-center/shared/heng.yaml 为配置真源）
 └─ 本地 HTTP（诊断与外部工具用，127.0.0.1:9371，非输入链路）
-        ↕ 同进程 C ABI：五端外壳进程内直接加载 heng_core 动态库
+        ↕ 同进程 C ABI：六端外壳进程内直接加载 heng_core 动态库
         （Windows 的 WeaselServer.exe 同样进程内加载 heng_core.dll，无 IPC）
 六端外壳                            每端一次 ×6
 （只做：按键转发 + 会话管理 + 输入位置上报；移动端另含键盘 UI）
         ↕
-librime + 词库（雾凇拼音）           现成 ×0
+词库资产（雾凇拼音 + 用户行业词库包）
 ```
 
 ## 六端外壳
@@ -51,9 +52,9 @@ librime + 词库（雾凇拼音）           现成 ×0
 
 | 模块 | 职责 |
 |---|---|
-| `engine/` | librime FFI 绑定与会话封装（组词、候选、上屏、开关状态） |
+| `engine/` | 双后端输入核心：纯 Rust `heng-engine`（`crates/heng-engine`，支持全拼 + 7 种雾凇双拼、用户词库包、Rime 用户词库自动迁移与免重启热切）+ 可选 `librime` feature FFI 后端 |
 | `capi.rs` | 版本化 C ABI（`heng.h`，abi_version=11），各端外壳唯一的对接面 |
-| `ui.rs` | 内置自绘候选窗：Slint 软渲染产出预乘 ARGB 帧，平台后端只负责搬帧与指针事件（Linux=X11，Windows=Win32 分层窗口，macOS=NSPanel 贴帧）；另含**八页设置窗口**（无边框 Slint 窗口，托盘菜单 `heng_settings_show` 唤起） |
+| `ui/` | 内置自绘候选窗：Slint 软渲染产出预乘 ARGB 帧，平台后端只负责搬帧与指针事件（Linux=X11，Windows=Win32 分层窗口，macOS=NSPanel 贴帧）；另含**九页设置窗口**（Slint 回落，托盘菜单 `heng_settings_show` 唤起） |
 | `settings.rs` | 设置数据层：config API v4 读 staging 生效值；写直接改 `*.custom.yaml` patch（不碰上游 YAML） |
 | `sync.rs` | 用户词库同步：`installation_id` 接管、timer 线程、拉取-导出-上传编排；账号经 `heng-cli sync login` 录入 |
 | `server.rs` | 本地 HTTP 服务（诊断与 heng-cli serve 用，127.0.0.1:9371，不在输入链路上） |
@@ -109,7 +110,7 @@ HengIME/
 | M5 | Windows 收尾：样式配置化、app_options、配置中心对接 | 已完成 |
 | M-P1 | core 内置自绘候选窗（Linux + Windows），替代各端自带候选 UI | 已完成 |
 | M7 | Linux 外壳：fcitx5 addon | 可用 |
-| M2 | 设置界面：core 内置八页 Slint 设置窗（Web 方案已废弃） | 已上线，进程级动作待验证 |
+| M2 | 设置界面：HTML 设置页优先（`settings-app` / 进程内 `settings_http`）+ core 内置九页 Slint 回落 | 已上线 |
 | M6 | macOS 外壳：Squirrel 改造，NSPanel 贴帧 + 自绘候选窗 | 可用 |
 | M3 | 词库与数据同步（账号 + 服务端方案）：core sync + heng-sync-server + CLI + 设置页 | core/服务端/测试已完成，移动端接入待各端外壳 |
 | M-P3 | Android 外壳：aarch64 交叉编译 + JNI + IMS 骨架 + 原生键盘 | 未开始 |

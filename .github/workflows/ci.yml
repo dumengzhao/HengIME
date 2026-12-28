@@ -1,13 +1,14 @@
 name: CI
 
-# 只手动触发（workflow_dispatch）。push 与 pull_request 都不建运行：
-# 本地构建链已经覆盖同样的步骤，CI 的价值在于「换一台干净机器复验」，
-# 那是有需要时主动跑一次的事，不必每次推送都占队列。
-# 手动触发：Actions 页面「Run workflow」，或
+# push / pull_request 只跑轻量 Linux 检查（quick-check：单测、移动端裁剪构建、ABI 一致性、clippy），
+# 不占用 Windows/macOS 完整构建队列；三端全量构建与外壳打包由 workflow_dispatch 手动触发：
 #   curl -X POST -H "Authorization: Bearer <token>" \
 #     https://api.github.com/repos/dumengzhao/HengIME/actions/workflows/ci.yml/dispatches \
 #     -d '{"ref":"main"}'
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -28,11 +29,52 @@ concurrency:
 # 对应关系见 third_party/librime/version-info.txt。
 
 jobs:
+  # 轻量检查（每次 push / PR / 手动触发都会跑）：
+  # 覆盖 core 单测（含 C ABI 三处符号一致性）、移动端 --no-default-features 裁剪、
+  # 词库/设置/同步服务端测试以及 clippy。
+  quick-check:
+    name: quick-check (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装系统依赖（librime-dev / fontconfig）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librime-dev pkg-config libfontconfig1-dev
+
+      - name: 安装 Rust toolchain（含 clippy）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: 纯 Rust 引擎单测（heng-engine）
+        run: cargo test -p heng-engine
+
+      - name: 核心单测与 ABI 一致性（双引擎默认配置）
+        run: cargo test -p heng-core --lib
+
+      - name: 移动端裁剪构建与单测（--no-default-features，零 librime/Slint/HTTP）
+        run: cargo test -p heng-core --no-default-features --lib
+
+      - name: 桌面端纯 Rust 构建与单测（--no-default-features --features ui,http）
+        run: cargo test -p heng-core --no-default-features --features ui,http --lib
+
+      - name: 其余 workspace crate 测试与 CLI 检查
+        run: |
+          cargo test -p heng-dict -p heng-settings-core -p heng-sync-server
+          cargo check -p heng-cli
+          cargo check -p heng-cli --no-default-features
+
+      - name: clippy 静态检查
+        run: cargo clippy -p heng-engine -p heng-core -p heng-dict -p heng-settings-core -p heng-sync-server --tests
+
   # 三平台共用：编 core、跑单测、过 ABI 全链路。
   # 各job 唯一的差别是「librime 从哪来」——core 的 build.rs 按 target_os 分三条路：
   #   Windows/macOS 强制要求 third_party/librime/dist/lib 里有官方预编译产物；
   #   Linux 有本地产物就用，没有则链发行版包 librime-dev。
   core:
+    if: github.event_name == 'workflow_dispatch'
     name: core (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     # Windows runner 上 run 的默认 shell 是 pwsh，而这个 job 的步骤统一用 bash 语法
@@ -274,6 +316,7 @@ jobs:
 
   # Windows 外壳：weasel改造。链条最长——补丁重放 + boost + MSBuild + 导入库重建。
   shell-windows:
+    if: github.event_name == 'workflow_dispatch'
     name: 外壳 Windows (weasel)
     runs-on: windows-2022
     steps:
@@ -1029,6 +1072,7 @@ jobs:
 
   # Linux 外壳：自研 fcitx5 addon，源码已入库，无需补丁重放。
   shell-linux:
+    if: github.event_name == 'workflow_dispatch'
     name: 外壳 Linux (fcitx5)
     runs-on: ubuntu-24.04
     steps:
@@ -1083,6 +1127,7 @@ jobs:
 
   # macOS 外壳：squirrel 改造。改动固化在 patches/macos/squirrel-heng.patch。
   shell-macos:
+    if: github.event_name == 'workflow_dispatch'
     name: 外壳 macOS (squirrel)
     # macos-26 而不是 macos-15：上游 squirrel 的 SquirrelPanel.swift 用了
     # NSGlassEffectView（macOS 26 新增），虽有 #available(macOS 26.0, *) 保护，
