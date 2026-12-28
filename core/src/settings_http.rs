@@ -5,6 +5,7 @@
 //! - 所有命令走 heng-settings-core 的 dispatch，和窗口里完全同一套逻辑；
 //! - 每个请求 catch_unwind：设置代码 panic 不能把输入法带走。
 
+use crate::LockExt;
 use std::ffi::CStr;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -28,7 +29,7 @@ fn slot() -> &'static Mutex<Option<Server>> {
 
 /// 懒启动：第一次调用时 bind，之后一直复用。
 pub fn ensure() -> Option<(u16, String)> {
-    let mut g = slot().lock().ok()?;
+    let mut g = slot().lock_unpoisoned();
     if let Some(s) = g.as_ref() {
         return Some((s.port, s.token.clone()));
     }

@@ -9,14 +9,35 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub type Bool = c_int;
-pub const TRUE: Bool = 1;
-pub const FALSE: Bool = 0;
-
 /// C: `typedef uintptr_t RimeSessionId;`，0 表示无效会话
 pub type RimeSessionId = usize;
 
-pub type RimeNotificationHandler = Option<
+/// 配置句柄（librime 与纯 Rust 原生后端共用同一 ABI 结构）
+#[repr(C)]
+pub struct RimeConfig {
+    pub ptr: *mut c_void,
+}
+
+/// 配置 map 迭代器（librime 与纯 Rust 原生后端共用同一 ABI 结构）
+#[repr(C)]
+pub struct RimeConfigIterator {
+    pub list: *mut c_void,
+    pub map: *mut c_void,
+    pub index: c_int,
+    pub key: *const c_char,
+    pub path: *const c_char,
+}
+
+#[cfg(feature = "librime")]
+mod ffi {
+    use super::{RimeConfig, RimeConfigIterator, RimeSessionId};
+    use std::os::raw::{c_char, c_int, c_void};
+
+    pub type Bool = c_int;
+    pub const TRUE: Bool = 1;
+    pub const FALSE: Bool = 0;
+
+    pub type RimeNotificationHandler = Option<
     unsafe extern "C" fn(
         context_object: *mut c_void,
         session_id: RimeSessionId,
@@ -112,11 +133,6 @@ pub struct RimeSchemaList {
 }
 
 #[repr(C)]
-pub struct RimeConfig {
-    pub ptr: *mut c_void,
-}
-
-#[repr(C)]
 pub struct RimeCustomApi {
     pub data_size: c_int,
 }
@@ -128,15 +144,6 @@ pub struct RimeModule {
     pub initialize: Option<unsafe extern "C" fn()>,
     pub finalize: Option<unsafe extern "C" fn()>,
     pub get_api: Option<unsafe extern "C" fn() -> *mut RimeCustomApi>,
-}
-
-#[repr(C)]
-pub struct RimeConfigIterator {
-    pub list: *mut c_void,
-    pub map: *mut c_void,
-    pub index: c_int,
-    pub key: *const c_char,
-    pub path: *const c_char,
 }
 
 /// rime_api.h: `RimeCandidateListIterator`（候选列表遍历器）
@@ -481,3 +488,7 @@ impl RimeStatus {
             (std::mem::size_of::<Self>() - std::mem::size_of::<c_int>()) as c_int;
     }
 }
+}
+
+#[cfg(feature = "librime")]
+pub use ffi::*;

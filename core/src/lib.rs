@@ -46,5 +46,45 @@ pub mod ui;
 pub mod server;
 
 pub use engine::{
-    Candidate, ContextSnapshot, Engine, EngineConfig, EngineError, Session, StatusSnapshot,
+    Candidate, ContextSnapshot, Engine, EngineBackend, EngineConfig, EngineError, Session,
+    StatusSnapshot,
 };
+
+/// 容忍中毒的加锁。
+///
+/// core 跑在宿主输入法进程里，C ABI 入口由 `ffi_guard!` 拦截 panic —— 进程不死，
+/// 但 panic 时持有的 `Mutex` 会被标记为中毒。若此后一律 `lock().unwrap()`，
+/// 每次调用都会在同一把锁上再 panic、再被拦截，输入法表现为「永久打不了字」，
+/// 只能重启宿主进程。
+///
+/// 这里统一取回中毒锁里的数据继续用：core 的锁要么是 `Mutex<()>` 操作锁
+/// （无数据可坏），要么保护的是会话表、缓存、配置快照这类「中间态也比停摆好」
+/// 的数据。core 内一律用 `lock_unpoisoned()`，不要再写 `lock().unwrap()`。
+pub(crate) trait LockExt<T: ?Sized> {
+    fn lock_unpoisoned(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> LockExt<T> for std::sync::Mutex<T> {
+    #[inline]
+    fn lock_unpoisoned(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::LockExt;
+    use std::sync::Mutex;
+
+    #[test]
+    fn poisoned_mutex_stays_usable() {
+        let m = Mutex::new(1);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = m.lock().unwrap();
+            panic!("poison it");
+        }));
+        assert!(m.is_poisoned());
+        *m.lock_unpoisoned() += 1;
+        assert_eq!(*m.lock_unpoisoned(), 2);
+    }
+}

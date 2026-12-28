@@ -8,6 +8,7 @@
 //!
 //! M0 约束：每进程一个引擎；`heng_destroy` 之后的 librime 调用属未定义行为。
 
+use crate::LockExt;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -34,11 +35,11 @@ static LAST_ERROR: Mutex<Option<CString>> = Mutex::new(None);
 
 pub(crate) fn set_err<E: std::fmt::Display>(e: E) {
     let text = e.to_string();
-    *LAST_ERROR.lock().unwrap() = Some(CString::new(text).unwrap_or_default());
+    *LAST_ERROR.lock_unpoisoned() = Some(CString::new(text).unwrap_or_default());
 }
 
 fn clear_err() {
-    *LAST_ERROR.lock().unwrap() = None;
+    *LAST_ERROR.lock_unpoisoned() = None;
 }
 
 /// 拦截 panic 的 FFI 守卫。`fallback` 在 panic 时作为返回值。
@@ -378,8 +379,8 @@ pub(crate) fn shot_text_start() -> HengSession {
 /// app_id 只用于登记与按应用选项，不会碰宿主应用的输入状态。
 pub(crate) fn aux_text_start(app: &str) -> HengSession {
     let Ok(engine) = engine() else { return 0 };
-    let _gate = crate::sync::SESSION_GATE.lock().unwrap();
-    let _op = crate::global::OP_LOCK.lock().unwrap();
+    let _gate = crate::sync::SESSION_GATE.lock_unpoisoned();
+    let _op = crate::global::OP_LOCK.lock_unpoisoned();
     let Ok(session) = engine.create_session() else {
         return 0;
     };
@@ -396,14 +397,14 @@ pub(crate) fn shot_text_end(session: HengSession) {
         return;
     }
     let Ok(engine) = engine() else { return };
-    let _op = crate::global::OP_LOCK.lock().unwrap();
+    let _op = crate::global::OP_LOCK.lock_unpoisoned();
     SESSIONS.remove(engine, session);
 }
 
 /// 打开会话。app_id 仅用于登记（M0 不做按应用配置），成功返回会话句柄，0 失败。
 ///
-/// v11：全程持 `sync::SESSION_GATE`。librime 的 sync 会 `CleanupAllSessions`
-/// 摧毁全部会话，会话创建与一轮 sync 互斥 → 最多等一轮 sync（秒级），
+/// v11：持 `sync::SESSION_GATE`。librime 的 sync 会 `CleanupAllSessions`
+/// 摧毁全部会话，会话创建与本地导出合并互斥（网络拉取与上传在门闩外执行），
 /// 不会出现「会话被摧毁但外壳仍持旧句柄」（docs/SYNC-PLAN.md §6）。
 #[no_mangle]
 pub extern "C" fn heng_start_session(app_id: *const c_char) -> HengSession {
@@ -417,7 +418,7 @@ pub extern "C" fn heng_start_session(app_id: *const c_char) -> HengSession {
                 return 0;
             }
         };
-        let _gate = crate::sync::SESSION_GATE.lock().unwrap();
+        let _gate = crate::sync::SESSION_GATE.lock_unpoisoned();
         match engine.create_session() {
             Ok(session) => {
                 // into_raw 消费 Session 但不触发 Drop 销毁，librime 会话交注册表接管
@@ -425,7 +426,7 @@ pub extern "C" fn heng_start_session(app_id: *const c_char) -> HengSession {
                 let handle = SESSIONS.insert(rime_id, app.filter(|s| !s.is_empty()));
                 // v6：新会话应用初始状态（持久化选项 → app_options）
                 let owner = SESSIONS.owner(handle);
-                let _guard = crate::global::OP_LOCK.lock().unwrap();
+                let _guard = crate::global::OP_LOCK.lock_unpoisoned();
                 crate::global::apply_session_initial_state(engine, rime_id, owner.as_deref());
                 handle
             }
@@ -507,7 +508,7 @@ pub extern "C" fn heng_process_key(session: HengSession, keysym: c_int, mask: c_
         if screenshot_hotkey(session, keysym, mask) {
             return HENG_TRUE;
         }
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.process_key(rime_id, keysym, mask) {
             Ok(handled) => handled as c_int,
             Err(e) => {
@@ -543,7 +544,7 @@ pub extern "C" fn heng_simulate_key_sequence(
             Some(s) => s,
             None => return HENG_FALSE,
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.simulate_key_sequence(rime_id, &seq) {
             Ok(handled) => handled as c_int,
             Err(e) => {
@@ -572,7 +573,7 @@ pub extern "C" fn heng_get_context(session: HengSession, out: *mut HengContext) 
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.get_context(rime_id) {
             Ok(snapshot) => fill_context(out, snapshot),
             Err(e) => {
@@ -602,7 +603,7 @@ pub extern "C" fn heng_commit_text(session: HengSession, out: *mut *mut c_char) 
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.get_commit(rime_id) {
             Ok(text) if !text.is_empty() => match CString::new(text) {
                 Ok(c) => {
@@ -664,7 +665,7 @@ pub extern "C" fn heng_select_candidate_on_current_page(session: HengSession, in
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         if let Some(r) = handle_synthetic_candidate(engine, rime_id, index as usize) {
             return r;
         }
@@ -699,7 +700,7 @@ pub extern "C" fn heng_highlight_candidate_on_current_page(
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.highlight_candidate_on_current_page(rime_id, index as usize) {
             Ok(done) => done as c_int,
             Err(e) => {
@@ -728,7 +729,7 @@ pub extern "C" fn heng_change_page(session: HengSession, backward: c_int) -> c_i
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.change_page(rime_id, backward != 0) {
             Ok(done) => done as c_int,
             Err(e) => {
@@ -769,7 +770,7 @@ pub extern "C" fn heng_clear(session: HengSession) {
         }
         if let Ok(engine) = engine() {
             if let Some(rime_id) = SESSIONS.rime_id(session) {
-                let _guard = crate::global::OP_LOCK.lock().unwrap();
+                let _guard = crate::global::OP_LOCK.lock_unpoisoned();
                 let _ = engine.clear_composition(rime_id);
             }
         }
@@ -794,7 +795,7 @@ pub extern "C" fn heng_commit_composition(session: HengSession) -> c_int {
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.commit_composition(rime_id) {
             Ok(done) => done as c_int,
             Err(e) => {
@@ -830,7 +831,7 @@ pub extern "C" fn heng_set_option(
         let Some(name) = (unsafe { cstr_to_string(option) }) else {
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.set_option(rime_id, &name, value != 0) {
             Ok(()) => {
                 // v6：按策略广播到其它会话 + 名单内选项持久化（跨重启记忆）
@@ -867,7 +868,7 @@ pub extern "C" fn heng_get_option(session: HengSession, option: *const c_char) -
         let Some(name) = (unsafe { cstr_to_string(option) }) else {
             return -1;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.get_option(rime_id, &name) {
             Ok(v) => v as c_int,
             Err(e) => {
@@ -923,7 +924,7 @@ pub extern "C" fn heng_get_status(session: HengSession, out: *mut HengStatus) ->
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.get_status(rime_id) {
             Ok(st) => unsafe {
                 (*out) = HengStatus::zeroed();
@@ -1020,7 +1021,7 @@ pub extern "C" fn heng_process_key_ex(
         if screenshot_hotkey(session, keysym, mask) {
             return HENG_TRUE;
         }
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         // 0. Caps Lock 开启时字母一律大写直出：不进组字流程，也就不会弹候选窗。
         //    锁定位沿用 librime/X 的 LockMask(1<<1)，外壳把 CapsLock 状态并入 mask。
         //    大写锁定期间 Shift 不改变大小写（中英切换也由外壳禁用），故只让
@@ -1202,10 +1203,7 @@ static KEY_HANDLER: std::sync::Mutex<Option<(KeyHandler, usize)>> = std::sync::M
 /// Windows 侧软键盘按键走系统输入队列（见 ui.rs 的 send_key），不经这条回调。
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn shell_handle_key(session: u64, keysym: i32, mask: i32) -> bool {
-    let cb = match KEY_HANDLER.lock() {
-        Ok(g) => *g,
-        Err(_) => None,
-    };
+    let cb = *KEY_HANDLER.lock_unpoisoned();
     match cb {
         Some((f, ctx)) => {
             f(ctx as *mut core::ffi::c_void, session, keysym, mask);
@@ -1218,9 +1216,7 @@ pub(crate) fn shell_handle_key(session: u64, keysym: i32, mask: i32) -> bool {
 /// 注册软键盘按键回调（v15）。传 NULL 注销，退回 core 内部直接注入。
 #[no_mangle]
 pub extern "C" fn heng_set_key_handler(cb: Option<KeyHandler>, ctx: *mut core::ffi::c_void) {
-    if let Ok(mut g) = KEY_HANDLER.lock() {
-        *g = cb.map(|f| (f, ctx as usize));
-    }
+    *KEY_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
 }
 
 /// 截图完成回调（v16）：core 已裁剪并编码好 PNG（临时文件），外壳负责落盘/剪贴板。
@@ -1231,10 +1227,7 @@ static SHOT_HANDLER: std::sync::Mutex<Option<(ShotHandler, usize)>> =
     std::sync::Mutex::new(None);
 
 pub(crate) fn fire_shot_done(path: &str, action: c_int) {
-    let cb = match SHOT_HANDLER.lock() {
-        Ok(g) => *g,
-        Err(_) => None,
-    };
+    let cb = *SHOT_HANDLER.lock_unpoisoned();
     if let Some((f, ctx)) = cb {
         if let Ok(c) = CString::new(path) {
             f(ctx as *mut core::ffi::c_void, c.as_ptr(), action);
@@ -1245,9 +1238,7 @@ pub(crate) fn fire_shot_done(path: &str, action: c_int) {
 /// 注册截图完成回调（v16）。传 NULL 注销。
 #[no_mangle]
 pub extern "C" fn heng_set_shot_handler(cb: Option<ShotHandler>, ctx: *mut core::ffi::c_void) {
-    if let Ok(mut g) = SHOT_HANDLER.lock() {
-        *g = cb.map(|f| (f, ctx as usize));
-    }
+    *SHOT_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
 }
 
 /// 打开截图选区覆盖窗（v16）。参数 = 冻结的全屏 PNG 路径（外壳用 portal 抓取）。
@@ -1356,10 +1347,7 @@ static TEXT_HANDLER: std::sync::Mutex<Option<(TextHandler, usize)>> =
     std::sync::Mutex::new(None);
 
 pub(crate) fn fire_ocr_request(path: &str) {
-    let cb = match OCR_HANDLER.lock() {
-        Ok(g) => *g,
-        Err(_) => None,
-    };
+    let cb = *OCR_HANDLER.lock_unpoisoned();
     if let Some((f, ctx)) = cb {
         if let Ok(c) = CString::new(path) {
             f(ctx as *mut core::ffi::c_void, c.as_ptr());
@@ -1368,10 +1356,7 @@ pub(crate) fn fire_ocr_request(path: &str) {
 }
 
 pub(crate) fn fire_copy_text(text: &str) {
-    let cb = match TEXT_HANDLER.lock() {
-        Ok(g) => *g,
-        Err(_) => None,
-    };
+    let cb = *TEXT_HANDLER.lock_unpoisoned();
     if let Some((f, ctx)) = cb {
         if let Ok(c) = CString::new(text) {
             f(ctx as *mut core::ffi::c_void, 20, c.as_ptr());
@@ -1381,10 +1366,7 @@ pub(crate) fn fire_copy_text(text: &str) {
 
 /// 图片复制（action 21）：参数 = 本地图片文件路径，外壳按扩展名选 MIME。
 pub(crate) fn fire_copy_image(path: &str) {
-    let cb = match TEXT_HANDLER.lock() {
-        Ok(g) => *g,
-        Err(_) => None,
-    };
+    let cb = *TEXT_HANDLER.lock_unpoisoned();
     if let Some((f, ctx)) = cb {
         if let Ok(c) = CString::new(path) {
             f(ctx as *mut core::ffi::c_void, 21, c.as_ptr());
@@ -1395,17 +1377,13 @@ pub(crate) fn fire_copy_image(path: &str) {
 /// 注册取字请求回调（v16）。传 NULL 注销。
 #[no_mangle]
 pub extern "C" fn heng_set_ocr_handler(cb: Option<OcrHandler>, ctx: *mut core::ffi::c_void) {
-    if let Ok(mut g) = OCR_HANDLER.lock() {
-        *g = cb.map(|f| (f, ctx as usize));
-    }
+    *OCR_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
 }
 
 /// 注册文本动作回调（v16）：action 20 = 复制文本。
 #[no_mangle]
 pub extern "C" fn heng_set_text_handler(cb: Option<TextHandler>, ctx: *mut core::ffi::c_void) {
-    if let Ok(mut g) = TEXT_HANDLER.lock() {
-        *g = cb.map(|f| (f, ctx as usize));
-    }
+    *TEXT_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
 }
 
 /// 取字结果回填（v16，外壳 → core）：json 或 err 二选一，另一个传 NULL。
@@ -1661,7 +1639,7 @@ pub extern "C" fn heng_set_service_handler(
     ctx: *mut core::ffi::c_void,
 ) -> c_int {
     ffi_guard!(HENG_FALSE, {
-        *crate::ui::SERVICE_HANDLER.lock().unwrap() = cb.map(|f| (f, ctx as usize));
+        *crate::ui::SERVICE_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
         HENG_TRUE
     })
 }
@@ -1782,7 +1760,7 @@ pub extern "C" fn heng_ui_nav_key(session: HengSession, keysym: c_int, mask: c_i
         let Some(rime_id) = SESSIONS.rime_id(session) else {
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         // keyup 不消费：否则一次按键 = keydown+keyup 两次导航（跳两格）
         if mask & (1 << 30) != 0 {
             return HENG_FALSE;
@@ -1818,7 +1796,7 @@ pub extern "C" fn heng_ui_click_candidate(session: HengSession, index: c_int) ->
         let Some(rime_id) = SESSIONS.rime_id(session) else {
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         if let Some(r) = handle_synthetic_candidate(engine, rime_id, index as usize) {
             return r;
         }
@@ -1882,7 +1860,7 @@ pub extern "C" fn heng_set_commit_handler(
     ctx: *mut core::ffi::c_void,
 ) -> c_int {
     ffi_guard!(HENG_FALSE, {
-        *crate::ui::COMMIT_HANDLER.lock().unwrap() = cb.map(|f| (f, ctx as usize));
+        *crate::ui::COMMIT_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
         HENG_TRUE
     })
 }
@@ -1899,7 +1877,7 @@ pub extern "C" fn heng_take_ui_commit(session: HengSession, out: *mut *mut c_cha
             return HENG_FALSE;
         }
         unsafe { *out = ptr::null_mut() };
-        let mut pend = crate::ui::PENDING_UI_COMMITS.lock().unwrap();
+        let mut pend = crate::ui::PENDING_UI_COMMITS.lock_unpoisoned();
         // 先按会话找；找不到就退到队首（最老的一条）。软键盘点击时 core 只能
         // 猜投递目标，猜错会让文本躺在别的会话名下，退队首才能保证取用方
         // （前台外壳）把它插进当前焦点文档，而不是留下一条永远取不走的记录。
@@ -1944,7 +1922,7 @@ pub extern "C" fn heng_config_open(config_id: *const c_char) -> *mut c_void {
         let Some(id) = (unsafe { cstr_to_string(config_id) }) else {
             return ptr::null_mut();
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine().unwrap().config_open(&id) {
             Ok(config) => config.ptr,
             Err(e) => {
@@ -1963,7 +1941,7 @@ pub extern "C" fn heng_config_close(config: *mut c_void) {
             return;
         }
         if let Ok(engine) = engine() {
-            let _guard = crate::global::OP_LOCK.lock().unwrap();
+            let _guard = crate::global::OP_LOCK.lock_unpoisoned();
             let mut cfg = crate::engine::RimeConfig { ptr: config };
             engine.config_close(&mut cfg);
         }
@@ -1991,7 +1969,7 @@ pub extern "C" fn heng_config_get_string(
         let Some(k) = (unsafe { cstr_to_string(key) }) else {
             return 0;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         let cfg = crate::engine::RimeConfig { ptr: config };
         let mut tmp = vec![0u8; buf_len as usize];
         match engine.config_get_string(&cfg, &k, &mut tmp) {
@@ -2026,7 +2004,7 @@ pub extern "C" fn heng_config_get_int(
         let Some(k) = (unsafe { cstr_to_string(key) }) else {
             return 0;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         let cfg = crate::engine::RimeConfig { ptr: config };
         match engine.config_get_int(&cfg, &k) {
             Some(v) => unsafe {
@@ -2055,7 +2033,7 @@ pub extern "C" fn heng_config_get_bool(
         let Some(k) = (unsafe { cstr_to_string(key) }) else {
             return 0;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         let cfg = crate::engine::RimeConfig { ptr: config };
         match engine.config_get_bool(&cfg, &k) {
             Some(v) => unsafe {
@@ -2084,7 +2062,7 @@ pub extern "C" fn heng_config_begin_map(
         let Some(k) = (unsafe { cstr_to_string(key) }) else {
             return 0;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         let cfg = crate::engine::RimeConfig { ptr: config };
         let rime_iter = iter as *mut crate::engine::RimeConfigIterator;
         unsafe { engine.config_begin_map(&cfg, &k, rime_iter) as c_int }
@@ -2101,7 +2079,7 @@ pub extern "C" fn heng_config_next(iter: *mut HengConfigIterator) -> c_int {
         let Ok(engine) = engine() else {
             return 0;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         let rime_iter = iter as *mut crate::engine::RimeConfigIterator;
         unsafe { engine.config_next(rime_iter) as c_int }
     })
@@ -2115,7 +2093,7 @@ pub extern "C" fn heng_config_end(iter: *mut HengConfigIterator) {
             return;
         }
         if let Ok(engine) = engine() {
-            let _guard = crate::global::OP_LOCK.lock().unwrap();
+            let _guard = crate::global::OP_LOCK.lock_unpoisoned();
             let rime_iter = iter as *mut crate::engine::RimeConfigIterator;
             unsafe { engine.config_end(rime_iter) };
         }
@@ -2144,7 +2122,7 @@ pub extern "C" fn heng_get_input(session: HengSession, out: *mut *mut c_char) ->
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.get_input(rime_id) {
             Ok(input) => match CString::new(input) {
                 Ok(s) => {
@@ -2172,7 +2150,7 @@ pub extern "C" fn heng_get_caret_pos(session: HengSession) -> c_int {
         let Some(rime_id) = SESSIONS.rime_id(session) else {
             return 0;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         engine.get_caret_pos(rime_id).unwrap_or(0) as c_int
     })
 }
@@ -2195,7 +2173,7 @@ pub extern "C" fn heng_set_caret_pos(session: HengSession, pos: c_int) -> c_int 
             set_err(format!("会话 {session} 不存在"));
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.set_caret_pos(rime_id, pos as usize) {
             Ok(()) => HENG_TRUE,
             Err(e) => {
@@ -2226,7 +2204,7 @@ pub extern "C" fn heng_sync_user_data() -> c_int {
                 return HENG_FALSE;
             }
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.sync_user_data() {
             Ok(done) => done as c_int,
             Err(e) => {
@@ -2398,7 +2376,7 @@ pub extern "C" fn heng_get_state_label_abbreviated(
         let Some(name) = (unsafe { cstr_to_string(option) }) else {
             return 0;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         let label = engine.get_state_label_abbreviated(
             rime_id,
             &name,
@@ -2432,7 +2410,7 @@ pub extern "C" fn heng_config_open_schema(schema_id: *const c_char) -> *mut c_vo
         let Some(id) = (unsafe { cstr_to_string(schema_id) }) else {
             return ptr::null_mut();
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine().unwrap().schema_open(&id) {
             Ok(config) => config.ptr,
             Err(e) => {
@@ -2460,7 +2438,7 @@ pub extern "C" fn heng_config_get_double(
         let Some(k) = (unsafe { cstr_to_string(key) }) else {
             return HENG_FALSE;
         };
-        let _guard = crate::global::OP_LOCK.lock().unwrap();
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         let cfg = crate::engine::RimeConfig { ptr: config };
         match engine.config_get_double(&cfg, &k) {
             Some(value) => {
@@ -2542,8 +2520,7 @@ pub extern "C" fn heng_free_context(out: *mut HengContext) {
 #[no_mangle]
 pub extern "C" fn heng_last_error() -> *const c_char {
     LAST_ERROR
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .as_ref()
         .map_or(ptr::null(), |c| c.as_ptr())
 }
@@ -2785,5 +2762,127 @@ mod screenshot_hotkey_tests {
     fn keyup_and_other_keys_ignored() {
         assert!(!is_screenshot_hotkey(A, CTRL | SHIFT | RELEASE));
         assert!(!is_screenshot_hotkey(0x62, CTRL | SHIFT)); // b
+    }
+}
+
+/// 校验 C ABI 三处手写契约（`capi.rs`、`include/heng.h`、`patches/windows/heng.def`）
+/// 的导出符号集合完全一致：防漏改一处导致静态检查全过、真机链接或运行时才暴露。
+#[cfg(test)]
+mod abi_consistency_tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn is_ident(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn strip_c_comments(src: &str) -> String {
+        let b = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < b.len() {
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                out.push(' ');
+            } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                out.push(b[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn parse_capi_exports(src: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for line in src.lines() {
+            let t = line.trim();
+            let rest = t
+                .strip_prefix("pub extern \"C\" fn ")
+                .or_else(|| t.strip_prefix("pub unsafe extern \"C\" fn "));
+            if let Some(rest) = rest {
+                let name: String = rest
+                    .bytes()
+                    .take_while(|&b| is_ident(b))
+                    .map(|b| b as char)
+                    .collect();
+                if name.starts_with("heng_") {
+                    out.insert(name);
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_header_exports(src: &str) -> BTreeSet<String> {
+        let clean = strip_c_comments(src);
+        let bytes = clean.as_bytes();
+        let mut out = BTreeSet::new();
+        let mut i = 0;
+        while i + 5 < bytes.len() {
+            if &bytes[i..i + 5] == b"heng_"
+                && (i == 0 || !is_ident(bytes[i - 1]))
+            {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    out.insert(clean[start..i].to_string());
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn parse_def_exports(src: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for line in src.lines() {
+            let t = line.trim();
+            if t.starts_with("heng_") && t.bytes().all(is_ident) {
+                out.insert(t.to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn capi_header_and_def_symbols_match() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let capi_src = std::fs::read_to_string(manifest.join("src/capi.rs")).unwrap();
+        let hdr_src = std::fs::read_to_string(manifest.join("include/heng.h")).unwrap();
+        let def_src = std::fs::read_to_string(manifest.join("../patches/windows/heng.def")).unwrap();
+
+        let capi = parse_capi_exports(&capi_src);
+        let hdr = parse_header_exports(&hdr_src);
+        let def = parse_def_exports(&def_src);
+
+        assert!(!capi.is_empty());
+        assert_eq!(
+            capi, hdr,
+            "capi.rs 与 include/heng.h 符号不一致:\n  仅 capi: {:?}\n  仅 heng.h: {:?}",
+            capi.difference(&hdr).collect::<Vec<_>>(),
+            hdr.difference(&capi).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            capi, def,
+            "capi.rs 与 patches/windows/heng.def 符号不一致:\n  仅 capi: {:?}\n  仅 heng.def: {:?}",
+            capi.difference(&def).collect::<Vec<_>>(),
+            def.difference(&capi).collect::<Vec<_>>()
+        );
     }
 }

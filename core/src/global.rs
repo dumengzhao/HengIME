@@ -4,6 +4,7 @@
 //! - `Engine` 用 [`OnceLock`] 做单例
 //! - 所有 librime 会话操作经 [`OP_LOCK`] 串行化（单次操作亚毫秒级，锁不构成瓶颈）
 
+use crate::LockExt;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -40,19 +41,63 @@ pub const APPLICABLE_OPTIONS: &[&str] = &[
 /// 也存进 heng_options.yaml（键前缀 heng/ 区分），跨重启保留、改动即时生效。
 pub const FEATURE_ENGLISH_PRIORITY: &str = "heng/english_priority";
 pub const FEATURE_EMOJI_CANDIDATES: &str = "heng/emoji_candidates";
+/// 纯 Rust 原生引擎开关（默认关 = librime；开 = heng-engine，支持热切换并跨重启持久化）
+pub const FEATURE_NATIVE_ENGINE: &str = "heng/native_engine";
+
+/// 热路径无锁缓存：供 NativeBackend / display override 每键零锁读取。
+static CACHED_ENGLISH_PRIORITY: AtomicBool = AtomicBool::new(true);
+static CACHED_EMOJI_CANDIDATES: AtomicBool = AtomicBool::new(true);
 
 fn is_feature_key(key: &str) -> bool {
     key.starts_with("heng/")
 }
 
-/// 功能开关取值（缺省 = 开，和之前写死的行为一致）
+#[inline]
+pub fn english_priority_enabled() -> bool {
+    CACHED_ENGLISH_PRIORITY.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn emoji_candidates_enabled() -> bool {
+    CACHED_EMOJI_CANDIDATES.load(Ordering::Relaxed)
+}
+
+fn sync_cached_feature(key: &str, value: bool) {
+    if key == FEATURE_ENGLISH_PRIORITY {
+        CACHED_ENGLISH_PRIORITY.store(value, Ordering::Relaxed);
+    } else if key == FEATURE_EMOJI_CANDIDATES {
+        CACHED_EMOJI_CANDIDATES.store(value, Ordering::Relaxed);
+    }
+}
+
+/// 功能开关取值（启用 librime 时 `heng/native_engine` 默认关，纯 Rust 构建时恒为开；其余功能位默认开）
 pub fn feature_enabled(key: &str) -> bool {
+    #[cfg(not(feature = "librime"))]
+    if key == FEATURE_NATIVE_ENGINE {
+        return true;
+    }
+    let default_val = key != FEATURE_NATIVE_ENGINE;
     PERSISTED_OPTIONS
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .get(key)
         .copied()
-        .unwrap_or(true)
+        .unwrap_or(default_val)
+}
+
+/// 运行时热切换原生 Rust 引擎并持久化到 `heng_options.yaml` + `state.json`。
+pub fn set_native_engine(engine: &Engine, on: bool) -> Result<(), EngineError> {
+    let target = if on {
+        crate::engine::EngineBackend::Native
+    } else {
+        crate::engine::EngineBackend::Rime
+    };
+    {
+        let _guard = OP_LOCK.lock_unpoisoned();
+        engine.switch_backend(target)?;
+    }
+    record_option_change(engine, FEATURE_NATIVE_ENGINE, on);
+    write_state(engine);
+    Ok(())
 }
 
 /// 持久化选项存储：新会话创建时应用初值；文件 <user_data_dir>/heng_options.yaml。
@@ -69,7 +114,7 @@ fn options_file(engine: &Engine) -> PathBuf {
 pub fn init_behavior_layer(engine: &Engine) {
     // 1. 选项持久化文件（形如 "  ascii_mode: true" 的平面键值）
     if let Ok(text) = std::fs::read_to_string(options_file(engine)) {
-        let mut map = PERSISTED_OPTIONS.lock().unwrap();
+        let mut map = PERSISTED_OPTIONS.lock_unpoisoned();
         map.clear();
         for line in text.lines() {
             let line = line.trim();
@@ -80,6 +125,7 @@ pub fn init_behavior_layer(engine: &Engine) {
                 }
                 if let Some(b) = parse_bool(v.trim()) {
                     map.insert(k.to_string(), b);
+                    sync_cached_feature(k, b);
                 }
             }
         }
@@ -109,7 +155,7 @@ fn parse_bool(v: &str) -> Option<bool> {
 }
 
 fn save_persisted_options(engine: &Engine) {
-    let map = PERSISTED_OPTIONS.lock().unwrap();
+    let map = PERSISTED_OPTIONS.lock_unpoisoned();
     let mut text = String::from("# HengIME 跨重启选项记忆（core 自动维护，勿手改）\noptions:\n");
     for (k, v) in map.iter() {
         text.push_str(&format!("  {k}: {v}\n"));
@@ -126,9 +172,9 @@ pub fn record_option_change(engine: &Engine, option: &str, value: bool) {
     if !APPLICABLE_OPTIONS.contains(&option) && !is_feature_key(option) {
         return;
     }
+    sync_cached_feature(option, value);
     PERSISTED_OPTIONS
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .insert(option.to_string(), value);
     save_persisted_options(engine);
 }
@@ -137,7 +183,7 @@ pub fn record_option_change(engine: &Engine, option: &str, value: bool) {
 /// 调用方须持有 OP_LOCK。
 pub fn apply_session_initial_state(engine: &Engine, rime_id: RimeSessionId, owner: Option<&str>) {
     // 1. 跨重启记忆
-    let store = PERSISTED_OPTIONS.lock().unwrap().clone();
+    let store = PERSISTED_OPTIONS.lock_unpoisoned().clone();
     for (name, value) in &store {
         // heng/ 开头的是 core 自己的功能开关，不能当 rime option 灌给会话
         if is_feature_key(name) {
@@ -222,7 +268,7 @@ pub fn engine_with(config: EngineConfig) -> Result<&'static Engine, EngineError>
         return Ok(e);
     }
     // 防并发双初始化：librime 全局状态只能 setup/initialize 一次
-    let _guard = INIT_LOCK.lock().unwrap();
+    let _guard = INIT_LOCK.lock_unpoisoned();
     if let Some(e) = ENGINE.get() {
         return Ok(e);
     }
@@ -255,17 +301,17 @@ impl SessionRegistry {
     /// 登记一个已创建的 librime 会话及其归属应用，返回对外句柄。
     pub fn insert(&self, rime_id: RimeSessionId, owner: Option<String>) -> u64 {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        SESSION_MAP.lock().unwrap().insert(id, rime_id);
+        SESSION_MAP.lock_unpoisoned().insert(id, rime_id);
         LAST_SESSION.store(id, Ordering::Relaxed);
         if let Some(app) = owner {
-            OWNER_MAP.lock().unwrap().insert(id, app);
+            OWNER_MAP.lock_unpoisoned().insert(id, app);
         }
         id
     }
 
     /// 标记「刚有按键进来」的会话：多应用各有一个会话时，只有它代表用户当前在打的那个。
     pub fn touch(&self, id: u64) {
-        if SESSION_MAP.lock().unwrap().contains_key(&id) {
+        if SESSION_MAP.lock_unpoisoned().contains_key(&id) {
             LAST_ACTIVE.store(id, Ordering::Relaxed);
         }
     }
@@ -273,7 +319,7 @@ impl SessionRegistry {
     /// 最近活跃的会话句柄（没有就退回最近登记的）。
     pub fn active_handle(&self) -> Option<u64> {
         let id = LAST_ACTIVE.load(Ordering::Relaxed);
-        if id != 0 && SESSION_MAP.lock().unwrap().contains_key(&id) {
+        if id != 0 && SESSION_MAP.lock_unpoisoned().contains_key(&id) {
             return Some(id);
         }
         self.last_handle()
@@ -282,7 +328,7 @@ impl SessionRegistry {
     /// 最近登记的会话句柄（工具窗口点击上屏兜底）。
     pub fn last_handle(&self) -> Option<u64> {
         let id = LAST_SESSION.load(Ordering::Relaxed);
-        if id != 0 && SESSION_MAP.lock().unwrap().contains_key(&id) {
+        if id != 0 && SESSION_MAP.lock_unpoisoned().contains_key(&id) {
             Some(id)
         } else {
             None
@@ -290,27 +336,26 @@ impl SessionRegistry {
     }
 
     pub fn rime_id(&self, id: u64) -> Option<RimeSessionId> {
-        SESSION_MAP.lock().unwrap().get(&id).copied()
+        SESSION_MAP.lock_unpoisoned().get(&id).copied()
     }
 
     /// 归属应用名（未绑定过则 None）。
     pub fn owner(&self, id: u64) -> Option<String> {
-        OWNER_MAP.lock().unwrap().get(&id).cloned()
+        OWNER_MAP.lock_unpoisoned().get(&id).cloned()
     }
 
     /// 按 librime 会话 ID 反查归属应用。
     pub fn owner_of(&self, rime_id: RimeSessionId) -> Option<String> {
-        let map = SESSION_MAP.lock().unwrap();
+        let map = SESSION_MAP.lock_unpoisoned();
         map.iter()
             .find(|(_, &rid)| rid == rime_id)
-            .and_then(|(&hid, _)| OWNER_MAP.lock().unwrap().get(&hid).cloned())
+            .and_then(|(&hid, _)| OWNER_MAP.lock_unpoisoned().get(&hid).cloned())
     }
 
     /// 按 librime 会话 ID 反查外壳句柄。
     pub fn handle_of(&self, rime_id: RimeSessionId) -> Option<u64> {
         SESSION_MAP
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .iter()
             .find(|(_, &rid)| rid == rime_id)
             .map(|(&hid, _)| hid)
@@ -318,8 +363,8 @@ impl SessionRegistry {
 
     /// 全部会话的 (librime ID, 归属应用) 快照（传播遍历用）。
     pub fn entries(&self) -> Vec<(RimeSessionId, Option<String>)> {
-        let map = SESSION_MAP.lock().unwrap();
-        let owners = OWNER_MAP.lock().unwrap();
+        let map = SESSION_MAP.lock_unpoisoned();
+        let owners = OWNER_MAP.lock_unpoisoned();
         map.iter()
             .map(|(&hid, &rid)| (rid, owners.get(&hid).cloned()))
             .collect()
@@ -327,17 +372,17 @@ impl SessionRegistry {
 
     /// 绑定/改绑归属应用（焦点切换时由前端调用）。
     pub fn set_owner(&self, id: u64, owner: String) -> bool {
-        if !SESSION_MAP.lock().unwrap().contains_key(&id) {
+        if !SESSION_MAP.lock_unpoisoned().contains_key(&id) {
             return false;
         }
-        OWNER_MAP.lock().unwrap().insert(id, owner);
+        OWNER_MAP.lock_unpoisoned().insert(id, owner);
         true
     }
 
     /// 注销并销毁 librime 会话。
     pub fn remove(&self, engine: &Engine, id: u64) -> bool {
-        let rime_id = SESSION_MAP.lock().unwrap().remove(&id);
-        OWNER_MAP.lock().unwrap().remove(&id);
+        let rime_id = SESSION_MAP.lock_unpoisoned().remove(&id);
+        OWNER_MAP.lock_unpoisoned().remove(&id);
         crate::ui::forget_active_session(id);
         match rime_id {
             Some(rid) => {
@@ -350,11 +395,11 @@ impl SessionRegistry {
 
     /// 当前登记的全部对外句柄（顺序任意，供全量销毁遍历）。
     pub fn ids(&self) -> Vec<u64> {
-        SESSION_MAP.lock().unwrap().keys().copied().collect()
+        SESSION_MAP.lock_unpoisoned().keys().copied().collect()
     }
 
     pub fn count(&self) -> usize {
-        SESSION_MAP.lock().unwrap().len()
+        SESSION_MAP.lock_unpoisoned().len()
     }
 }
 
@@ -508,7 +553,7 @@ fn deploy_now(eng: &Engine, marker: &std::path::Path) {
 /// 是否有会话正在组字（有拼音串）——用来推迟会话重建
 fn any_composing(eng: &Engine) -> bool {
     let ids = SESSIONS.ids();
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     ids.into_iter()
         .any(|h| eng.get_status(h as usize).map(|s| s.is_composing).unwrap_or(false))
 }
@@ -528,7 +573,7 @@ fn reload_sessions(eng: &Engine) -> usize {
         "full_shape",
     ];
     let ids = SESSIONS.ids();
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     let mut ok = 0;
     for id in ids {
         let id = id as usize;
@@ -589,10 +634,14 @@ fn run_cmds(eng: &Engine) {
             "option" => {
                 let (Some(name), Some(val)) = (it.next(), it.next()) else { continue };
                 let on = val == "1" || val.eq_ignore_ascii_case("true");
+                if name == FEATURE_NATIVE_ENGINE {
+                    let _ = set_native_engine(eng, on);
+                    continue;
+                }
                 // heng/ 前缀是 core 功能位（英文优先 / 表情候选），只记录不灌 rime
                 if !is_feature_key(name) {
                     if let Some(id) = SESSIONS.active_handle().and_then(|h| SESSIONS.rime_id(h)) {
-                        let _guard = OP_LOCK.lock().unwrap();
+                        let _guard = OP_LOCK.lock_unpoisoned();
                         let _ = eng.set_option(id, name, on);
                     }
                 }
@@ -669,8 +718,12 @@ fn backup_userdb(user_dir: &std::path::Path) {
     let Ok(rd) = std::fs::read_dir(user_dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".userdb") {
+        if name.ends_with(".userdb") && e.path().is_dir() {
             let _ = copy_dir(&e.path(), &dst.join(&name));
+        } else if (name.ends_with(".heng_userdb.txt") || name.ends_with(".heng_userdb.wal"))
+            && e.path().is_file()
+        {
+            let _ = std::fs::copy(e.path(), dst.join(&name));
         }
     }
 }
@@ -703,7 +756,7 @@ fn write_state(eng: &Engine) {
     use serde_json::json;
 
     let (ascii_punct, simplification, full_shape, ascii_mode) = {
-        let _guard = OP_LOCK.lock().unwrap();
+        let _guard = OP_LOCK.lock_unpoisoned();
         match SESSIONS.active_handle().and_then(|h| SESSIONS.rime_id(h)) {
             Some(id) => (
                 eng.get_option(id, "ascii_punct").unwrap_or(false),
@@ -716,7 +769,7 @@ fn write_state(eng: &Engine) {
             // 没有活跃会话时（比如刚开机、还没点进任何输入框）用持久化记忆，
             // 否则设置页会显示成「全角」而实际新会话会按半角起来。
             None => {
-                let store = PERSISTED_OPTIONS.lock().unwrap();
+                let store = PERSISTED_OPTIONS.lock_unpoisoned();
                 let get = |k: &str| store.get(k).copied().unwrap_or(false);
                 (
                     get("ascii_punct"),
@@ -734,9 +787,10 @@ fn write_state(eng: &Engine) {
         "simplification": simplification,
         "full_shape": full_shape,
         "ascii_mode": ascii_mode,
-        // 候选行为开关（core 功能位，设置页展示用）
+        // 候选行为与核心引擎开关（core 功能位，设置页展示用）
         "english_priority": feature_enabled(FEATURE_ENGLISH_PRIORITY),
         "emoji_candidates": feature_enabled(FEATURE_EMOJI_CANDIDATES),
+        "native_engine": eng.backend() == crate::engine::EngineBackend::Native,
         "sync": {
             "configured": sync.configured,
             "enabled": sync.enabled,

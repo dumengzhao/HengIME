@@ -1511,6 +1511,7 @@ dependencies = [
  "axum",
  "getrandom 0.3.4",
  "heng-dict",
+ "heng-engine",
  "heng-settings-core",
  "image",
  "png",
@@ -1532,6 +1533,14 @@ version = "0.1.0"
 dependencies = [
  "serde_yaml",
  "sha2",
+]
+
+[[package]]
+name = "heng-engine"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "memmap2",
 ]
 
 [[package]]

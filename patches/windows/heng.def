@@ -48,6 +48,7 @@ EXPORTS
     heng_create
     heng_describe
     heng_destroy
+    heng_dict_import
     heng_emoji_hide
     heng_emoji_show
     heng_end_session
@@ -65,6 +66,7 @@ EXPORTS
     heng_highlight_candidate_on_current_page
     heng_installation_id
     heng_last_error
+    heng_ocr_result
     heng_open_dir
     heng_process_key
     heng_process_key_ex
@@ -74,15 +76,22 @@ EXPORTS
     heng_set_commit_handler
     heng_set_inline_preedit
     heng_set_key_handler
+    heng_set_ocr_handler
     heng_set_option
     heng_set_propagation_policy
     heng_set_screen_info
     heng_set_service_handler
     heng_set_session_owner
+    heng_set_shot_handler
+    heng_set_text_handler
     heng_set_window_handler
     heng_set_work_area
     heng_settings_hide
     heng_settings_show
+    heng_settings_url
+    heng_shot_begin
+    heng_shot_editor_active
+    heng_shot_editor_key
     heng_simulate_key_sequence
     heng_start_session
     heng_style_flag
@@ -96,6 +105,11 @@ EXPORTS
     heng_sync_user_data
     heng_take_ui_commit
     heng_tools_hide
+    heng_tools_search_active
+    heng_tools_search_cancel
+    heng_tools_search_key
+    heng_tools_search_query
+    heng_tools_set_pos
     heng_tools_show
     heng_ui_click_candidate
     heng_ui_hide

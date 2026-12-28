@@ -24,6 +24,7 @@
 //! `<HENG_RUNTIME>/token`（0600）。请求方以 `Authorization: Bearer <token>`
 //! 或 `X-Heng-Token: <token>` 头携带。
 
+use crate::LockExt;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 
@@ -116,7 +117,7 @@ async fn describe() -> Json<Value> {
 }
 
 async fn status() -> Json<Value> {
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match engine() {
         Ok(e) => Json(json!({
             "version": e.version(),
@@ -131,7 +132,7 @@ async fn status() -> Json<Value> {
 }
 
 async fn create_session() -> Json<Value> {
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match engine() {
         Ok(e) => match e.create_session() {
             Ok(session) => {
@@ -178,7 +179,7 @@ async fn process_key(Path(id): Path<u64>, Json(req): Json<KeyReq>) -> Json<Value
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.process_key(rime_id, req.keysym, req.mask) {
         Ok(handled) => Json(json!({ "handled": handled })),
         Err(e) => Json(err_msg(e)),
@@ -199,7 +200,7 @@ async fn simulate(Path(id): Path<u64>, Json(req): Json<SimulateReq>) -> Json<Val
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.simulate_key_sequence(rime_id, &req.sequence) {
         Ok(handled) => Json(json!({ "handled": handled })),
         Err(e) => Json(err_msg(e)),
@@ -215,7 +216,7 @@ async fn get_context(Path(id): Path<u64>) -> Json<Value> {
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.get_context(rime_id) {
         Ok(snapshot) => Json(serde_json::to_value(snapshot).unwrap_or_default()),
         Err(e) => Json(err_msg(e)),
@@ -231,7 +232,7 @@ async fn get_commit(Path(id): Path<u64>) -> Json<Value> {
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.get_commit(rime_id) {
         Ok(text) => Json(json!({ "text": text })),
         Err(e) => Json(err_msg(e)),
@@ -247,7 +248,7 @@ async fn get_status(Path(id): Path<u64>) -> Json<Value> {
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.get_status(rime_id) {
         Ok(status) => Json(serde_json::to_value(status).unwrap_or_default()),
         Err(e) => Json(err_msg(e)),
@@ -268,7 +269,7 @@ async fn select_candidate(Path(id): Path<u64>, Json(req): Json<SelectReq>) -> Js
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.select_candidate_on_current_page(rime_id, req.index) {
         Ok(selected) => Json(json!({ "selected": selected })),
         Err(e) => Json(err_msg(e)),
@@ -289,7 +290,7 @@ async fn highlight_candidate(Path(id): Path<u64>, Json(req): Json<HighlightReq>)
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.highlight_candidate_on_current_page(rime_id, req.index) {
         Ok(highlighted) => Json(json!({ "highlighted": highlighted })),
         Err(e) => Json(err_msg(e)),
@@ -311,7 +312,7 @@ async fn change_page(Path(id): Path<u64>, Json(req): Json<PageReq>) -> Json<Valu
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.change_page(rime_id, req.backward) {
         Ok(moved) => Json(json!({ "moved": moved })),
         Err(e) => Json(err_msg(e)),
@@ -338,7 +339,7 @@ async fn clear(Path(id): Path<u64>) -> Json<Value> {
         Ok(e) => e,
         Err(e) => return Json(err_msg(e)),
     };
-    let _guard = OP_LOCK.lock().unwrap();
+    let _guard = OP_LOCK.lock_unpoisoned();
     match e.clear_composition(rime_id) {
         Ok(()) => Json(json!({ "cleared": true })),
         Err(e) => Json(err_msg(e)),

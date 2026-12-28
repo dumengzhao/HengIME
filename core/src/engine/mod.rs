@@ -8,15 +8,90 @@
 //!   C ABI 与 HTTP 层手里只有裸会话 ID（配合 `global::SESSIONS` 注册表），
 //!   `Session` 只是给纯 Rust 侧用的便利薄壳。
 
+mod native;
 mod rime_ffi;
 
 pub(crate) use rime_ffi::{RimeConfig, RimeConfigIterator};
 
+use crate::LockExt;
+#[cfg(feature = "librime")]
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(feature = "librime")]
 use std::ffi::{CStr, CString};
+#[cfg(feature = "librime")]
 use std::os::raw::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub use rime_ffi::RimeSessionId;
+
+/// 引擎核心后端选择：支持在 `librime`（C++）与 `heng-engine`（纯 Rust）之间运行时即时切换。
+/// 关闭 `librime` feature 编译时，自动默认并锁定为纯 Rust `Native` 后端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineBackend {
+    /// 传统 librime C++ 后端（启用 `librime` feature 时默认）
+    #[cfg_attr(feature = "librime", default)]
+    Rime,
+    /// 纯 Rust `heng-engine` 原生后端（零 C++/Lua/LevelDB/OpenCC 依赖）
+    #[cfg_attr(not(feature = "librime"), default)]
+    Native,
+}
+
+impl EngineBackend {
+    #[inline]
+    fn as_u8(self) -> u8 {
+        match self {
+            EngineBackend::Rime => 0,
+            EngineBackend::Native => 1,
+        }
+    }
+
+    #[inline]
+    fn from_u8(v: u8) -> Self {
+        if v == 1 {
+            EngineBackend::Native
+        } else {
+            EngineBackend::Rime
+        }
+    }
+
+    /// 按环境变量 `HENG_ENGINE`（`native`/`rust`/`rime`）→ `<user_data_dir>/heng_options.yaml`
+    /// (`heng/native_engine: true`) → 默认后端的优先级决定后端。
+    /// 当未编译 `librime` feature 时，恒返回 `EngineBackend::Native`。
+    pub fn resolve(user_data_dir: &Path) -> Self {
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = user_data_dir;
+            return EngineBackend::Native;
+        }
+        #[cfg(feature = "librime")]
+        {
+            if let Ok(v) = std::env::var("HENG_ENGINE") {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "native" | "rust" | "heng" => return EngineBackend::Native,
+                    "rime" | "librime" => return EngineBackend::Rime,
+                    _ => {}
+                }
+            }
+            if let Ok(text) = std::fs::read_to_string(user_data_dir.join("heng_options.yaml")) {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim() == "heng/native_engine"
+                            && matches!(v.trim(), "true" | "1" | "yes")
+                        {
+                            return EngineBackend::Native;
+                        }
+                    }
+                }
+            }
+            EngineBackend::Rime
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -72,6 +147,7 @@ pub struct Candidate {
 //   1) 中英竞争：中文首候选不是热词时，把「整词英文」顶到第一（微信实测）
 //   2) 表情候选：候选词命中就在它后面插一个独立表情（只插 1~2 个）
 
+#[cfg(feature = "librime")]
 pub struct WordAttr {
     /// 中文词在 rime 词库的权重 >= 3e5：中文优先，不把英文顶上来
     pub hot: bool,
@@ -80,6 +156,7 @@ pub struct WordAttr {
     pub emoji: Option<&'static str>,
 }
 
+#[cfg(feature = "librime")]
 fn word_table() -> &'static [(&'static str, WordAttr)] {
     static TABLE: std::sync::OnceLock<Vec<(&'static str, WordAttr)>> =
         std::sync::OnceLock::new();
@@ -103,12 +180,14 @@ fn word_table() -> &'static [(&'static str, WordAttr)] {
     })
 }
 
+#[cfg(feature = "librime")]
 fn word_attr(w: &str) -> Option<&'static WordAttr> {
     let t = word_table();
     t.binary_search_by(|(k, _)| k.cmp(&w)).ok().map(|i| &t[i].1)
 }
 
 /// 输入串去掉音节空格后的纯小写字母形态（2~12 位）
+#[cfg(feature = "librime")]
 fn latin_input(preedit: &str) -> Option<String> {
     let s: String = preedit.chars().filter(|c| *c != ' ').collect();
     if (2..=12).contains(&s.len()) && s.chars().all(|c| c.is_ascii_lowercase()) {
@@ -118,6 +197,7 @@ fn latin_input(preedit: &str) -> Option<String> {
     }
 }
 
+#[cfg(feature = "librime")]
 fn synthetic_text(text: &str) -> Candidate {
     Candidate {
         text: text.to_string(),
@@ -129,6 +209,7 @@ fn synthetic_text(text: &str) -> Candidate {
 
 /// 第 1 页显示层改造：英文整词优先 + 表情候选。
 /// 返回「显示下标 → librime 下标」映射；空 = 没改动（恒等）。
+#[cfg(feature = "librime")]
 fn apply_word_overrides(cands: &mut Vec<Candidate>, page_no: i32, preedit: &str) -> Vec<Option<usize>> {
     if page_no != 0 || cands.is_empty() {
         return Vec::new();
@@ -205,6 +286,7 @@ fn apply_word_overrides(cands: &mut Vec<Candidate>, page_no: i32, preedit: &str)
     finish(order, changed)
 }
 
+#[cfg(feature = "librime")]
 fn finish(order: Vec<Option<usize>>, changed: bool) -> Vec<Option<usize>> {
     if changed {
         order
@@ -254,6 +336,7 @@ pub struct StatusSnapshot {
     pub is_ascii_punct: bool,
 }
 
+#[cfg(feature = "librime")]
 unsafe fn cstr_to_string(p: *const std::os::raw::c_char) -> Option<String> {
     if p.is_null() {
         None
@@ -262,6 +345,7 @@ unsafe fn cstr_to_string(p: *const std::os::raw::c_char) -> Option<String> {
     }
 }
 
+#[cfg(feature = "librime")]
 unsafe extern "C" fn on_notify(
     _context: *mut c_void,
     _session: RimeSessionId,
@@ -273,135 +357,385 @@ unsafe extern "C" fn on_notify(
     eprintln!("[rime] {t}: {v}");
 }
 
-/// librime 引擎。进程内全局单例语义：创建多个 `Engine` 会重复初始化，M0 阶段约定每进程一个。
-///
-/// 线程安全：`api` 指向 librime 的进程级函数指针表（`rime_get_api` 幂等），跨线程共享安全；
-/// 但 librime 的会话操作本身不保证线程安全，调用方须串行化（见 `global::OP_LOCK`）。
+/// 衡输入法核心引擎（双后端抽象：支持 `librime` 与纯 Rust `heng-engine` 运行时热切换，免重启；
+/// 关闭 `librime` feature 编译时为 100% 纯 Rust 独立引擎）。
 pub struct Engine {
-    api: *const rime_ffi::RimeApi,
+    active_backend: AtomicU8,
+    #[cfg(feature = "librime")]
+    rime_api: OnceLock<usize>,
+    #[cfg(feature = "librime")]
+    init_rime_lock: Mutex<()>,
+    native: OnceLock<native::NativeBackend>,
+    #[cfg(feature = "librime")]
+    init_native_lock: Mutex<()>,
+    #[cfg_attr(not(feature = "librime"), allow(dead_code))]
+    min_log_level: i32,
     user_data_dir: std::path::PathBuf,
     /// 共享数据目录（雾凇拼音配置、词表）。工具面板的数据源从这里静态直读。
     shared_data_dir: Option<std::path::PathBuf>,
+    /// 进程内仍存活的对外会话 ID（用于热切换时同步迁移会话，已关闭会话绝不复活）
+    live_sessions: Mutex<HashSet<RimeSessionId>>,
+    /// Native 启动时分配的小整数会话 ID 切回 Rime 时懒映射为真实 librime 会话 ID
+    #[cfg(feature = "librime")]
+    native_to_rime_sid: Mutex<HashMap<RimeSessionId, RimeSessionId>>,
+    /// 追踪 NativeBackend 打开的 config 与 map 迭代器句柄，防止热切后跨后端误释放
+    native_config_handles: Mutex<HashSet<usize>>,
+    native_iter_handles: Mutex<HashSet<usize>>,
     /// 手误纠正结果缓存（输入串 → 合成候选）。同一串只探测一次，
     /// 否则每次 get_context 都会开一堆临时会话。
-    typo_cache: std::sync::Mutex<Option<(String, Vec<Candidate>)>>,
+    #[cfg(feature = "librime")]
+    typo_cache: Mutex<Option<(String, Vec<Candidate>)>>,
     /// 第 1 页的显示映射（会话, 第 1 页显示长度, 插入数, 映射）。
     /// 选词要把界面上的下标还原成 librime 下标；只在看到 page 0 时更新。
-    word_map: std::sync::Mutex<Option<(RimeSessionId, usize, usize, Vec<Option<usize>>)>>,
+    #[cfg(feature = "librime")]
+    word_map: Mutex<Option<(RimeSessionId, usize, usize, Vec<Option<usize>>)>>,
 }
 
 unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
+#[cfg(feature = "librime")]
+fn init_librime_api(
+    shared_data_dir: Option<&Path>,
+    user_data_dir: &Path,
+    min_log_level: i32,
+) -> Result<usize, EngineError> {
+    let api = unsafe { rime_ffi::rime_get_api() };
+    if api.is_null() {
+        return Err(EngineError::ApiMissing("rime_get_api"));
+    }
+    let api_ref = unsafe { &*api };
+
+    fn need<'a, T>(opt: &'a Option<T>, name: &'static str) -> Result<&'a T, EngineError> {
+        opt.as_ref().ok_or(EngineError::ApiMissing(name))
+    }
+    let setup = need(&api_ref.setup, "setup")?;
+    let set_notification_handler = need(
+        &api_ref.set_notification_handler,
+        "set_notification_handler",
+    )?;
+    let initialize = need(&api_ref.initialize, "initialize")?;
+    let start_maintenance = need(&api_ref.start_maintenance, "start_maintenance")?;
+    let join_maintenance_thread =
+        need(&api_ref.join_maintenance_thread, "join_maintenance_thread")?;
+    let _create_session = need(&api_ref.create_session, "create_session")?;
+
+    let shared = shared_data_dir
+        .map(|p| CString::new(p.to_string_lossy().as_bytes()))
+        .transpose()
+        .map_err(|_| EngineError::ApiCall("shared_data_dir 含非法字符"))?;
+    let user = CString::new(user_data_dir.to_string_lossy().as_bytes())
+        .map_err(|_| EngineError::ApiCall("user_data_dir 含非法字符"))?;
+    let dist_name = CString::new("HengIME").unwrap();
+    let dist_code = CString::new("heng").unwrap();
+    let dist_ver = CString::new(env!("CARGO_PKG_VERSION")).unwrap();
+    let app_name = CString::new("rime.heng").unwrap();
+
+    let mut traits = rime_ffi::RimeTraits::zeroed();
+    traits.init_data_size();
+    traits.shared_data_dir = shared.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    traits.user_data_dir = user.as_ptr();
+    traits.distribution_name = dist_name.as_ptr();
+    traits.distribution_code_name = dist_code.as_ptr();
+    traits.distribution_version = dist_ver.as_ptr();
+    traits.app_name = app_name.as_ptr();
+    traits.min_log_level = min_log_level;
+
+    #[cfg(target_os = "macos")]
+    unsafe fn load_rime_plugins() {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int, c_void};
+        extern "C" {
+            fn dlopen(path: *const c_char, flag: c_int) -> *mut c_void;
+        }
+        const RTLD_NOW: c_int = 2;
+        const RTLD_GLOBAL: c_int = 8;
+        let Ok(exe) = std::env::current_exe() else { return };
+        let Some(contents) = exe.parent().and_then(|p| p.parent()) else { return };
+        let dir = contents.join("Frameworks/rime-plugins");
+        for name in ["librime-lua.dylib"] {
+            let path = dir.join(name);
+            let Some(p) = path.to_str() else { continue };
+            if let Ok(c) = CString::new(p) {
+                let _ = dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        load_rime_plugins();
+    }
+
+    unsafe {
+        setup(&mut traits);
+        set_notification_handler(Some(on_notify), std::ptr::null_mut());
+        initialize(&mut traits);
+        start_maintenance(rime_ffi::TRUE);
+        join_maintenance_thread();
+    }
+
+    if let Some(deploy_config_file) = api_ref.deploy_config_file.as_ref() {
+        for name in ["weasel.yaml", "squirrel.yaml", "heng.yaml"] {
+            let name = CString::new(name).unwrap();
+            let version_key = CString::new("config_version").unwrap();
+            unsafe { deploy_config_file(name.as_ptr(), version_key.as_ptr()) };
+        }
+    }
+
+    Ok(api as usize)
+}
+
 impl Engine {
     pub fn new(config: EngineConfig) -> Result<Engine, EngineError> {
+        let backend = EngineBackend::resolve(&config.user_data_dir);
+        Self::new_with_backend(config, backend)
+    }
+
+    pub fn new_with_backend(
+        config: EngineConfig,
+        backend: EngineBackend,
+    ) -> Result<Engine, EngineError> {
         std::fs::create_dir_all(&config.user_data_dir).map_err(EngineError::Io)?;
         if let Some(dir) = &config.shared_data_dir {
             std::fs::create_dir_all(dir).map_err(EngineError::Io)?;
         }
 
-        let api = unsafe { rime_ffi::rime_get_api() };
-        if api.is_null() {
-            return Err(EngineError::ApiMissing("rime_get_api"));
-        }
-        let api = unsafe { &*api };
-
-        // 函数可用性探测：data_size 版本化机制（借自 librime / Keyman Core 的手法）
-        fn need<'a, T>(opt: &'a Option<T>, name: &'static str) -> Result<&'a T, EngineError> {
-            opt.as_ref().ok_or(EngineError::ApiMissing(name))
-        }
-        let setup = need(&api.setup, "setup")?;
-        let set_notification_handler = need(&api.set_notification_handler, "set_notification_handler")?;
-        let initialize = need(&api.initialize, "initialize")?;
-        let start_maintenance = need(&api.start_maintenance, "start_maintenance")?;
-        let join_maintenance_thread = need(&api.join_maintenance_thread, "join_maintenance_thread")?;
-        let _create_session = need(&api.create_session, "create_session")?;
-
-        // CString 必须活过 setup 与 initialize 两次调用
-        let shared = config
-            .shared_data_dir
-            .as_ref()
-            .map(|p| CString::new(p.to_string_lossy().as_bytes()))
-            .transpose()
-            .map_err(|_| EngineError::ApiCall("shared_data_dir 含非法字符"))?;
-        let user = CString::new(config.user_data_dir.to_string_lossy().as_bytes())
-            .map_err(|_| EngineError::ApiCall("user_data_dir 含非法字符"))?;
-        let dist_name = CString::new("HengIME").unwrap();
-        let dist_code = CString::new("heng").unwrap();
-        let dist_ver = CString::new(env!("CARGO_PKG_VERSION")).unwrap();
-        let app_name = CString::new("rime.heng").unwrap();
-
-        let mut traits = rime_ffi::RimeTraits::zeroed();
-        traits.init_data_size();
-        traits.shared_data_dir = shared.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-        traits.user_data_dir = user.as_ptr();
-        traits.distribution_name = dist_name.as_ptr();
-        traits.distribution_code_name = dist_code.as_ptr();
-        traits.distribution_version = dist_ver.as_ptr();
-        traits.app_name = app_name.as_ptr();
-        traits.min_log_level = config.min_log_level;
-
-        // rime-ice 的 corrector（错音纠正）、emoji、日期等能力全部依赖 librime-lua 插件。
-        // 插件是独立 dylib，必须在 setup 之前 dlopen 进来（它靠构造器注册组件），
-        // 否则所有 lua_* 组件静默缺失 —— 表现为打错拼音完全没有候选。
-        #[cfg(target_os = "macos")]
-        unsafe fn load_rime_plugins() {
-            use std::ffi::CString;
-            use std::os::raw::{c_char, c_int, c_void};
-            extern "C" {
-                fn dlopen(path: *const c_char, flag: c_int) -> *mut c_void;
+        #[cfg(feature = "librime")]
+        let rime_api = OnceLock::new();
+        let native = OnceLock::new();
+        match backend {
+            EngineBackend::Native => {
+                let n = native::NativeBackend::new(&config)?;
+                let _ = native.set(n);
             }
-            const RTLD_NOW: c_int = 2;
-            const RTLD_GLOBAL: c_int = 8;
-            let Ok(exe) = std::env::current_exe() else { return };
-            let Some(contents) = exe.parent().and_then(|p| p.parent()) else { return };
-            let dir = contents.join("Frameworks/rime-plugins");
-            for name in ["librime-lua.dylib"] {
-                let path = dir.join(name);
-                let Some(p) = path.to_str() else { continue };
-                if let Ok(c) = CString::new(p) {
-                    let _ = dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
+            EngineBackend::Rime => {
+                #[cfg(feature = "librime")]
+                {
+                    let ptr = init_librime_api(
+                        config.shared_data_dir.as_deref(),
+                        &config.user_data_dir,
+                        config.min_log_level,
+                    )?;
+                    let _ = rime_api.set(ptr);
                 }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        unsafe {
-            load_rime_plugins();
-        }
-
-        unsafe {
-            setup(&mut traits);
-            set_notification_handler(Some(on_notify), std::ptr::null_mut());
-            initialize(&mut traits);
-            // full_check = TRUE：启动时检查配置/方案 mtime 变化并自动重新部署
-            start_maintenance(rime_ffi::TRUE);
-            join_maintenance_thread();
-        }
-
-        // 对齐官方 WeaselDeployer（Configurator.cpp: deploy_config_file("weasel.yaml")）
-        // 与官方 Squirrel（SquirrelApplicationDelegate.startRime: deploy_config_file("squirrel.yaml")）：
-        // librime 的 "config" 组件只读 staging 目录，标准部署只处理 default.yaml 与
-        // 各方案，外壳样式配置 weasel.yaml / squirrel.yaml 必须显式编译进 staging 才能
-        // 被 config_open 读到。shared 目录无对应文件时失败返回 False，无害。
-        if let Some(deploy_config_file) = api.deploy_config_file.as_ref() {
-            for name in ["weasel.yaml", "squirrel.yaml", "heng.yaml"] {
-                let name = CString::new(name).unwrap();
-                let version_key = CString::new("config_version").unwrap();
-                unsafe { deploy_config_file(name.as_ptr(), version_key.as_ptr()) };
+                #[cfg(not(feature = "librime"))]
+                {
+                    return Err(EngineError::ApiMissing(
+                        "librime（当前构建未启用 librime feature）",
+                    ));
+                }
             }
         }
 
         Ok(Engine {
-            api: api as *const rime_ffi::RimeApi,
+            active_backend: AtomicU8::new(backend.as_u8()),
+            #[cfg(feature = "librime")]
+            rime_api,
+            #[cfg(feature = "librime")]
+            init_rime_lock: Mutex::new(()),
+            native,
+            #[cfg(feature = "librime")]
+            init_native_lock: Mutex::new(()),
+            min_log_level: config.min_log_level,
             user_data_dir: config.user_data_dir,
             shared_data_dir: config.shared_data_dir,
-            typo_cache: std::sync::Mutex::new(None),
-            word_map: std::sync::Mutex::new(None),
+            live_sessions: Mutex::new(HashSet::new()),
+            #[cfg(feature = "librime")]
+            native_to_rime_sid: Mutex::new(HashMap::new()),
+            native_config_handles: Mutex::new(HashSet::new()),
+            native_iter_handles: Mutex::new(HashSet::new()),
+            #[cfg(feature = "librime")]
+            typo_cache: Mutex::new(None),
+            #[cfg(feature = "librime")]
+            word_map: Mutex::new(None),
         })
     }
 
+    #[inline]
+    pub fn backend(&self) -> EngineBackend {
+        EngineBackend::from_u8(self.active_backend.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn is_native(&self) -> bool {
+        #[cfg(not(feature = "librime"))]
+        {
+            true
+        }
+        #[cfg(feature = "librime")]
+        {
+            self.backend() == EngineBackend::Native
+        }
+    }
+
+    #[cfg(feature = "librime")]
+    fn ensure_native(&self) -> Result<&native::NativeBackend, EngineError> {
+        if let Some(n) = self.native.get() {
+            return Ok(n);
+        }
+        let _guard = self.init_native_lock.lock_unpoisoned();
+        if let Some(n) = self.native.get() {
+            return Ok(n);
+        }
+        let cfg = EngineConfig {
+            shared_data_dir: self.shared_data_dir.clone(),
+            user_data_dir: self.user_data_dir.clone(),
+            min_log_level: self.min_log_level,
+        };
+        let n = native::NativeBackend::new(&cfg)?;
+        let _ = self.native.set(n);
+        Ok(self.native.get().unwrap())
+    }
+
+    #[cfg(not(feature = "librime"))]
+    fn ensure_native(&self) -> Result<&native::NativeBackend, EngineError> {
+        Ok(self.native_ref())
+    }
+
+    #[cfg(feature = "librime")]
+    fn ensure_rime(&self) -> Result<&rime_ffi::RimeApi, EngineError> {
+        if let Some(&ptr) = self.rime_api.get() {
+            return Ok(unsafe { &*(ptr as *const rime_ffi::RimeApi) });
+        }
+        let _guard = self.init_rime_lock.lock_unpoisoned();
+        if let Some(&ptr) = self.rime_api.get() {
+            return Ok(unsafe { &*(ptr as *const rime_ffi::RimeApi) });
+        }
+        let ptr = init_librime_api(
+            self.shared_data_dir.as_deref(),
+            &self.user_data_dir,
+            self.min_log_level,
+        )?;
+        let _ = self.rime_api.set(ptr);
+        Ok(unsafe { &*(ptr as *const rime_ffi::RimeApi) })
+    }
+
+    #[inline]
+    fn native_ref(&self) -> &native::NativeBackend {
+        self.native.get().expect("native backend not initialized")
+    }
+
+    #[cfg(feature = "librime")]
+    #[inline]
     fn api(&self) -> &rime_ffi::RimeApi {
-        unsafe { &*self.api }
+        let ptr = *self.rime_api.get().expect("rime backend not initialized");
+        unsafe { &*(ptr as *const rime_ffi::RimeApi) }
+    }
+
+    /// 将对外会话 ID 解析为 librime 内部会话 ID（原生启动后再切回 Rime 时走映射表）。
+    #[cfg(feature = "librime")]
+    #[inline]
+    fn rime_sid(&self, id: RimeSessionId) -> RimeSessionId {
+        self.native_to_rime_sid
+            .lock_unpoisoned()
+            .get(&id)
+            .copied()
+            .unwrap_or(id)
+    }
+
+    /// 运行时热切换核心引擎（`Rime` ↔ `Native`），免重启、保留现有会话的常用开关状态。
+    /// 调用方须持有 `OP_LOCK`。
+    pub fn switch_backend(&self, target: EngineBackend) -> Result<(), EngineError> {
+        if self.backend() == target {
+            return Ok(());
+        }
+        #[cfg(not(feature = "librime"))]
+        if target == EngineBackend::Rime {
+            return Err(EngineError::ApiMissing(
+                "librime（当前构建未启用 librime feature）",
+            ));
+        }
+
+        const SYNC_OPTS: &[&str] = &[
+            "ascii_mode",
+            "ascii_punct",
+            "full_shape",
+            "traditionalization",
+        ];
+
+        let live: Vec<RimeSessionId> = self.live_sessions.lock_unpoisoned().iter().copied().collect();
+        let mut saved_opts: Vec<(RimeSessionId, Vec<(&'static str, bool)>)> =
+            Vec::with_capacity(live.len());
+        for &id in &live {
+            let mut opts = Vec::with_capacity(SYNC_OPTS.len());
+            for &k in SYNC_OPTS {
+                if let Ok(v) = self.get_option(id, k) {
+                    opts.push((k, v));
+                }
+            }
+            let _ = self.clear_composition(id);
+            saved_opts.push((id, opts));
+        }
+
+        match target {
+            EngineBackend::Native => {
+                // 若首次从 Rime 热切到 Native 且尚未生成原生用户词库，先触发一次 Rime 导出，
+                // 让 UserDb::open 自动无缝继承老用户的历史词频。
+                #[cfg(feature = "librime")]
+                {
+                    let snap = self.user_data_dir.join("rime_ice.heng_userdb.txt");
+                    let wal = self.user_data_dir.join("rime_ice.heng_userdb.wal");
+                    if self.rime_api.get().is_some() && !snap.exists() && !wal.exists() {
+                        let _ = self.sync_user_data_blocking();
+                    }
+                }
+                let n = self.ensure_native()?;
+                for (id, opts) in saved_opts {
+                    n.ensure_session(id);
+                    for (k, v) in opts {
+                        let _ = n.set_option(id, k, v);
+                    }
+                }
+            }
+            EngineBackend::Rime => {
+                #[cfg(feature = "librime")]
+                {
+                    let api = self.ensure_rime()?;
+                    let create = api
+                        .create_session
+                        .ok_or(EngineError::ApiMissing("create_session"))?;
+                    for (id, opts) in saved_opts {
+                        let rid = {
+                            let mut map = self.native_to_rime_sid.lock_unpoisoned();
+                            if let Some(&existing) = map.get(&id) {
+                                existing
+                            } else if id < 0x10000 {
+                                let new_rid = unsafe { create() };
+                                if new_rid == 0 {
+                                    return Err(EngineError::NoSession);
+                                }
+                                map.insert(id, new_rid);
+                                new_rid
+                            } else {
+                                id
+                            }
+                        };
+                        if let Some(set) = api.set_option.as_ref() {
+                            for (k, v) in opts {
+                                if let Ok(c) = CString::new(k) {
+                                    unsafe { set(rid, c.as_ptr(), v.into()) };
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "librime"))]
+                {
+                    let _ = saved_opts;
+                    return Err(EngineError::ApiMissing(
+                        "librime（当前构建未启用 librime feature）",
+                    ));
+                }
+            }
+        }
+
+        #[cfg(feature = "librime")]
+        {
+            *self.word_map.lock_unpoisoned() = None;
+            *self.typo_cache.lock_unpoisoned() = None;
+        }
+        self.active_backend.store(target.as_u8(), Ordering::Release);
+        Ok(())
     }
 
     /// 用户数据目录（选项持久化文件 heng_options.yaml 的落点）
@@ -422,39 +756,90 @@ impl Engine {
     /// 部署**不会**刷新已存在的会话（key_binder 等是建会话时读的），
     /// 需要配合 join_maintenance + reload_schema，见 global::deploy_now。
     pub fn redeploy_async(&self) -> bool {
-        match self.api().start_maintenance.as_ref() {
-            Some(sm) => unsafe { sm(rime_ffi::TRUE) == rime_ffi::TRUE },
-            None => false,
+        if self.is_native() {
+            self.native_ref().redeploy();
+            return true;
+        }
+        #[cfg(feature = "librime")]
+        {
+            match self.api().start_maintenance.as_ref() {
+                Some(sm) => unsafe { sm(rime_ffi::TRUE) == rime_ffi::TRUE },
+                None => false,
+            }
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            false
         }
     }
 
     /// 等后台 maintenance 线程结束（通常 1~2 秒）。只该在后台线程里调。
     pub fn join_maintenance(&self) {
+        if self.is_native() {
+            return;
+        }
+        #[cfg(feature = "librime")]
         if let Some(join) = self.api().join_maintenance_thread.as_ref() {
             unsafe { join() };
         }
     }
 
-    /// 原位重建会话（同一个方案 id 重新 ApplySchema，会话 id 不变）。
-    ///
-    /// 部署产物换了之后，老会话的处理器链还是旧的：key_binder 的翻页键、
-    /// schema_list 之类只在建会话时读一次。不重建的话，「改成逗号翻页」
-    /// 在当前会话里逗号照样直接上屏。
-    pub fn reload_schema(&self, id: RimeSessionId) -> Result<(), EngineError> {
-        let select = self
-            .api()
-            .select_schema
-            .ok_or(EngineError::ApiMissing("select_schema"))?;
-        let schema_id = self.get_status(id)?.schema_id;
-        let name =
-            CString::new(schema_id).map_err(|_| EngineError::ApiCall("select_schema"))?;
-        if unsafe { select(id, name.as_ptr()) } == rime_ffi::FALSE {
-            return Err(EngineError::ApiCall("select_schema"));
+    /// 切换指定会话的活动方案（支持全拼 `rime_ice` 及全 7 种雾凇双拼方案）。
+    pub fn select_schema(&self, id: RimeSessionId, schema_id: &str) -> Result<bool, EngineError> {
+        if self.is_native() {
+            return self.native_ref().select_schema(id, schema_id);
         }
-        Ok(())
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let select = self
+                .api()
+                .select_schema
+                .ok_or(EngineError::ApiMissing("select_schema"))?;
+            let name =
+                CString::new(schema_id).map_err(|_| EngineError::ApiCall("select_schema"))?;
+            Ok(unsafe { select(rid, name.as_ptr()) == rime_ffi::TRUE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, schema_id);
+            Ok(false)
+        }
+    }
+
+    /// 原位重建会话（同一个方案 id 重新 ApplySchema，会话 id 不变）。
+    pub fn reload_schema(&self, id: RimeSessionId) -> Result<(), EngineError> {
+        if self.is_native() {
+            return self.native_ref().reload_schema(id);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let select = self
+                .api()
+                .select_schema
+                .ok_or(EngineError::ApiMissing("select_schema"))?;
+            let schema_id = self.get_status(id)?.schema_id;
+            let name =
+                CString::new(schema_id).map_err(|_| EngineError::ApiCall("select_schema"))?;
+            if unsafe { select(rid, name.as_ptr()) } == rime_ffi::FALSE {
+                return Err(EngineError::ApiCall("select_schema"));
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = id;
+            Ok(())
+        }
     }
 
     pub fn redeploy(&self) {
+        if self.is_native() {
+            self.native_ref().redeploy();
+            return;
+        }
+        #[cfg(feature = "librime")]
         if let (Some(sm), Some(join)) = (
             self.api().start_maintenance.as_ref(),
             self.api().join_maintenance_thread.as_ref(),
@@ -467,35 +852,51 @@ impl Engine {
     }
 
     pub fn create_session(&self) -> Result<Session<'_>, EngineError> {
-        let create = self
-            .api()
-            .create_session
-            .ok_or(EngineError::ApiMissing("create_session"))?;
-        let id = unsafe { create() };
-        if id == 0 {
-            return Err(EngineError::NoSession);
-        }
+        let id = if self.is_native() {
+            self.native_ref().create_session_id()
+        } else {
+            #[cfg(feature = "librime")]
+            {
+                let create = self
+                    .api()
+                    .create_session
+                    .ok_or(EngineError::ApiMissing("create_session"))?;
+                let id = unsafe { create() };
+                if id == 0 {
+                    return Err(EngineError::NoSession);
+                }
+                id
+            }
+            #[cfg(not(feature = "librime"))]
+            {
+                return Err(EngineError::NoSession);
+            }
+        };
+        self.live_sessions.lock_unpoisoned().insert(id);
         Ok(Session {
             engine: self,
             id,
             closed: false,
         })
         .inspect(|_| {
-            // 事件触发（§6.1 拉取侧）：会话创建 = 用户开始在这个设备上输入，
-            // 正是"需要别人词库"的时刻。钩子内部自带间隔闸与未配置短路，
-            // 轻拉取在后台线程执行且不碰 librime，对本调用零阻塞。
             crate::sync::notify_session_started();
         })
     }
 
     /// 探测专用会话：不触发 [`crate::sync::notify_session_started`]。
-    /// （手误纠正一次要开好几个临时会话，走普通入口会反复触发同步钩子）
+    #[cfg(feature = "librime")]
     fn create_session_quiet(&self) -> Option<Session<'_>> {
-        let create = self.api().create_session.as_ref()?;
-        let id = unsafe { create() };
-        if id == 0 {
-            return None;
-        }
+        let id = if self.is_native() {
+            self.native_ref().create_session_id()
+        } else {
+            let create = self.api().create_session.as_ref()?;
+            let id = unsafe { create() };
+            if id == 0 {
+                return None;
+            }
+            id
+        };
+        self.live_sessions.lock_unpoisoned().insert(id);
         Some(Session {
             engine: self,
             id,
@@ -503,50 +904,92 @@ impl Engine {
         })
     }
 
-    /// 直接销毁一个 librime 会话（供会话注册表使用，不经过 [`Session`]）。
+    /// 直接销毁一个会话（供会话注册表使用，不经过 [`Session`]）。
     pub(crate) fn destroy_session(&self, id: RimeSessionId) {
-        if let Some(destroy) = self.api().destroy_session.as_ref() {
-            unsafe { destroy(id) };
+        self.live_sessions.lock_unpoisoned().remove(&id);
+        if let Some(n) = self.native.get() {
+            n.destroy_session(id);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let mapped = self.native_to_rime_sid.lock_unpoisoned().remove(&id);
+            if let Some(&ptr) = self.rime_api.get() {
+                let api = unsafe { &*(ptr as *const rime_ffi::RimeApi) };
+                if let Some(destroy) = api.destroy_session.as_ref() {
+                    if let Some(rid) = mapped {
+                        unsafe { destroy(rid) };
+                    } else if id >= 0x10000 {
+                        unsafe { destroy(id) };
+                    }
+                }
+            }
         }
     }
 
     pub fn version(&self) -> Option<String> {
-        let api = self.api();
-        let get_version = api.get_version.as_ref()?;
-        unsafe { cstr_to_string(get_version()) }
+        if self.is_native() {
+            return self.native_ref().version();
+        }
+        #[cfg(feature = "librime")]
+        {
+            let api = self.api();
+            let get_version = api.get_version.as_ref()?;
+            unsafe { cstr_to_string(get_version()) }
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            None
+        }
     }
 
     /// 进程退出前调用。调用后本进程内不得再使用任何 librime 接口。
     pub fn finalize(&self) {
-        if let Some(finalize) = self.api().finalize.as_ref() {
-            unsafe { finalize() };
+        if let Some(n) = self.native.get() {
+            n.finalize();
+        }
+        #[cfg(feature = "librime")]
+        if let Some(&ptr) = self.rime_api.get() {
+            let api = unsafe { &*(ptr as *const rime_ffi::RimeApi) };
+            if let Some(finalize) = api.finalize.as_ref() {
+                unsafe { finalize() };
+            }
         }
     }
 
     pub fn schema_list(&self) -> Vec<(String, String)> {
-        let api = self.api();
-        let (Some(get_list), Some(free_list)) =
-            (api.get_schema_list.as_ref(), api.free_schema_list.as_ref())
-        else {
-            return Vec::new();
-        };
-        unsafe {
-            let mut list = rime_ffi::RimeSchemaList {
-                size: 0,
-                list: std::ptr::null_mut(),
-            };
-            if get_list(&mut list) == rime_ffi::FALSE {
+        if self.is_native() {
+            return self.native_ref().schema_list();
+        }
+        #[cfg(feature = "librime")]
+        {
+            let api = self.api();
+            let (Some(get_list), Some(free_list)) =
+                (api.get_schema_list.as_ref(), api.free_schema_list.as_ref())
+            else {
                 return Vec::new();
+            };
+            unsafe {
+                let mut list = rime_ffi::RimeSchemaList {
+                    size: 0,
+                    list: std::ptr::null_mut(),
+                };
+                if get_list(&mut list) == rime_ffi::FALSE {
+                    return Vec::new();
+                }
+                let mut out = Vec::with_capacity(list.size);
+                for i in 0..list.size {
+                    let item = list.list.add(i);
+                    let id = cstr_to_string((*item).schema_id).unwrap_or_default();
+                    let name = cstr_to_string((*item).name).unwrap_or_default();
+                    out.push((id, name));
+                }
+                free_list(&mut list);
+                out
             }
-            let mut out = Vec::with_capacity(list.size);
-            for i in 0..list.size {
-                let item = list.list.add(i);
-                let id = cstr_to_string((*item).schema_id).unwrap_or_default();
-                let name = cstr_to_string((*item).name).unwrap_or_default();
-                out.push((id, name));
-            }
-            free_list(&mut list);
-            out
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            Vec::new()
         }
     }
 
@@ -558,11 +1001,23 @@ impl Engine {
         keycode: std::os::raw::c_int,
         modifier: std::os::raw::c_int,
     ) -> Result<bool, EngineError> {
-        let process = self
-            .api()
-            .process_key
-            .ok_or(EngineError::ApiMissing("process_key"))?;
-        Ok(unsafe { process(id, keycode, modifier) == rime_ffi::TRUE })
+        if self.is_native() {
+            return self.native_ref().process_key(id, keycode, modifier);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let process = self
+                .api()
+                .process_key
+                .ok_or(EngineError::ApiMissing("process_key"))?;
+            Ok(unsafe { process(rid, keycode, modifier) == rime_ffi::TRUE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, keycode, modifier);
+            Ok(false)
+        }
     }
 
     pub fn simulate_key_sequence(
@@ -570,57 +1025,76 @@ impl Engine {
         id: RimeSessionId,
         key_sequence: &str,
     ) -> Result<bool, EngineError> {
-        let simulate = self
-            .api()
-            .simulate_key_sequence
-            .ok_or(EngineError::ApiMissing("simulate_key_sequence"))?;
-        let seq = CString::new(key_sequence)
-            .map_err(|_| EngineError::ApiCall("按键序列含非法字符"))?;
-        Ok(unsafe { simulate(id, seq.as_ptr()) == rime_ffi::TRUE })
+        if self.is_native() {
+            return self.native_ref().simulate_key_sequence(id, key_sequence);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let simulate = self
+                .api()
+                .simulate_key_sequence
+                .ok_or(EngineError::ApiMissing("simulate_key_sequence"))?;
+            let seq = CString::new(key_sequence)
+                .map_err(|_| EngineError::ApiCall("按键序列含非法字符"))?;
+            Ok(unsafe { simulate(rid, seq.as_ptr()) == rime_ffi::TRUE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, key_sequence);
+            Ok(false)
+        }
     }
 
     pub fn get_context(&self, id: RimeSessionId) -> Result<ContextSnapshot, EngineError> {
-        let mut snap = self.context_raw(id)?;
-        // 只剩「原样上屏」说明整串拼音都翻译不出来（如 ix）：试着按手误纠正
-        if snap.candidates.len() == 1 && snap.candidates[0].fallback {
-            self.fill_typo_candidates(&mut snap, id);
+        if self.is_native() {
+            return self.native_ref().get_context(id);
         }
-        // 词表改造（只第 1 页）：英文整词优先 + 表情候选。
-        // 结果附带 display→rime 映射，选词时要把界面下标还原回 librime 下标。
-        if snap.page_no == 0 {
-            let order = apply_word_overrides(&mut snap.candidates, snap.page_no, &snap.preedit);
-            if order.is_empty() {
-                *self.word_map.lock().unwrap() = None;
-            } else {
-                // 高亮：默认选中项要落在「顶到最前的那一个」上。
-                // 原来按 librime 下标回溯位置，会把默认选中挪到第 3 个
-                // （ok → ok/👌/偶看，却高亮偶看）。
-                let hl = snap.highlighted.max(0) as usize;
-                if hl > 0 {
-                    if let Some(pos) = order.iter().position(|o| *o == Some(hl)) {
-                        snap.highlighted = pos as i32;
+        #[cfg(feature = "librime")]
+        {
+            let mut snap = self.context_raw(id)?;
+            // 只剩「原样上屏」说明整串拼音都翻译不出来（如 ix）：试着按手误纠正
+            if snap.candidates.len() == 1 && snap.candidates[0].fallback {
+                self.fill_typo_candidates(&mut snap, id);
+            }
+            // 词表改造（只第 1 页）：英文整词优先 + 表情候选。
+            // 结果附带 display→rime 映射，选词时要把界面下标还原回 librime 下标。
+            if snap.page_no == 0 {
+                let order = apply_word_overrides(&mut snap.candidates, snap.page_no, &snap.preedit);
+                if order.is_empty() {
+                    *self.word_map.lock_unpoisoned() = None;
+                } else {
+                    let hl = snap.highlighted.max(0) as usize;
+                    if hl > 0 {
+                        if let Some(pos) = order.iter().position(|o| *o == Some(hl)) {
+                            snap.highlighted = pos as i32;
+                        }
+                    }
+                    let k = order.iter().filter(|o| o.is_none()).count();
+                    let len0 = order.len();
+                    *self.word_map.lock_unpoisoned() = Some((id, len0, k, order.clone()));
+                    snap.order = order;
+                    if !snap.select_labels.is_empty() {
+                        let old = std::mem::take(&mut snap.select_labels);
+                        snap.select_labels = snap
+                            .order
+                            .iter()
+                            .map(|o| o.and_then(|r| old.get(r).cloned()).unwrap_or_default())
+                            .collect();
                     }
                 }
-                let k = order.iter().filter(|o| o.is_none()).count();
-                let len0 = order.len();
-                *self.word_map.lock().unwrap() = Some((id, len0, k, order.clone()));
-                snap.order = order;
-                // 选键标签按 librime 候选下标排列，插入合成项后要跟着重排，
-                // 否则界面上的「选键」会贴到别的候选上（合成项没有标签 → 空）
-                if !snap.select_labels.is_empty() {
-                    let old = std::mem::take(&mut snap.select_labels);
-                    snap.select_labels = snap
-                        .order
-                        .iter()
-                        .map(|o| o.and_then(|r| old.get(r).cloned()).unwrap_or_default())
-                        .collect();
-                }
             }
+            Ok(snap)
         }
-        Ok(snap)
+        #[cfg(not(feature = "librime"))]
+        {
+            Err(EngineError::SessionNotFound(id))
+        }
     }
 
+    #[cfg(feature = "librime")]
     fn context_raw(&self, id: RimeSessionId) -> Result<ContextSnapshot, EngineError> {
+        let rid = self.rime_sid(id);
         let api = self.api();
         let get_context = api
             .get_context
@@ -631,7 +1105,7 @@ impl Engine {
         unsafe {
             let mut ctx = rime_ffi::RimeContext::zeroed();
             ctx.init_data_size();
-            if get_context(id, &mut ctx) == rime_ffi::FALSE {
+            if get_context(rid, &mut ctx) == rime_ffi::FALSE {
                 free_context(&mut ctx);
                 return Err(EngineError::SessionNotFound(id));
             }
@@ -642,6 +1116,7 @@ impl Engine {
     }
 
     /// 手误纠正：对完全翻译不出来的输入做一次编辑距离变换，用临时会话探测结果。
+    #[cfg(feature = "librime")]
     fn fill_typo_candidates(&self, snap: &mut ContextSnapshot, id: RimeSessionId) {
         let input = snap.preedit.trim().to_string();
         if input.is_empty() || input.len() > 24 { return; }
@@ -650,7 +1125,8 @@ impl Engine {
         let schema_id = status.schema_id;
         let cache_key = format!("{schema_id}\u{1}{input}");
         // 同一串只算一次：get_context 会被调用得很频繁
-        if let Ok(guard) = self.typo_cache.lock() {
+        {
+            let guard = self.typo_cache.lock_unpoisoned();
             if let Some((key, cached)) = guard.as_ref() {
                 if *key == cache_key {
                     snap.candidates.extend(cached.iter().cloned());
@@ -676,12 +1152,14 @@ impl Engine {
             if generated.len() >= 4 { break; }
         }
         snap.candidates.extend(generated.iter().cloned());
-        if let Ok(mut guard) = self.typo_cache.lock() {
+        {
+            let mut guard = self.typo_cache.lock_unpoisoned();
             *guard = Some((cache_key, generated));
         }
     }
 
     /// 在临时会话里跑一遍候选拼音串（同一个方案），避免污染当前会话
+    #[cfg(feature = "librime")]
     fn probe_variant(&self, schema_id: &str, keys: &str, limit: usize) -> Vec<Candidate> {
         let Some(sess) = self.create_session_quiet() else { return Vec::new() };
         let sid = sess.rime_id();
@@ -704,99 +1182,143 @@ impl Engine {
 
     /// 取回并消费已产生的上屏文本。空字符串表示本次调用无上屏内容。
     pub fn get_commit(&self, id: RimeSessionId) -> Result<String, EngineError> {
-        let api = self.api();
-        let get_commit = api
-            .get_commit
-            .ok_or(EngineError::ApiMissing("get_commit"))?;
-        let free_commit = api
-            .free_commit
-            .ok_or(EngineError::ApiMissing("free_commit"))?;
-        unsafe {
-            let mut commit = rime_ffi::RimeCommit::zeroed();
-            commit.init_data_size();
-            if get_commit(id, &mut commit) == rime_ffi::FALSE {
+        if self.is_native() {
+            return self.native_ref().get_commit(id);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let api = self.api();
+            let get_commit = api
+                .get_commit
+                .ok_or(EngineError::ApiMissing("get_commit"))?;
+            let free_commit = api
+                .free_commit
+                .ok_or(EngineError::ApiMissing("free_commit"))?;
+            unsafe {
+                let mut commit = rime_ffi::RimeCommit::zeroed();
+                commit.init_data_size();
+                if get_commit(rid, &mut commit) == rime_ffi::FALSE {
+                    free_commit(&mut commit);
+                    return Ok(String::new());
+                }
+                let text = cstr_to_string(commit.text).unwrap_or_default();
                 free_commit(&mut commit);
-                return Ok(String::new());
+                if !text.is_empty() {
+                    crate::sync::record_commit(text.chars().count());
+                }
+                Ok(text)
             }
-            let text = cstr_to_string(commit.text).unwrap_or_default();
-            free_commit(&mut commit);
-            // 事件触发（§6.1 上传侧）：本方法是所有上屏路径（按键上屏 /
-            // UI 点选 / CLI）的唯一汇合点，在这里按上屏字数累计触发信号。
-            // 钩子内部热路径只有一次原子加，未配置/停用时零开销。
-            if !text.is_empty() {
-                crate::sync::record_commit(text.chars().count());
-            }
-            Ok(text)
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = id;
+            Ok(String::new())
         }
     }
 
     pub fn get_status(&self, id: RimeSessionId) -> Result<StatusSnapshot, EngineError> {
-        let api = self.api();
-        let get_status = api
-            .get_status
-            .ok_or(EngineError::ApiMissing("get_status"))?;
-        let free_status = api
-            .free_status
-            .ok_or(EngineError::ApiMissing("free_status"))?;
-        unsafe {
-            let mut st = rime_ffi::RimeStatus::zeroed();
-            st.init_data_size();
-            if get_status(id, &mut st) == rime_ffi::FALSE {
+        if self.is_native() {
+            return self.native_ref().get_status(id);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let api = self.api();
+            let get_status = api
+                .get_status
+                .ok_or(EngineError::ApiMissing("get_status"))?;
+            let free_status = api
+                .free_status
+                .ok_or(EngineError::ApiMissing("free_status"))?;
+            unsafe {
+                let mut st = rime_ffi::RimeStatus::zeroed();
+                st.init_data_size();
+                if get_status(rid, &mut st) == rime_ffi::FALSE {
+                    free_status(&mut st);
+                    return Err(EngineError::SessionNotFound(id));
+                }
+                let snapshot = StatusSnapshot {
+                    schema_id: cstr_to_string(st.schema_id).unwrap_or_default(),
+                    schema_name: cstr_to_string(st.schema_name).unwrap_or_default(),
+                    is_disabled: st.is_disabled != rime_ffi::FALSE,
+                    is_composing: st.is_composing != rime_ffi::FALSE,
+                    is_ascii_mode: st.is_ascii_mode != rime_ffi::FALSE,
+                    is_full_shape: st.is_full_shape != rime_ffi::FALSE,
+                    is_simplified: st.is_simplified != rime_ffi::FALSE,
+                    is_traditional: st.is_traditional != rime_ffi::FALSE,
+                    is_ascii_punct: st.is_ascii_punct != rime_ffi::FALSE,
+                };
                 free_status(&mut st);
-                return Err(EngineError::SessionNotFound(id));
+                Ok(snapshot)
             }
-            let snapshot = StatusSnapshot {
-                schema_id: cstr_to_string(st.schema_id).unwrap_or_default(),
-                schema_name: cstr_to_string(st.schema_name).unwrap_or_default(),
-                is_disabled: st.is_disabled != rime_ffi::FALSE,
-                is_composing: st.is_composing != rime_ffi::FALSE,
-                is_ascii_mode: st.is_ascii_mode != rime_ffi::FALSE,
-                is_full_shape: st.is_full_shape != rime_ffi::FALSE,
-                is_simplified: st.is_simplified != rime_ffi::FALSE,
-                is_traditional: st.is_traditional != rime_ffi::FALSE,
-                is_ascii_punct: st.is_ascii_punct != rime_ffi::FALSE,
-            };
-            free_status(&mut st);
-            Ok(snapshot)
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            Err(EngineError::SessionNotFound(id))
         }
     }
 
     pub fn clear_composition(&self, id: RimeSessionId) -> Result<(), EngineError> {
-        let clear = self
-            .api()
-            .clear_composition
-            .ok_or(EngineError::ApiMissing("clear_composition"))?;
-        unsafe { clear(id) };
-        Ok(())
+        if self.is_native() {
+            return self.native_ref().clear_composition(id);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let clear = self
+                .api()
+                .clear_composition
+                .ok_or(EngineError::ApiMissing("clear_composition"))?;
+            unsafe { clear(rid) };
+            Ok(())
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = id;
+            Ok(())
+        }
     }
 
     /// 选中当前页第 index 个候选（index 是界面显示序，含合成项）。
-    /// 返回 Ok(false) 表示未选中（越界/合成项需由调用方直接上屏）。
     pub fn select_candidate_on_current_page(
         &self,
         id: RimeSessionId,
         index: usize,
     ) -> Result<bool, EngineError> {
-        let target = match self.get_context(id) {
-            Ok(snap) if snap.page_no == 0 && !snap.order.is_empty() => {
-                match snap.order.get(index) {
-                    Some(Some(r)) => *r,
-                    Some(None) => return Ok(false), // 合成项：由 capi 直接上屏
-                    None => index,
+        if self.is_native() {
+            return self.native_ref().select_candidate_on_current_page(id, index);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let target = match self.get_context(id) {
+                Ok(snap) if snap.page_no == 0 && !snap.order.is_empty() => {
+                    match snap.order.get(index) {
+                        Some(Some(r)) => *r,
+                        Some(None) => return Ok(false), // 合成项：由 capi 直接上屏
+                        None => index,
+                    }
                 }
-            }
-            _ => index,
-        };
-        self.select_rime_page(id, target)
+                _ => index,
+            };
+            self.select_rime_page(id, target)
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, index);
+            Ok(false)
+        }
     }
 
     /// 页内按 librime 下标选词（不做显示映射）。
+    #[cfg(feature = "librime")]
     fn select_rime_page(&self, id: RimeSessionId, index: usize) -> Result<bool, EngineError> {
+        let rid = self.rime_sid(id);
         let select = self
             .api()
             .select_candidate_on_current_page
             .ok_or(EngineError::ApiMissing("select_candidate_on_current_page"))?;
-        Ok(unsafe { select(id, index) == rime_ffi::TRUE })
+        Ok(unsafe { select(rid, index) == rime_ffi::TRUE })
     }
 
     /// 遍历全部候选页收集所有候选词，完成后回到原页。
@@ -805,137 +1327,144 @@ impl Engine {
         &self,
         id: RimeSessionId,
     ) -> Result<(Vec<String>, i32), EngineError> {
-        const XK_PAGE_DOWN: i32 = 0xff56;
-        const XK_PAGE_UP: i32 = 0xff55;
-        let first = self.get_context(id)?;
-        // page_size 只能用 librime 的：候选列表现在可能含我们插入的合成项
-        // （英文/表情），用 len 兜底会把页长撑大、bar_base 与高亮错位
-        let page_size = if first.page_size > 0 {
-            first.page_size
-        } else {
-            first.candidates.len() as i32
+        if self.is_native() {
+            return self.native_ref().get_all_candidates(id);
         }
-        .max(1);
-        let mut all: Vec<String> = first
-            .candidates
-            .iter()
-            .filter(|c| !c.text.is_empty())
-            .map(|c| c.text.clone())
-            .collect();
-        // 翻页循环方案（如雾凇 Page_Down 绕回首页）需要记录已访问页号防绕圈；
-        // 注意 visited 不能在翻页前检查（当前页必在集合里 → 循环必立即退出，
-        // 只会收集到第一页——这正是"展开后词少"的根因），只在翻页后检查新页。
-        // 总量封顶防异常方案
-        let mut visited: std::collections::HashSet<i32> =
-            std::collections::HashSet::from([first.page_no]);
-        let mut walked = 0i32;
-        loop {
-            let snap = self.get_context(id)?;
-            if snap.candidates.is_empty() || snap.is_last_page {
-                break;
+        #[cfg(feature = "librime")]
+        {
+            const XK_PAGE_DOWN: i32 = 0xff56;
+            const XK_PAGE_UP: i32 = 0xff55;
+            let first = self.get_context(id)?;
+            let page_size = if first.page_size > 0 {
+                first.page_size
+            } else {
+                first.candidates.len() as i32
             }
-            if !self.process_key(id, XK_PAGE_DOWN, 0)? {
-                break;
+            .max(1);
+            let mut all: Vec<String> = first
+                .candidates
+                .iter()
+                .filter(|c| !c.text.is_empty())
+                .map(|c| c.text.clone())
+                .collect();
+            let mut visited: std::collections::HashSet<i32> =
+                std::collections::HashSet::from([first.page_no]);
+            let mut walked = 0i32;
+            loop {
+                let snap = self.get_context(id)?;
+                if snap.candidates.is_empty() || snap.is_last_page {
+                    break;
+                }
+                if !self.process_key(id, XK_PAGE_DOWN, 0)? {
+                    break;
+                }
+                walked += 1;
+                let after = self.get_context(id)?;
+                if after.candidates.is_empty() || visited.contains(&after.page_no) {
+                    break;
+                }
+                visited.insert(after.page_no);
+                all.extend(
+                    after
+                        .candidates
+                        .iter()
+                        .filter(|c| !c.text.is_empty())
+                        .map(|c| c.text.clone()),
+                );
+                if all.len() > 60 {
+                    break;
+                }
             }
-            walked += 1;
-            let after = self.get_context(id)?;
-            if after.candidates.is_empty() || visited.contains(&after.page_no) {
-                break; // 没翻动（到末页）或绕回已访问页：循环方案，停止
+            for _ in 0..walked {
+                let _ = self.process_key(id, XK_PAGE_UP, 0)?;
             }
-            visited.insert(after.page_no);
-            all.extend(
-                after
-                    .candidates
-                    .iter()
-                    .filter(|c| !c.text.is_empty())
-                    .map(|c| c.text.clone()),
-            );
-            if all.len() > 60 {
-                break;
-            }
+            Ok((all, page_size))
         }
-        for _ in 0..walked {
-            let _ = self.process_key(id, XK_PAGE_UP, 0)?;
+        #[cfg(not(feature = "librime"))]
+        {
+            Err(EngineError::SessionNotFound(id))
         }
-        Ok((all, page_size))
     }
 
     /// 单行横条候选（微信同款尽量充满一行）：**锚定菜单第一页**收集，凑满
-    /// want 个，取完翻回原页（翻页保序已用 pagetest 验证：PageDown/Up 不改
-    /// 页内高亮位）。锚定保证 ←→ 跨页移动高亮时列表不滚动（原第 6 个词不会
-    /// 变成第 1 个）。返回 (候选列表, 高亮全局序号, 列表首项全局序号)。
+    /// want 个，取完翻回原页。返回 (候选列表, 高亮全局序号, 列表首项全局序号)。
     pub fn get_bar_candidates(
         &self,
         id: RimeSessionId,
         want: usize,
     ) -> Result<(Vec<String>, i32, i32), EngineError> {
-        const XK_PAGE_DOWN: i32 = 0xff56;
-        const XK_PAGE_UP: i32 = 0xff55;
-        let first = self.get_context(id)?;
-        // 只认 librime 的页长：候选列表可能含我们插入的合成项（英文/表情），
-        // 用 len 兜底会让 base / 高亮序号整体偏移
-        let page_size = if first.page_size > 0 {
-            first.page_size
-        } else {
-            first.candidates.len() as i32
+        if self.is_native() {
+            return self.native_ref().get_bar_candidates(id, want);
         }
-        .max(1);
-        let orig_page = first.page_no;
-        let hl_page = first.highlighted.max(0);
-        let hl_global = orig_page * page_size + hl_page;
-        // 上翻到菜单第一页
-        for _ in 0..orig_page {
-            if !self.process_key(id, XK_PAGE_UP, 0)? {
-                break;
+        #[cfg(feature = "librime")]
+        {
+            const XK_PAGE_DOWN: i32 = 0xff56;
+            const XK_PAGE_UP: i32 = 0xff55;
+            let first = self.get_context(id)?;
+            let page_size = if first.page_size > 0 {
+                first.page_size
+            } else {
+                first.candidates.len() as i32
             }
+            .max(1);
+            let orig_page = first.page_no;
+            let hl_page = first.highlighted.max(0);
+            let hl_global = orig_page * page_size + hl_page;
+            for _ in 0..orig_page {
+                if !self.process_key(id, XK_PAGE_UP, 0)? {
+                    break;
+                }
+            }
+            let anchor = self.get_context(id)?;
+            let base = anchor.page_no * page_size;
+            let mut items: Vec<String> = anchor
+                .candidates
+                .iter()
+                .filter(|c| !c.text.is_empty())
+                .map(|c| c.text.clone())
+                .collect();
+            let target = want.max(((orig_page + 2) * page_size) as usize);
+            let mut fwd = 0i32;
+            while items.len() < target && fwd <= 8 {
+                let snap = self.get_context(id)?;
+                if snap.is_last_page {
+                    break;
+                }
+                if !self.process_key(id, XK_PAGE_DOWN, 0)? {
+                    break;
+                }
+                fwd += 1;
+                let after = self.get_context(id)?;
+                if after.candidates.is_empty() {
+                    break;
+                }
+                items.extend(
+                    after
+                        .candidates
+                        .iter()
+                        .filter(|c| !c.text.is_empty())
+                        .map(|c| c.text.clone()),
+                );
+            }
+            let cur_page = anchor.page_no + fwd;
+            if cur_page >= orig_page {
+                for _ in 0..(cur_page - orig_page) {
+                    let _ = self.process_key(id, XK_PAGE_UP, 0)?;
+                }
+            } else {
+                for _ in 0..(orig_page - cur_page) {
+                    let _ = self.process_key(id, XK_PAGE_DOWN, 0)?;
+                }
+            }
+            Ok((items, hl_global, base))
         }
-        let anchor = self.get_context(id)?;
-        let base = anchor.page_no * page_size;
-        let mut items: Vec<String> = anchor
-            .candidates
-            .iter()
-            .filter(|c| !c.text.is_empty())
-            .map(|c| c.text.clone())
-            .collect();
-        // 向后收集到 want 与「覆盖高亮所在页再多一页」的较大者
-        let target = want.max(((orig_page + 2) * page_size) as usize);
-        let mut fwd = 0i32;
-        while items.len() < target && fwd <= 8 {
-            let snap = self.get_context(id)?;
-            if snap.is_last_page {
-                break;
-            }
-            if !self.process_key(id, XK_PAGE_DOWN, 0)? {
-                break;
-            }
-            fwd += 1;
-            let after = self.get_context(id)?;
-            if after.candidates.is_empty() {
-                break;
-            }
-            items.extend(
-                after
-                    .candidates
-                    .iter()
-                    .filter(|c| !c.text.is_empty())
-                    .map(|c| c.text.clone()),
-            );
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = want;
+            Err(EngineError::SessionNotFound(id))
         }
-        // 翻回原页（当前在 anchor.page_no + fwd）
-        let cur_page = anchor.page_no + fwd;
-        if cur_page >= orig_page {
-            for _ in 0..(cur_page - orig_page) {
-                let _ = self.process_key(id, XK_PAGE_UP, 0)?;
-            }
-        } else {
-            for _ in 0..(orig_page - cur_page) {
-                let _ = self.process_key(id, XK_PAGE_DOWN, 0)?;
-            }
-        }
-        Ok((items, hl_global, base))
     }
 
-    /// 按全局序号选候选（跨页）：翻到目标页后在页内选中。
     /// 选候选；当候选列表里只有「原样上屏」兜底项时，直接提交当前输入串。
     pub fn select_candidate_any(
         &self,
@@ -961,39 +1490,48 @@ impl Engine {
         id: RimeSessionId,
         index: usize,
     ) -> Result<bool, EngineError> {
-        if let Ok(snap) = self.get_context(id) {
-            if !snap.order.is_empty() {
-                if index < snap.order.len() {
-                    return match snap.order[index] {
-                        Some(r) => self.select_rime_global(id, r),
-                        None => Ok(false), // 合成项：capi 侧直接上屏
+        if self.is_native() {
+            return self.native_ref().select_candidate_global(id, index);
+        }
+        #[cfg(feature = "librime")]
+        {
+            if let Ok(snap) = self.get_context(id) {
+                if !snap.order.is_empty() {
+                    if index < snap.order.len() {
+                        return match snap.order[index] {
+                            Some(r) => self.select_rime_global(id, r),
+                            None => Ok(false), // 合成项：capi 侧直接上屏
+                        };
+                    }
+                    let k = snap.order.iter().filter(|o| o.is_none()).count();
+                    return self.select_rime_global(id, index.saturating_sub(k));
+                }
+            }
+            let saved = {
+                let guard = self.word_map.lock_unpoisoned();
+                guard.as_ref().and_then(|(sid, len0, k, order)| {
+                    (*sid == id).then(|| (*len0, *k, order.clone()))
+                })
+            };
+            if let Some((len0, k, order)) = saved {
+                if index < len0 {
+                    return match order.get(index) {
+                        Some(Some(r)) => self.select_rime_global(id, *r),
+                        _ => Ok(false),
                     };
                 }
-                let k = snap.order.iter().filter(|o| o.is_none()).count();
                 return self.select_rime_global(id, index.saturating_sub(k));
             }
+            self.select_rime_global(id, index)
         }
-        // 当前页不是第 1 页时没有 order：用上次第 1 页记下的插入数还原。
-        // 先把数据拷出来再放手：select_rime_global → get_context 还会锁 word_map，
-        // 拿着 guard 调用会自锁死（std Mutex 不可重入）。
-        let saved = {
-            let guard = self.word_map.lock().unwrap();
-            guard.as_ref().and_then(|(sid, len0, k, order)| {
-                (*sid == id).then(|| (*len0, *k, order.clone()))
-            })
-        };
-        if let Some((len0, k, order)) = saved {
-            if index < len0 {
-                return match order.get(index) {
-                    Some(Some(r)) => self.select_rime_global(id, *r),
-                    _ => Ok(false),
-                };
-            }
-            return self.select_rime_global(id, index.saturating_sub(k));
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, index);
+            Ok(false)
         }
-        self.select_rime_global(id, index)
     }
 
+    #[cfg(feature = "librime")]
     fn select_rime_global(
         &self,
         id: RimeSessionId,
@@ -1002,7 +1540,6 @@ impl Engine {
         const XK_PAGE_DOWN: i32 = 0xff56;
         const XK_PAGE_UP: i32 = 0xff55;
         let snap = self.get_context(id)?;
-        // 同上：合成项会让 len > 真实页长，翻页目标会算错
         let page_size = if snap.page_size > 0 {
             snap.page_size
         } else {
@@ -1034,11 +1571,23 @@ impl Engine {
         id: RimeSessionId,
         index: usize,
     ) -> Result<bool, EngineError> {
-        let highlight = self
-            .api()
-            .highlight_candidate_on_current_page
-            .ok_or(EngineError::ApiMissing("highlight_candidate_on_current_page"))?;
-        Ok(unsafe { highlight(id, index) == rime_ffi::TRUE })
+        if self.is_native() {
+            return self.native_ref().highlight_candidate_on_current_page(id, index);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let highlight = self
+                .api()
+                .highlight_candidate_on_current_page
+                .ok_or(EngineError::ApiMissing("highlight_candidate_on_current_page"))?;
+            Ok(unsafe { highlight(rid, index) == rime_ffi::TRUE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, index);
+            Ok(false)
+        }
     }
 
     /// 高亮全局候选序号（跨页，librime 内部换页）。
@@ -1047,147 +1596,290 @@ impl Engine {
         id: RimeSessionId,
         index: usize,
     ) -> Result<bool, EngineError> {
-        let highlight = self
-            .api()
-            .highlight_candidate
-            .ok_or(EngineError::ApiMissing("highlight_candidate"))?;
-        Ok(unsafe { highlight(id, index) == rime_ffi::TRUE })
+        if self.is_native() {
+            return self.native_ref().highlight_candidate(id, index);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let highlight = self
+                .api()
+                .highlight_candidate
+                .ok_or(EngineError::ApiMissing("highlight_candidate"))?;
+            Ok(unsafe { highlight(rid, index) == rime_ffi::TRUE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, index);
+            Ok(false)
+        }
     }
 
     /// 翻页（backward = true 向前）。
     pub fn change_page(&self, id: RimeSessionId, backward: bool) -> Result<bool, EngineError> {
-        let change = self
-            .api()
-            .change_page
-            .ok_or(EngineError::ApiMissing("change_page"))?;
-        Ok(unsafe { change(id, backward.into()) == rime_ffi::TRUE })
+        if self.is_native() {
+            return self.native_ref().change_page(id, backward);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let change = self
+                .api()
+                .change_page
+                .ok_or(EngineError::ApiMissing("change_page"))?;
+            Ok(unsafe { change(rid, backward.into()) == rime_ffi::TRUE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, backward);
+            Ok(false)
+        }
     }
 
     /// 设置会话选项（如 ascii_mode / inline_preedit / vim_mode）。
     pub fn set_option(&self, id: RimeSessionId, option: &str, value: bool) -> Result<(), EngineError> {
-        let set = self
-            .api()
-            .set_option
-            .ok_or(EngineError::ApiMissing("set_option"))?;
-        let name =
-            CString::new(option).map_err(|_| EngineError::ApiCall("选项名含非法字符"))?;
-        unsafe { set(id, name.as_ptr(), value.into()) };
-        Ok(())
+        if self.is_native() {
+            return self.native_ref().set_option(id, option, value);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let set = self
+                .api()
+                .set_option
+                .ok_or(EngineError::ApiMissing("set_option"))?;
+            let name =
+                CString::new(option).map_err(|_| EngineError::ApiCall("选项名含非法字符"))?;
+            unsafe { set(rid, name.as_ptr(), value.into()) };
+            Ok(())
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, option, value);
+            Ok(())
+        }
     }
 
-    /// 读取会话选项。返回 Ok(None) 表示 librime API 不可用或调用失败。
+    /// 读取会话选项。
     pub fn get_option(&self, id: RimeSessionId, option: &str) -> Result<bool, EngineError> {
-        let get = self
-            .api()
-            .get_option
-            .ok_or(EngineError::ApiMissing("get_option"))?;
-        let name =
-            CString::new(option).map_err(|_| EngineError::ApiCall("选项名含非法字符"))?;
-        Ok(unsafe { get(id, name.as_ptr()) != rime_ffi::FALSE })
+        if self.is_native() {
+            return self.native_ref().get_option(id, option);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let get = self
+                .api()
+                .get_option
+                .ok_or(EngineError::ApiMissing("get_option"))?;
+            let name =
+                CString::new(option).map_err(|_| EngineError::ApiCall("选项名含非法字符"))?;
+            Ok(unsafe { get(rid, name.as_ptr()) != rime_ffi::FALSE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, option);
+            Ok(false)
+        }
     }
 
-    // ---------- 配置读取（librime RimeConfig 封装，供外壳加载样式/app_options） ----------
-    //
-    // 句柄语义：`RimeConfig.ptr` 直接透传给调用方（heng_config_t），
-    // open/close/get 之间的句柄必须配对使用；librime 会校验内部有效性。
-    // 所有调用与 librime 部署线程共享全局状态，须在 OP_LOCK 下执行（capi 层负责）。
-
-    /// 打开一个已部署/原始配置（如 "weasel"、"default"）。失败返回全零 RimeConfig。
+    /// 打开一个已部署/原始配置（如 "weasel"、"default"）。
     pub fn config_open(&self, config_id: &str) -> Result<rime_ffi::RimeConfig, EngineError> {
-        let open = self
-            .api()
-            .config_open
-            .ok_or(EngineError::ApiMissing("config_open"))?;
-        let id =
-            CString::new(config_id).map_err(|_| EngineError::ApiCall("config_id 含非法字符"))?;
-        let mut config = rime_ffi::RimeConfig {
-            ptr: std::ptr::null_mut(),
-        };
-        let ok = unsafe { open(id.as_ptr(), &mut config) == rime_ffi::TRUE };
-        if ok {
-            Ok(config)
-        } else {
+        if self.is_native() {
+            let cfg = self.native_ref().config_open(config_id)?;
+            self.native_config_handles
+                .lock_unpoisoned()
+                .insert(cfg.ptr as usize);
+            return Ok(cfg);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let open = self
+                .api()
+                .config_open
+                .ok_or(EngineError::ApiMissing("config_open"))?;
+            let id =
+                CString::new(config_id).map_err(|_| EngineError::ApiCall("config_id 含非法字符"))?;
+            let mut config = rime_ffi::RimeConfig {
+                ptr: std::ptr::null_mut(),
+            };
+            let ok = unsafe { open(id.as_ptr(), &mut config) == rime_ffi::TRUE };
+            if ok {
+                Ok(config)
+            } else {
+                Err(EngineError::ApiCall("config_open"))
+            }
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = config_id;
             Err(EngineError::ApiCall("config_open"))
         }
     }
 
-    /// 关闭配置并释放 librime 侧资源。
+    /// 关闭配置并释放对应后端资源。
     pub fn config_close(&self, config: &mut rime_ffi::RimeConfig) {
-        if let Some(close) = self.api().config_close.as_ref() {
-            unsafe { close(config) };
+        let ptr = config.ptr as usize;
+        if self.native_config_handles.lock_unpoisoned().remove(&ptr) {
+            if let Some(n) = self.native.get() {
+                n.config_close(config);
+            }
+            return;
+        }
+        #[cfg(feature = "librime")]
+        if let Some(&api_ptr) = self.rime_api.get() {
+            let api = unsafe { &*(api_ptr as *const rime_ffi::RimeApi) };
+            if let Some(close) = api.config_close.as_ref() {
+                unsafe { close(config) };
+            }
         }
         config.ptr = std::ptr::null_mut();
     }
 
-    /// 读字符串。返回 Some(len)：buf 足够时已写入并含 NUL；buf 不足时仅返回所需长度（len+1）。
+    /// 读字符串。返回 Some(len)：buf 足够时已写入并含 NUL；buf 不足时仅返回所需长度。
     pub fn config_get_string(
         &self,
         config: &rime_ffi::RimeConfig,
         key: &str,
         buf: &mut [u8],
     ) -> Option<usize> {
-        let get_cstr = self.api().config_get_cstring.as_ref()?;
-        let k = CString::new(key).ok()?;
-        unsafe {
-            let p = get_cstr(config as *const _ as *mut _, k.as_ptr());
-            if p.is_null() {
-                return None;
+        if self
+            .native_config_handles
+            .lock_unpoisoned()
+            .contains(&(config.ptr as usize))
+        {
+            return self.native.get()?.config_get_string(config, key, buf);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let get_cstr = self.api().config_get_cstring.as_ref()?;
+            let k = CString::new(key).ok()?;
+            unsafe {
+                let p = get_cstr(config as *const _ as *mut _, k.as_ptr());
+                if p.is_null() {
+                    return None;
+                }
+                let len = CStr::from_ptr(p).count_bytes();
+                if buf.len() > len {
+                    std::ptr::copy_nonoverlapping(p as *const u8, buf.as_mut_ptr(), len + 1);
+                }
+                Some(len)
             }
-            let len = CStr::from_ptr(p).count_bytes();
-            if buf.len() > len {
-                std::ptr::copy_nonoverlapping(p as *const u8, buf.as_mut_ptr(), len + 1);
-            }
-            Some(len)
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (key, buf);
+            None
         }
     }
 
     /// 读整数。None = 键不存在。
     pub fn config_get_int(&self, config: &rime_ffi::RimeConfig, key: &str) -> Option<i32> {
-        let get = self.api().config_get_int.as_ref()?;
-        let k = CString::new(key).ok()?;
-        let mut value: std::os::raw::c_int = 0;
-        let ok = unsafe { get(config as *const _ as *mut _, k.as_ptr(), &mut value) };
-        (ok == rime_ffi::TRUE).then_some(value)
+        if self
+            .native_config_handles
+            .lock_unpoisoned()
+            .contains(&(config.ptr as usize))
+        {
+            return self.native.get()?.config_get_int(config, key);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let get = self.api().config_get_int.as_ref()?;
+            let k = CString::new(key).ok()?;
+            let mut value: std::os::raw::c_int = 0;
+            let ok = unsafe { get(config as *const _ as *mut _, k.as_ptr(), &mut value) };
+            (ok == rime_ffi::TRUE).then_some(value)
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = key;
+            None
+        }
     }
 
     /// 读布尔。None = 键不存在。
     pub fn config_get_bool(&self, config: &rime_ffi::RimeConfig, key: &str) -> Option<bool> {
-        let get = self.api().config_get_bool.as_ref()?;
-        let k = CString::new(key).ok()?;
-        let mut value: rime_ffi::Bool = 0;
-        let ok = unsafe { get(config as *const _ as *mut _, k.as_ptr(), &mut value) };
-        (ok == rime_ffi::TRUE).then_some(value != rime_ffi::FALSE)
+        if self
+            .native_config_handles
+            .lock_unpoisoned()
+            .contains(&(config.ptr as usize))
+        {
+            return self.native.get()?.config_get_bool(config, key);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let get = self.api().config_get_bool.as_ref()?;
+            let k = CString::new(key).ok()?;
+            let mut value: rime_ffi::Bool = 0;
+            let ok = unsafe { get(config as *const _ as *mut _, k.as_ptr(), &mut value) };
+            (ok == rime_ffi::TRUE).then_some(value != rime_ffi::FALSE)
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = key;
+            None
+        }
     }
 
-    /// 读浮点。None = 键不存在。（v7：Squirrel 外壳读 chord_duration / 字号等）
+    /// 读浮点。None = 键不存在。
     pub fn config_get_double(&self, config: &rime_ffi::RimeConfig, key: &str) -> Option<f64> {
-        let get = self.api().config_get_double.as_ref()?;
-        let k = CString::new(key).ok()?;
-        let mut value: f64 = 0.0;
-        let ok = unsafe { get(config as *const _ as *mut _, k.as_ptr(), &mut value) };
-        (ok == rime_ffi::TRUE).then_some(value)
+        if self
+            .native_config_handles
+            .lock_unpoisoned()
+            .contains(&(config.ptr as usize))
+        {
+            return self.native.get()?.config_get_double(config, key);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let get = self.api().config_get_double.as_ref()?;
+            let k = CString::new(key).ok()?;
+            let mut value: f64 = 0.0;
+            let ok = unsafe { get(config as *const _ as *mut _, k.as_ptr(), &mut value) };
+            (ok == rime_ffi::TRUE).then_some(value)
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = key;
+            None
+        }
     }
 
-    /// 打开方案的已部署配置（RimeSchemaOpen，供外壳读方案级样式覆盖）。（v7）
+    /// 打开方案的已部署配置。
     pub fn schema_open(&self, schema_id: &str) -> Result<rime_ffi::RimeConfig, EngineError> {
-        let open = self
-            .api()
-            .schema_open
-            .ok_or(EngineError::ApiMissing("schema_open"))?;
-        let id =
-            CString::new(schema_id).map_err(|_| EngineError::ApiCall("schema_id 含非法字符"))?;
-        let mut config = rime_ffi::RimeConfig {
-            ptr: std::ptr::null_mut(),
-        };
-        let ok = unsafe { open(id.as_ptr(), &mut config) == rime_ffi::TRUE };
-        if ok {
-            Ok(config)
-        } else {
+        if self.is_native() {
+            let cfg = self.native_ref().schema_open(schema_id)?;
+            self.native_config_handles
+                .lock_unpoisoned()
+                .insert(cfg.ptr as usize);
+            return Ok(cfg);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let open = self
+                .api()
+                .schema_open
+                .ok_or(EngineError::ApiMissing("schema_open"))?;
+            let id =
+                CString::new(schema_id).map_err(|_| EngineError::ApiCall("schema_id 含非法字符"))?;
+            let mut config = rime_ffi::RimeConfig {
+                ptr: std::ptr::null_mut(),
+            };
+            let ok = unsafe { open(id.as_ptr(), &mut config) == rime_ffi::TRUE };
+            if ok {
+                Ok(config)
+            } else {
+                Err(EngineError::ApiCall("schema_open"))
+            }
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = schema_id;
             Err(EngineError::ApiCall("schema_open"))
         }
     }
 
-    /// 开始遍历 map 的直属子键。`iter` 指向调用方分配的 HengConfigIterator（布局同 librime）。
+    /// 开始遍历 map 的直属子键。
     ///
     /// # Safety
     /// `iter` 必须指向足够容纳 `RimeConfigIterator` 的可写内存。
@@ -1197,104 +1889,218 @@ impl Engine {
         key: &str,
         iter: *mut rime_ffi::RimeConfigIterator,
     ) -> bool {
-        let Some(begin) = self.api().config_begin_map.as_ref() else {
-            return false;
-        };
-        let Ok(k) = CString::new(key) else {
-            return false;
-        };
-        std::ptr::write_bytes(iter, 0, 1);
-        begin(iter, config as *const _ as *mut _, k.as_ptr()) == rime_ffi::TRUE
+        if self
+            .native_config_handles
+            .lock_unpoisoned()
+            .contains(&(config.ptr as usize))
+        {
+            let Some(n) = self.native.get() else {
+                return false;
+            };
+            let ok = n.config_begin_map(config, key, iter);
+            if ok && !iter.is_null() && !(*iter).map.is_null() {
+                self.native_iter_handles
+                    .lock_unpoisoned()
+                    .insert((*iter).map as usize);
+            }
+            return ok;
+        }
+        #[cfg(feature = "librime")]
+        {
+            let Some(begin) = self.api().config_begin_map.as_ref() else {
+                return false;
+            };
+            let Ok(k) = CString::new(key) else {
+                return false;
+            };
+            std::ptr::write_bytes(iter, 0, 1);
+            begin(iter, config as *const _ as *mut _, k.as_ptr()) == rime_ffi::TRUE
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (key, iter);
+            false
+        }
     }
 
     /// # Safety
     /// `iter` 必须是 begin_map/next 链上的合法指针。
     pub unsafe fn config_next(&self, iter: *mut rime_ffi::RimeConfigIterator) -> bool {
-        let Some(next) = self.api().config_next.as_ref() else {
-            return false;
-        };
-        next(iter) == rime_ffi::TRUE
+        if !iter.is_null()
+            && self
+                .native_iter_handles
+                .lock_unpoisoned()
+                .contains(&((*iter).map as usize))
+        {
+            return self.native.get().is_some_and(|n| n.config_next(iter));
+        }
+        #[cfg(feature = "librime")]
+        {
+            let Some(next) = self.api().config_next.as_ref() else {
+                return false;
+            };
+            next(iter) == rime_ffi::TRUE
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            false
+        }
     }
 
     /// # Safety
     /// `iter` 必须是 begin_map/next 链上的合法指针。
     pub unsafe fn config_end(&self, iter: *mut rime_ffi::RimeConfigIterator) {
-        if let Some(end) = self.api().config_end.as_ref() {
-            end(iter);
+        if !iter.is_null()
+            && self
+                .native_iter_handles
+                .lock_unpoisoned()
+                .remove(&((*iter).map as usize))
+        {
+            if let Some(n) = self.native.get() {
+                n.config_end(iter);
+            }
+            return;
+        }
+        #[cfg(feature = "librime")]
+        if let Some(&api_ptr) = self.rime_api.get() {
+            let api = &*(api_ptr as *const rime_ffi::RimeApi);
+            if let Some(end) = api.config_end.as_ref() {
+                end(iter);
+            }
         }
     }
 
-    /// 提交当前组合串（上屏原始输入或已转换文本）。返回是否产生了提交。
+    /// 提交当前组合串（上屏原始输入或已转换文本）。
     pub fn commit_composition(&self, id: RimeSessionId) -> Result<bool, EngineError> {
-        let commit = self
-            .api()
-            .commit_composition
-            .ok_or(EngineError::ApiMissing("commit_composition"))?;
-        Ok(unsafe { commit(id) == rime_ffi::TRUE })
+        if self.is_native() {
+            return self.native_ref().commit_composition(id);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let commit = self
+                .api()
+                .commit_composition
+                .ok_or(EngineError::ApiMissing("commit_composition"))?;
+            Ok(unsafe { commit(rid) == rime_ffi::TRUE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = id;
+            Ok(false)
+        }
     }
 
     // ---------- 会话辅助（v7：Squirrel 外壳所需） ----------
 
     /// 当前组合串的原始输入（如拼音串）。Err = 无组合。
     pub fn get_input(&self, id: RimeSessionId) -> Result<String, EngineError> {
-        let get = self
-            .api()
-            .get_input
-            .ok_or(EngineError::ApiMissing("get_input"))?;
-        let ptr = unsafe { get(id) };
-        if ptr.is_null() {
-            return Err(EngineError::ApiCall("get_input"));
+        if self.is_native() {
+            return self.native_ref().get_input(id);
         }
-        Ok(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let get = self
+                .api()
+                .get_input
+                .ok_or(EngineError::ApiMissing("get_input"))?;
+            let ptr = unsafe { get(rid) };
+            if ptr.is_null() {
+                return Err(EngineError::ApiCall("get_input"));
+            }
+            Ok(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            Err(EngineError::SessionNotFound(id))
+        }
     }
 
     /// 组合串内光标位置（UTF-8 字节偏移）。
     pub fn get_caret_pos(&self, id: RimeSessionId) -> Result<usize, EngineError> {
-        let get = self
-            .api()
-            .get_caret_pos
-            .ok_or(EngineError::ApiMissing("get_caret_pos"))?;
-        Ok(unsafe { get(id) })
+        if self.is_native() {
+            return self.native_ref().get_caret_pos(id);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let get = self
+                .api()
+                .get_caret_pos
+                .ok_or(EngineError::ApiMissing("get_caret_pos"))?;
+            Ok(unsafe { get(rid) })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            Err(EngineError::SessionNotFound(id))
+        }
     }
 
     /// 设置组合串内光标位置（UTF-8 字节偏移）。
     pub fn set_caret_pos(&self, id: RimeSessionId, pos: usize) -> Result<(), EngineError> {
-        let set = self
-            .api()
-            .set_caret_pos
-            .ok_or(EngineError::ApiMissing("set_caret_pos"))?;
-        unsafe { set(id, pos) };
-        Ok(())
+        if self.is_native() {
+            return self.native_ref().set_caret_pos(id, pos);
+        }
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let set = self
+                .api()
+                .set_caret_pos
+                .ok_or(EngineError::ApiMissing("set_caret_pos"))?;
+            unsafe { set(rid, pos) };
+            Ok(())
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, pos);
+            Ok(())
+        }
     }
 
     /// 用户数据同步（Rime sync 机制）。返回是否成功。
     pub fn sync_user_data(&self) -> Result<bool, EngineError> {
-        let sync = self
-            .api()
-            .sync_user_data
-            .ok_or(EngineError::ApiMissing("sync_user_data"))?;
-        Ok(unsafe { sync() == rime_ffi::TRUE })
+        if self.is_native() {
+            return self.native_ref().sync_user_data();
+        }
+        #[cfg(feature = "librime")]
+        {
+            let sync = self
+                .api()
+                .sync_user_data
+                .ok_or(EngineError::ApiMissing("sync_user_data"))?;
+            Ok(unsafe { sync() == rime_ffi::TRUE })
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            Ok(false)
+        }
     }
 
     /// 同步用户数据并等待维护线程退出。
-    ///
-    /// `RimeSyncUserData()` 只做调度（`CleanupAllSessions` + 安排
-    /// installation_update / backup_config_files / user_dict_sync +
-    /// `StartMaintenance`），真正的合并与备份发生在后台维护线程；
-    /// 不 join 就无法保证本轮 sync 已落盘。调用方须确认无活动会话——
-    /// sync 会摧毁全部会话。
     pub fn sync_user_data_blocking(&self) -> Result<bool, EngineError> {
-        let sync = self
-            .api()
-            .sync_user_data
-            .ok_or(EngineError::ApiMissing("sync_user_data"))?;
-        let join = self
-            .api()
-            .join_maintenance_thread
-            .ok_or(EngineError::ApiMissing("join_maintenance_thread"))?;
-        let ok = unsafe { sync() == rime_ffi::TRUE };
-        unsafe { join() };
-        Ok(ok)
+        if self.is_native() {
+            return self.native_ref().sync_user_data();
+        }
+        #[cfg(feature = "librime")]
+        {
+            let sync = self
+                .api()
+                .sync_user_data
+                .ok_or(EngineError::ApiMissing("sync_user_data"))?;
+            let join = self
+                .api()
+                .join_maintenance_thread
+                .ok_or(EngineError::ApiMissing("join_maintenance_thread"))?;
+            let ok = unsafe { sync() == rime_ffi::TRUE };
+            unsafe { join() };
+            Ok(ok)
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            Ok(false)
+        }
     }
 
     /// 选项状态标签（abbreviated=true 取短标签，用于菜单栏图标）。None = 无标签。
@@ -1305,27 +2111,43 @@ impl Engine {
         state: bool,
         abbreviated: bool,
     ) -> Option<String> {
-        let get = self.api().get_state_label_abbreviated.as_ref()?;
-        let k = CString::new(option).ok()?;
-        let slice = unsafe {
-            get(
-                id,
-                k.as_ptr(),
-                state as rime_ffi::Bool,
-                abbreviated as rime_ffi::Bool,
-            )
-        };
-        if slice.str.is_null() || slice.length == 0 {
-            return None;
+        if self.is_native() {
+            return self
+                .native_ref()
+                .get_state_label_abbreviated(option, state, abbreviated);
         }
-        let bytes = unsafe { std::slice::from_raw_parts(slice.str as *const u8, slice.length) };
-        Some(String::from_utf8_lossy(bytes).into_owned())
+        #[cfg(feature = "librime")]
+        {
+            let rid = self.rime_sid(id);
+            let get = self.api().get_state_label_abbreviated.as_ref()?;
+            let k = CString::new(option).ok()?;
+            let slice = unsafe {
+                get(
+                    rid,
+                    k.as_ptr(),
+                    state as rime_ffi::Bool,
+                    abbreviated as rime_ffi::Bool,
+                )
+            };
+            if slice.str.is_null() || slice.length == 0 {
+                return None;
+            }
+            let bytes =
+                unsafe { std::slice::from_raw_parts(slice.str as *const u8, slice.length) };
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        }
+        #[cfg(not(feature = "librime"))]
+        {
+            let _ = (id, option, state, abbreviated);
+            None
+        }
     }
 
     /// 从零化的 `RimeContext` 提取快照（get_context 成功后调用）。
     ///
     /// # Safety
     /// `ctx` 必须是刚被 `get_context` 填充过的合法引用。
+    #[cfg(feature = "librime")]
     unsafe fn snapshot_context(ctx: &rime_ffi::RimeContext) -> ContextSnapshot {
         let composition = &ctx.composition;
         let menu = &ctx.menu;
@@ -1454,6 +2276,7 @@ impl Drop for Session<'_> {
 // ---- 手误纠正用的编辑距离变换 ----
 
 /// QWERTY 相邻键（用于按键打偏的替换）
+#[cfg(feature = "librime")]
 fn key_neighbors(c: char) -> &'static [char] {
     match c {
         'q' => &['w', 'a'],
@@ -1487,10 +2310,11 @@ fn key_neighbors(c: char) -> &'static [char] {
 }
 
 /// 生成手误候选串：相邻换位 / 漏键 / 打偏。按"最可能是手误"的顺序排。
+#[cfg(feature = "librime")]
 fn typo_variants(input: &str) -> Vec<String> {
     let chars: Vec<char> = input.chars().collect();
     let mut out: Vec<String> = Vec::new();
-    let mut push = |v: Vec<char>, out: &mut Vec<String>| {
+    let push = |v: Vec<char>, out: &mut Vec<String>| {
         let s: String = v.into_iter().collect();
         if !out.contains(&s) { out.push(s); }
     };
@@ -1518,7 +2342,7 @@ fn typo_variants(input: &str) -> Vec<String> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "librime"))]
 mod word_override_tests {
     use super::*;
 
@@ -1564,5 +2388,142 @@ mod word_override_tests {
     fn page_two_is_untouched() {
         let mut c = vec![cand("甲"), cand("乙")];
         assert!(apply_word_overrides(&mut c, 1, "what").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod native_backend_tests {
+    use super::*;
+
+    #[test]
+    fn native_backend_end_to_end_typing_learning_aux_config_and_sync() {
+        let root = std::env::temp_dir().join(format!(
+            "heng_core_native_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared = root.join("shared");
+        let user = root.join("user");
+        std::fs::create_dir_all(shared.join("cn_dicts")).unwrap();
+        std::fs::create_dir_all(shared.join("en_dicts")).unwrap();
+        std::fs::create_dir_all(shared.join("opencc")).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+
+        // 构造极简雾凇目录（<1ms 编译）
+        std::fs::write(
+            shared.join("cn_dicts/8105.dict.yaml"),
+            "---\nname: 8105\n...\n的\tde\t2000000000\n你\tni\t10000000\n好\thao\t8000000\n女\tnv\t5000000\n孩\thai\t4000000\n中\tzhong\t6000000\n国\tguo\t5000000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("cn_dicts/base.dict.yaml"),
+            "---\nname: base\n...\n你好\tni hao\t332885\n女孩\tnv hai\t500470\n中国\tzhong guo\t1500000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("en_dicts/en.dict.yaml"),
+            "---\nname: en\n...\nhello\thello\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("en_dicts/cn_en.txt"),
+            "T恤\ttxu\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("opencc/emoji.txt"),
+            "你好\t你好 👋\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("weasel.yaml"),
+            "style:\n  color_scheme: aqua\n  font_point: 14\n  inline_preedit: true\npreset_color_schemes:\n  aqua:\n    name: aqua\n  dark:\n    name: dark\n",
+        )
+        .unwrap();
+
+        let cfg = EngineConfig {
+            shared_data_dir: Some(shared.clone()),
+            user_data_dir: user.clone(),
+            min_log_level: 2,
+        };
+        let engine = Engine::new_with_backend(cfg, EngineBackend::Native).unwrap();
+        assert_eq!(engine.backend(), EngineBackend::Native);
+        assert!(engine.version().unwrap().contains("heng-engine"));
+
+        let sess = engine.create_session().unwrap();
+        let sid = sess.rime_id();
+
+        // 1. 拼音 + Emoji 滤镜 + 空格上屏 + UserDb 学习
+        assert!(sess.simulate("nihao"));
+        let ctx = sess.context().unwrap();
+        assert_eq!(ctx.candidates[0].text, "你好");
+        assert!(ctx.candidates.iter().any(|c| c.text == "👋"));
+        assert!(sess.simulate("{space}"));
+        assert_eq!(sess.commit_text().as_deref(), Some("你好"));
+
+        // 刚提交一次「你好」，简拼 nh 立即顶到首位
+        assert!(sess.simulate("nh"));
+        assert_eq!(sess.context().unwrap().candidates[0].text, "你好");
+        sess.clear();
+
+        // 2. 英文与中英混输 + 计算器 + 金额大写 + Unicode
+        assert!(sess.simulate("txu"));
+        assert_eq!(sess.context().unwrap().candidates[0].text, "T恤");
+        sess.clear();
+
+        assert!(sess.simulate("cC6*7"));
+        assert_eq!(sess.context().unwrap().candidates[0].text, "42");
+        sess.clear();
+
+        assert!(sess.simulate("R123.45"));
+        assert_eq!(sess.context().unwrap().candidates[0].text, "壹佰贰拾叁元肆角伍分");
+        sess.clear();
+
+        assert!(sess.simulate("U4e2d"));
+        assert_eq!(sess.context().unwrap().candidates[0].text, "中");
+        sess.clear();
+
+        // 3. 简繁切换
+        engine.set_option(sid, "traditionalization", true).unwrap();
+        assert!(engine.get_status(sid).unwrap().is_traditional);
+        assert!(sess.simulate("zhongguo"));
+        assert_eq!(sess.context().unwrap().candidates[0].text, "中國");
+        sess.clear();
+        engine.set_option(sid, "traditionalization", false).unwrap();
+
+        // 4. O(1) 横条候选与全部候选
+        assert!(sess.simulate("ni"));
+        let (all, ps) = engine.get_all_candidates(sid).unwrap();
+        assert!(!all.is_empty() && ps == 5);
+        let (bar, hl, base) = engine.get_bar_candidates(sid, 10).unwrap();
+        assert!(!bar.is_empty() && hl == 0 && base == 0);
+        sess.clear();
+
+        // 5. YAML 配置与 map 遍历（不依赖 librime）
+        let mut wcfg = engine.config_open("weasel").unwrap();
+        let mut buf = [0u8; 64];
+        let n = engine.config_get_string(&wcfg, "style/color_scheme", &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"aqua");
+        assert_eq!(engine.config_get_int(&wcfg, "style/font_point"), Some(14));
+        assert_eq!(engine.config_get_bool(&wcfg, "style/inline_preedit"), Some(true));
+        unsafe {
+            let mut iter: rime_ffi::RimeConfigIterator = std::mem::zeroed();
+            assert!(engine.config_begin_map(&wcfg, "preset_color_schemes", &mut iter));
+            let mut cnt = 0;
+            while engine.config_next(&mut iter) {
+                cnt += 1;
+            }
+            engine.config_end(&mut iter);
+            assert_eq!(cnt, 2);
+        }
+        engine.config_close(&mut wcfg);
+
+        // 6. Rime 兼容同步导出
+        assert!(engine.sync_user_data_blocking().unwrap());
+        assert!(user.join("sync/heng-native/rime_ice.userdb.txt").is_file());
+
+        drop(sess);
+        engine.finalize();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

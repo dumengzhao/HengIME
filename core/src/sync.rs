@@ -17,8 +17,9 @@
 //! 触发（§7）：桌面三端进程内定时器（默认 30 分钟）；移动端会话启动时惰性
 //! 检查；另有设置页「立即同步」与 `heng-cli sync`。未到间隔不起任何请求。
 
+use crate::LockExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -311,13 +312,13 @@ impl Shared {
     fn load_config(&self) {
         if let Ok(text) = std::fs::read_to_string(self.config_path()) {
             if let Ok(cfg) = serde_yaml::from_str::<SyncConfig>(&text) {
-                *self.config.lock().unwrap() = cfg;
+                *self.config.lock_unpoisoned() = cfg;
             }
         }
     }
 
     fn save_config(&self) -> std::io::Result<()> {
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.config.lock_unpoisoned().clone();
         let path = self.config_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -338,6 +339,15 @@ impl Shared {
         self.user_dir.join("sync")
     }
 
+    /// 扣掉本轮已导出进快照的上屏字数；上传期间新上屏的字数保留给下一轮。
+    fn debit_pending_chars(&self, merged: u32) {
+        let _ = self
+            .pending_chars
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(merged))
+            });
+    }
+
     /// 字数触发闸（纯逻辑，可测）：累计 chars 并判定是否应唤醒一轮同步。
     /// 返回 true 时调用方负责清零计数、刷新 last_round_at 并 request_run。
     /// 间隔闸未过时计数保留——闸一过，下次上屏即触发。
@@ -347,30 +357,30 @@ impl Shared {
         if total < COMMIT_TRIGGER_CHARS as usize {
             return false;
         }
-        now_unix() - *self.last_round_at.lock().unwrap() >= MIN_TRIGGER_INTERVAL_SECS
+        now_unix() - *self.last_round_at.lock_unpoisoned() >= MIN_TRIGGER_INTERVAL_SECS
     }
 
     /// 会话启动拉取闸（纯逻辑，可测）：距上次网络往返是否超过间隔。
     /// 返回 true 时调用方负责刷新 last_round_at。
     fn pull_gate(&self) -> bool {
-        now_unix() - *self.last_round_at.lock().unwrap() >= SESSION_PULL_INTERVAL_SECS
+        now_unix() - *self.last_round_at.lock_unpoisoned() >= SESSION_PULL_INTERVAL_SECS
     }
 
     fn status_snapshot(&self) -> SyncStatus {
-        let mut st = self.status.lock().unwrap().clone();
-        let cfg = self.config.lock().unwrap();
+        let mut st = self.status.lock_unpoisoned().clone();
+        let cfg = self.config.lock_unpoisoned();
         st.configured = cfg.is_ready();
         st.enabled = cfg.enabled;
         st.server_url = cfg.server_url.clone();
         st.username = cfg.username.clone();
         st.pending_merge = self.pending_path().exists();
         st.pending_chars = self.pending_chars.load(Ordering::Relaxed);
-        st.next_attempt_at = self.ctl.lock().unwrap().next_due;
+        st.next_attempt_at = self.ctl.lock_unpoisoned().next_due;
         st
     }
 
     fn set_state(&self, state: &str, err: Option<String>) {
-        let mut st = self.status.lock().unwrap();
+        let mut st = self.status.lock_unpoisoned();
         st.state = state.into();
         st.last_error = err;
     }
@@ -382,7 +392,7 @@ impl Shared {
     /// 的差别只在状态文案：一个是用户自己点的，一个是被服务端踢的。
     fn drop_login(&self, reason: &str) {
         {
-            let mut cfg = self.config.lock().unwrap();
+            let mut cfg = self.config.lock_unpoisoned();
             cfg.token.clear();
             cfg.enabled = false;
         }
@@ -407,7 +417,7 @@ impl Shared {
 
     /// 请求定时器尽快跑一轮（设置页「立即同步」/ CLI / 活动会话结束补跑）。
     fn request_run(&self) {
-        self.ctl.lock().unwrap().run_asap = true;
+        self.ctl.lock_unpoisoned().run_asap = true;
         self.cv.notify_all();
     }
 }
@@ -426,11 +436,11 @@ pub fn init(user_dir: &Path) {
     shared.load_config();
     let id = ensure_installation_id(&shared.user_dir);
     let (ready, enabled) = {
-        let cfg = shared.config.lock().unwrap();
+        let cfg = shared.config.lock_unpoisoned();
         (cfg.is_ready(), cfg.enabled)
     };
     {
-        let mut st = shared.status.lock().unwrap();
+        let mut st = shared.status.lock_unpoisoned();
         st.installation_id = id;
         // 未登录时是「未配置」而不是「待同步」；上一次如果是被服务端断开，
         // 沿用那条说明 —— 令牌已经清掉，重启后光看 `configured` 分不清
@@ -470,14 +480,14 @@ fn shared() -> Option<&'static Shared> {
 /// 当前 installation_id（未初始化时返回空串）。
 pub fn installation_id() -> String {
     shared()
-        .map(|s| s.status.lock().unwrap().installation_id.clone())
+        .map(|s| s.status.lock_unpoisoned().installation_id.clone())
         .unwrap_or_default()
 }
 
 /// 当前配置（未初始化返回默认值）。
 pub fn config_snapshot() -> SyncConfig {
     shared()
-        .map(|s| s.config.lock().unwrap().clone())
+        .map(|s| s.config.lock_unpoisoned().clone())
         .unwrap_or_default()
 }
 
@@ -524,7 +534,7 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
         .to_string();
 
     {
-        let mut cfg = shared.config.lock().unwrap();
+        let mut cfg = shared.config.lock_unpoisoned();
         cfg.server_url = base;
         cfg.username = username.to_string();
         cfg.token = token;
@@ -532,7 +542,7 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
     }
     shared.save_config().map_err(|e| format!("配置保存失败: {e}"))?;
     {
-        let mut st = shared.status.lock().unwrap();
+        let mut st = shared.status.lock_unpoisoned();
         st.installation_id = id;
         st.state = "idle".into();
     }
@@ -545,11 +555,11 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     let shared = shared().ok_or("引擎未初始化")?;
     {
-        let mut cfg = shared.config.lock().unwrap();
+        let mut cfg = shared.config.lock_unpoisoned();
         cfg.enabled = enabled;
     }
     shared.save_config().map_err(|e| format!("配置保存失败: {e}"))?;
-    if enabled && shared.config.lock().unwrap().is_ready() {
+    if enabled && shared.config.lock_unpoisoned().is_ready() {
         start_timer(shared);
         shared.request_run();
     }
@@ -561,7 +571,7 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
 pub fn logout() -> Result<(), String> {
     let shared = shared().ok_or("引擎未初始化")?;
     {
-        let mut cfg = shared.config.lock().unwrap();
+        let mut cfg = shared.config.lock_unpoisoned();
         cfg.token.clear();
         cfg.enabled = false;
     }
@@ -576,7 +586,7 @@ pub fn request_sync_now() -> bool {
     let Some(shared) = shared() else {
         return false;
     };
-    let cfg = shared.config.lock().unwrap();
+    let cfg = shared.config.lock_unpoisoned();
     if !cfg.is_ready() || !cfg.enabled {
         return false;
     }
@@ -611,11 +621,11 @@ pub fn check_login() {
 
 fn check_login_once() {
     let Some(shared) = shared() else { return };
-    let cfg = shared.config.lock().unwrap().clone();
+    let cfg = shared.config.lock_unpoisoned().clone();
     if !cfg.is_ready() {
         return; // 本来就没登录，没什么可校验的
     }
-    let id = shared.status.lock().unwrap().installation_id.clone();
+    let id = shared.status.lock_unpoisoned().installation_id.clone();
     if id.is_empty() {
         return;
     }
@@ -656,14 +666,14 @@ pub fn record_commit(chars: usize) {
     }
     // 罕见路径（过阈值）：以下才有配置锁
     {
-        let cfg = shared.config.lock().unwrap();
+        let cfg = shared.config.lock_unpoisoned();
         if !cfg.is_ready() || !cfg.enabled {
             drop(cfg);
             shared.pending_chars.store(0, Ordering::Relaxed);
             return;
         }
     }
-    *shared.last_round_at.lock().unwrap() = now_unix();
+    *shared.last_round_at.lock_unpoisoned() = now_unix();
     shared.pending_chars.store(0, Ordering::Relaxed);
     shared.request_run();
 }
@@ -678,7 +688,7 @@ pub fn record_commit(chars: usize) {
 pub fn notify_session_started() {
     let Some(shared) = shared() else { return };
     {
-        let cfg = shared.config.lock().unwrap();
+        let cfg = shared.config.lock_unpoisoned();
         if !cfg.is_ready() || !cfg.enabled {
             return;
         }
@@ -686,7 +696,7 @@ pub fn notify_session_started() {
     if !shared.pull_gate() {
         return;
     }
-    *shared.last_round_at.lock().unwrap() = now_unix();
+    *shared.last_round_at.lock_unpoisoned() = now_unix();
     std::thread::Builder::new()
         .name("heng-sync-pull".into())
         .spawn(session_pull)
@@ -696,11 +706,11 @@ pub fn notify_session_started() {
 /// 轻拉取主体（后台线程）。全程不碰 librime：纯 HTTP + 原子落盘。
 fn session_pull() {
     let Some(shared) = shared() else { return };
-    let cfg = shared.config.lock().unwrap().clone();
+    let cfg = shared.config.lock_unpoisoned().clone();
     if !cfg.is_ready() || !cfg.enabled {
         return;
     }
-    let id = shared.status.lock().unwrap().installation_id.clone();
+    let id = shared.status.lock_unpoisoned().installation_id.clone();
     if id.is_empty() {
         return;
     }
@@ -752,10 +762,10 @@ fn start_timer(shared: &'static Shared) {
 fn timer_loop(shared: &'static Shared) {
     // 启动后先尽快跑一轮：刚配好账号的用户期望立刻同步；
     // 之后按 interval / 退避节奏。
-    shared.ctl.lock().unwrap().next_due = now_unix();
+    shared.ctl.lock_unpoisoned().next_due = now_unix();
     loop {
         let (sleep, asap) = {
-            let ctl = shared.ctl.lock().unwrap();
+            let ctl = shared.ctl.lock_unpoisoned();
             if ctl.run_asap {
                 (Duration::ZERO, true)
             } else {
@@ -764,21 +774,21 @@ fn timer_loop(shared: &'static Shared) {
             }
         };
         if asap || sleep.is_zero() {
-            shared.ctl.lock().unwrap().run_asap = false;
-            let enabled = shared.config.lock().unwrap().enabled;
+            shared.ctl.lock_unpoisoned().run_asap = false;
+            let enabled = shared.config.lock_unpoisoned().enabled;
             let outcome = if enabled {
                 run_sync(shared, false)
             } else {
                 SyncOutcome::Skipped
             };
             let now = now_unix();
-            let interval = shared.config.lock().unwrap().interval_secs.max(60);
+            let interval = shared.config.lock_unpoisoned().interval_secs.max(60);
             // 没有登录态（退出登录 / 被服务端断开）：没有可轮询的东西，
             // 直接睡到最长间隔，等「登录」或「立即同步」唤醒 —— 否则每
             // RETRY_SOON_SECS 醒一次空转
-            let ready = shared.config.lock().unwrap().is_ready();
-            let mut ctl = shared.ctl.lock().unwrap();
-            let mut st = shared.status.lock().unwrap();
+            let ready = shared.config.lock_unpoisoned().is_ready();
+            let mut ctl = shared.ctl.lock_unpoisoned();
+            let mut st = shared.status.lock_unpoisoned();
             match outcome {
                 SyncOutcome::Skipped => {
                     ctl.next_due = now + if ready { RETRY_SOON_SECS } else { MAX_SLEEP_SECS as i64 }
@@ -799,7 +809,7 @@ fn timer_loop(shared: &'static Shared) {
                 }
             }
         } else {
-            let ctl = shared.ctl.lock().unwrap();
+            let ctl = shared.ctl.lock_unpoisoned();
             let _ = shared.cv.wait_timeout(ctl, sleep);
         }
     }
@@ -813,8 +823,13 @@ fn backoff_secs(interval: i64, failures: i64) -> i64 {
 // ---- 一轮同步 ----
 
 /// 会话创建门闩：librime 的 sync 会 `CleanupAllSessions` 摧毁全部会话，
-/// 一轮 sync 全程持锁，`heng_start_session` 同样持锁 → 会话创建最多等一轮
-/// sync（秒级），不会出现「会话被摧毁但外壳仍持有旧句柄」。
+/// `heng_start_session` 与 librime 导出合并互斥，不会出现「会话被摧毁但外壳
+/// 仍持有旧句柄」。
+///
+/// 只在本地导出合并（`sync_user_data_blocking`）期间持有；网络请求（注册、拉取、
+/// 上传，每个请求最长 `HTTP_TIMEOUT`）一律放在门闩之外 —— 否则服务器慢或断网时，
+/// 宿主切换输入框新建会话会被卡住十几秒到几十秒。
+/// 轮次之间的串行由 `Shared::running` 保证，与本门闩无关。
 pub static SESSION_GATE: Mutex<()> = Mutex::new(());
 
 fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
@@ -829,23 +844,19 @@ fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
     }
     let _guard = Guard(shared);
 
-    let cfg = shared.config.lock().unwrap().clone();
+    let cfg = shared.config.lock_unpoisoned().clone();
     if !cfg.is_ready() {
         // 登录态本来就是空的：不覆盖状态文案。「被服务端断开」的说明（state =
         // revoked）就是这样留在界面上的 —— 退出登录那边已经把状态写成
         // not_configured 了，不需要这里再写一遍。
         return SyncOutcome::Skipped;
     }
-    let id = shared.status.lock().unwrap().installation_id.clone();
+    let id = shared.status.lock_unpoisoned().installation_id.clone();
     if id.is_empty() {
         return SyncOutcome::Failed("installation_id 未生成".into());
     }
 
-    // 活动会话检查（持门闩前快速路径 + 持门闩后复核）
-    if SESSIONS.count() > 0 {
-        return defer_sync(shared, "输入会话进行中，推迟合并");
-    }
-    let _gate = SESSION_GATE.lock().unwrap();
+    // 活动会话检查（快速路径：有会话就不必白跑网络；持门闩后还会复核）
     if SESSIONS.count() > 0 {
         return defer_sync(shared, "输入会话进行中，推迟合并");
     }
@@ -860,47 +871,70 @@ fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
         return shared.note_failure(e);
     }
 
-    // 2. 拉取其他设备快照（必须早于导出：librime 只合并已存在的文件）
+    // 2. 拉取其他设备快照（必须早于导出：librime 只合并已存在的文件）。
+    //    不持门闩：只写 sync/<其他设备>/，librime 只在第 3 步读它们。
     let downloaded = match pull_snapshots(&agent, &base, &auth, &id, shared) {
         Ok(n) => n,
         Err(e) => return shared.note_failure(e),
     };
 
-    // 3. 导出 + 合并 + 重导本机快照
-    if let Some(engine) = crate::global::engine_opt() {
-        let _op = crate::global::OP_LOCK.lock().unwrap();
-        match engine.sync_user_data_blocking() {
-            Ok(true) => {}
-            Ok(false) => {
-                let e = "librime 导出快照失败".to_string();
-                shared.set_state("error", Some(e.clone()));
-                return SyncOutcome::Failed(e);
-            }
-            Err(e) => {
-                let msg = format!("librime 同步调用失败: {e}");
-                shared.set_state("error", Some(msg.clone()));
-                return SyncOutcome::Failed(msg);
-            }
+    // 3. 导出 + 合并 + 重导本机快照 —— 整轮唯一持门闩的一段
+    let merged_chars;
+    {
+        let _gate = SESSION_GATE.lock_unpoisoned();
+        // 复核：拉取期间可能有新会话建立，此时合并会摧毁它。已下载的快照留在
+        // 磁盘上无害，下一轮会重新拉取覆盖。
+        if SESSIONS.count() > 0 {
+            return defer_sync(shared, "输入会话进行中，推迟合并");
         }
-    } else {
-        let e = "引擎未初始化".to_string();
-        shared.set_state("error", Some(e.clone()));
-        return SyncOutcome::Failed(e);
+        if let Err(outcome) = merge_locked(shared) {
+            return outcome;
+        }
+        // 合并已完成：此时删 pending-merge 标记（趁门闩还在、尚无新会话，
+        // 避免第 4 步上传期间 session_pull 新写的标记被第 5 步误删）
+        let _ = std::fs::remove_file(shared.pending_path());
+        // 导出那一刻为止的上屏字数都已进快照；之后（上传期间）新上屏的不算
+        merged_chars = shared.pending_chars.load(Ordering::Relaxed);
     }
 
-    // 4. 上传本机快照
+    // 4. 上传本机快照（不持门闩：只读第 3 步导出的 sync/<本机>/，轮次由
+    //    `running` 串行，没有别的写者）
     let uploaded = match push_snapshots(&agent, &base, &auth, &id, shared) {
         Ok(n) => n,
         Err(e) => return shared.note_failure(e),
     };
 
     // 5. 收尾
-    let _ = std::fs::remove_file(shared.pending_path());
-    // 本轮上传即清账：字数触发器重新从零累计（会话门闩保证本轮期间
-    // 无新会话、无新上屏，不存在"清掉未上传增量"的竞争）
-    shared.pending_chars.store(0, Ordering::Relaxed);
+    // 字数触发器只扣掉已进快照的部分：上传期间会话可能已恢复、继续上屏，
+    // 那部分要留给下一轮累计，不能直接清零
+    shared.debit_pending_chars(merged_chars);
     shared.set_state("ok", None);
     SyncOutcome::Ok { downloaded, uploaded }
+}
+
+/// 第 3 步：librime 导出 + 合并。调用方必须持有 `SESSION_GATE`。
+/// 失败时已写好状态，返回 `Err(outcome)` 供调用方直接返回。
+fn merge_locked(shared: &Shared) -> Result<(), SyncOutcome> {
+    if let Some(engine) = crate::global::engine_opt() {
+        let _op = crate::global::OP_LOCK.lock_unpoisoned();
+        match engine.sync_user_data_blocking() {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let e = "librime 导出快照失败".to_string();
+                shared.set_state("error", Some(e.clone()));
+                Err(SyncOutcome::Failed(e))
+            }
+            Err(e) => {
+                let msg = format!("librime 同步调用失败: {e}");
+                shared.set_state("error", Some(msg.clone()));
+                Err(SyncOutcome::Failed(msg))
+            }
+        }
+    } else {
+        let e = "引擎未初始化".to_string();
+        shared.set_state("error", Some(e.clone()));
+        Err(SyncOutcome::Failed(e))
+    }
 }
 
 /// 有活动会话：写下待合并标记，整轮推迟（librime sync 会 CleanupAllSessions，
@@ -987,9 +1021,14 @@ fn pull_snapshots(
                 std::fs::create_dir_all(parent)
                     .map_err(|e| SyncError::Other(format!("同步目录创建失败: {e}")))?;
             }
-            let tmp = dest.with_file_name(format!("{}.downloading", f.name));
-            std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &dest))
-                .map_err(|e| SyncError::Other(format!("快照 {} 落盘失败: {e}", f.name)))?;
+            static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dest.with_file_name(format!("{}.{seq}.downloading", f.name));
+            if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &dest))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(SyncError::Other(format!("快照 {} 落盘失败: {e}", f.name)));
+            }
             count += 1;
         }
     }
@@ -1232,7 +1271,7 @@ mod tests {
         assert!(shared.commit_gate(1));
         // 调用方语义：触发后清零
         shared.pending_chars.store(0, Ordering::Relaxed);
-        *shared.last_round_at.lock().unwrap() = now_unix();
+        *shared.last_round_at.lock_unpoisoned() = now_unix();
         assert_eq!(shared.pending_chars.load(Ordering::Relaxed), 0);
 
         // 间隔闸未过：过阈值也不触发，计数保留
@@ -1242,7 +1281,7 @@ mod tests {
             COMMIT_TRIGGER_CHARS
         );
         // 间隔闸一过（模拟 2 分钟前完成过往返），下次上屏立即触发
-        *shared.last_round_at.lock().unwrap() = now_unix() - MIN_TRIGGER_INTERVAL_SECS - 1;
+        *shared.last_round_at.lock_unpoisoned() = now_unix() - MIN_TRIGGER_INTERVAL_SECS - 1;
         assert!(shared.commit_gate(1));
     }
 
@@ -1251,9 +1290,9 @@ mod tests {
     fn pull_gate_min_interval() {
         let shared = trigger_shared();
         assert!(shared.pull_gate(), "首次（last_round_at=0）必过闸");
-        *shared.last_round_at.lock().unwrap() = now_unix();
+        *shared.last_round_at.lock_unpoisoned() = now_unix();
         assert!(!shared.pull_gate(), "间隔内不过闸");
-        *shared.last_round_at.lock().unwrap() =
+        *shared.last_round_at.lock_unpoisoned() =
             now_unix() - SESSION_PULL_INTERVAL_SECS - 1;
         assert!(shared.pull_gate(), "间隔已过再过闸");
     }
@@ -1292,7 +1331,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shared = Shared::new(dir.clone());
         {
-            let mut cfg = shared.config.lock().unwrap();
+            let mut cfg = shared.config.lock_unpoisoned();
             cfg.server_url = "http://127.0.0.1:8080".into();
             cfg.username = "alice".into();
             cfg.token = "deadbeef:0123".into();
@@ -1302,7 +1341,7 @@ mod tests {
         shared.save_config().unwrap();
         let shared2 = Shared::new(dir.clone());
         shared2.load_config();
-        let cfg = shared2.config.lock().unwrap();
+        let cfg = shared2.config.lock_unpoisoned();
         assert_eq!(cfg.server_url, "http://127.0.0.1:8080");
         assert_eq!(cfg.username, "alice");
         assert_eq!(cfg.token, "deadbeef:0123");
@@ -1331,7 +1370,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shared = Shared::new(dir.clone());
         assert_eq!(
-            shared.config.lock().unwrap().interval_secs,
+            shared.config.lock_unpoisoned().interval_secs,
             DEFAULT_INTERVAL_SECS
         );
         // 落盘再读回：save_config 的 max(60) 不得把 1800 压成 60
@@ -1339,7 +1378,7 @@ mod tests {
         let shared2 = Shared::new(dir.clone());
         shared2.load_config();
         assert_eq!(
-            shared2.config.lock().unwrap().interval_secs,
+            shared2.config.lock_unpoisoned().interval_secs,
             DEFAULT_INTERVAL_SECS
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1355,5 +1394,22 @@ mod tests {
             sanitize_host("averylonghostnamethatiswaytoolong"),
             "averylonghostnamethatisw"
         );
+    }
+
+    /// 上传在门闩外进行：导出后、上传完成前新上屏的字数不能被清零，
+    /// 若期间已触发新一轮（计数被清零）也不能下溢。
+    #[test]
+    fn debit_pending_chars_preserves_mid_upload_commits() {
+        let shared = trigger_shared();
+        shared.pending_chars.store(50, Ordering::Relaxed);
+        let merged = shared.pending_chars.load(Ordering::Relaxed);
+        // 上传期间用户又打了 12 个字
+        shared.pending_chars.fetch_add(12, Ordering::Relaxed);
+        shared.debit_pending_chars(merged);
+        assert_eq!(shared.pending_chars.load(Ordering::Relaxed), 12);
+        // 若上传期间计数已被 record_commit 清零，扣减饱和到 0 不下溢
+        shared.pending_chars.store(0, Ordering::Relaxed);
+        shared.debit_pending_chars(merged);
+        assert_eq!(shared.pending_chars.load(Ordering::Relaxed), 0);
     }
 }
