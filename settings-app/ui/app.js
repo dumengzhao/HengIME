@@ -548,9 +548,26 @@ function pickAndImportDict() {
 }
 
 function pageService() {
-  head("服务 · 运维动作");
+  head("服务 · 引擎切换与运维动作");
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
+  // 核心引擎切换：librime C++ ↔ 纯 Rust heng-engine（即时热切换、免重启）
+  const nativeOn = runtimeOn("native_engine", false);
+  rows.appendChild(row("原生 Rust 引擎", nativeOn
+    ? "当前：纯 Rust heng-engine（零 C++/Lua 依赖，即时生效）"
+    : "当前：librime C++ 引擎（点击切换至纯 Rust 引擎，免重启）", {
+    pill: nativeOn,
+    onPill: async () => {
+      const next = !nativeOn;
+      const r = await ipc("feature.set", { key: "native_engine", on: next });
+      if (!r.ok) return setToast("引擎切换失败：" + r.error, true);
+      if (!S.runtime) S.runtime = {};
+      S.runtime.native_engine = next;
+      render();
+      setToast(next ? "已切换至原生 Rust 引擎（即时生效）" : "已切回 librime 引擎（即时生效）", false);
+      setTimeout(() => load({ quiet: true }), 1500);
+    },
+  }));
   // 设置窗口的打开方式：默认自有窗口，窗口起不来时无论开关都会退回浏览器
   const browser = (S && S.openMode) === "browser";
   rows.appendChild(row("设置打开方式", browser
