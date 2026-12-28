@@ -1,0 +1,1333 @@
+//! Viterbi 整句 + 多候选词解码器（借鉴 librime `Poet` + `ScriptTranslator`）。
+//!
+//! 集成阶段 2（`UserDb` 动态词频 / 自造新词 / 墓碑删除 / 二元搭配 Bigram）：
+//! 1. 判断 `SyllableGraph` 是否存在纯精确完整路径，避免长全拼串上无意义的中间简拼分支；
+//! 2. 同步遍历静态 `.hdict`（带 `subtree_q8` 剪枝 + Radix 叶链匹配）与内存 `UserTrie`，
+//!    自动融合用户调频、自造词与删除墓碑；
+//! 3. 在 `0..=interpreted_len` 上做 Top-K Beam Viterbi DP（融入用户级 Bigram 搭配加分）；
+//! 4. 拼装去重候选列表（整句 → 满长词 → 长前缀词 → 单字），并为每个候选保留精确解析后的
+//!    `syls: Vec<SyllableId>`，确保选词学习与删除降权在全拼/简拼/半拼/模糊音下全部精准对齐。
+
+use std::cmp::Ordering;
+
+use crate::dict::Dict;
+use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::syllable::{EdgeKind, SyllableGraph, SyllableId};
+use crate::userdb::UserDb;
+
+const MAX_SPAN_SYLS: usize = 10;
+const TOP_WORDS_PER_SPAN: usize = 3;
+const VITERBI_BEAM_K: usize = 4;
+const ABBREV_FANOUT_DEPTH0: usize = 20;
+const ABBREV_FANOUT_DEEP: usize = 10;
+const MAX_ABBREV_FRONTIER: usize = 48;
+const MAX_ABBREV_PER_WORD: u8 = 5;
+const MAX_FUZZY_PER_WORD: u8 = 2;
+const MAX_EXACT_FRONTIER: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeOptions {
+    /// 返回的最大候选词数量。
+    pub max_candidates: usize,
+    /// 是否输出 `41448` 生僻字候选。
+    pub include_rare: bool,
+    /// 单个词跨度允许的最大音节数（默认 10）。
+    pub max_word_syllables: usize,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            max_candidates: 50,
+            include_rare: true,
+            max_word_syllables: MAX_SPAN_SYLS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateKind {
+    /// Viterbi 拼装的整句（2 个及以上词组成）
+    Sentence,
+    /// 覆盖完整可解析输入的单词条
+    FullWord,
+    /// 覆盖前缀跨度的词条（用于逐段选词）
+    PrefixWord,
+    /// 单音节字候选
+    SingleChar,
+    /// 英文/中英混输/日期/计算器/Emoji/自定义短语等辅助候选
+    Auxiliary,
+}
+
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub text: String,
+    /// 原始简体文本（繁体开启时用于保持 UserDb 键规范一致）
+    pub canonical_text: String,
+    /// 可选注释（如日期/计算器/Unicode/错音提示）
+    pub comment: Option<String>,
+    /// 该候选覆盖的 `graph.input` 字节长度（选择候选后光标推进至此位置）。
+    pub consumed_bytes: usize,
+    /// 该候选对应的精确音节序列（供选词后写入 `UserDb` 或 `Ctrl+Delete` 删词）。
+    pub syls: Vec<SyllableId>,
+    /// 综合对数打分（越大越靠前）。
+    pub score: f32,
+    pub kind: CandidateKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodeResult {
+    /// 带空格切分后的拼音预编辑串（例如 `"zhong guo ren"`）。
+    pub preedit: String,
+    pub interpreted_len: usize,
+    pub candidates: Vec<Candidate>,
+}
+
+/// 单个跨度 `[start, end)` 的最佳词条（供 Viterbi DP 使用）。
+#[derive(Debug, Clone)]
+struct SpanWord {
+    start: usize,
+    text: String,
+    score: f32,
+    seg_ends: [u16; MAX_SPAN_SYLS],
+    syls: [SyllableId; MAX_SPAN_SYLS],
+    seg_count: u8,
+}
+
+/// 从 `pos = 0` 出发命中的静态词典节点（用于直接展开全部同音词与前缀词）。
+#[derive(Debug, Clone)]
+struct RootNodeMatch {
+    end: usize,
+    node_idx: u32,
+    edge_penalty: f32,
+    syl_count: u8,
+    syls: [SyllableId; MAX_SPAN_SYLS],
+}
+
+/// 从 `pos = 0` 出发命中的用户词库候选（含自造词与调频提权词）。
+#[derive(Debug, Clone)]
+struct UserRootCandidate {
+    end: usize,
+    text: String,
+    score: f32,
+    syls: Vec<SyllableId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WalkState {
+    pos: usize,
+    node_idx: u32,
+    edge_penalty: f32,
+    abbrev_count: u8,
+    fuzzy_count: u8,
+    syl_count: u8,
+    seg_ends: [u16; MAX_SPAN_SYLS],
+    syls: [SyllableId; MAX_SPAN_SYLS],
+}
+
+/// Viterbi 路径状态。
+#[derive(Debug, Clone)]
+struct PathState {
+    score: f32,
+    word_count: u16,
+    text: String,
+    last_word: String,
+    syls: Vec<SyllableId>,
+    segs: Vec<(usize, usize)>,
+}
+
+/// 纯静态词典解码（无用户词库）。
+pub fn decode(dict: &Dict, graph: &SyllableGraph, opts: DecodeOptions) -> DecodeResult {
+    decode_with_user(dict, None, graph, opts)
+}
+
+/// 联合静态 `.hdict` 与动态 `UserDb` 执行完整解码。
+pub fn decode_with_user(
+    dict: &Dict,
+    userdb: Option<&UserDb>,
+    graph: &SyllableGraph,
+    opts: DecodeOptions,
+) -> DecodeResult {
+    let n = graph.interpreted_len;
+    if n == 0 {
+        return DecodeResult {
+            preedit: graph.input.clone(),
+            interpreted_len: 0,
+            candidates: Vec::new(),
+        };
+    }
+
+    let max_syls = opts.max_word_syllables.clamp(1, MAX_SPAN_SYLS);
+    let has_exact_full_path = has_non_abbrev_full_path(graph);
+    let allow_interior_abbrev = !has_exact_full_path;
+    let allow_root_abbrev = !has_exact_full_path || n <= 4;
+
+    let mut spans_by_end: Vec<Vec<SpanWord>> = vec![Vec::new(); n + 1];
+    let mut root_matches: Vec<RootNodeMatch> = Vec::new();
+    let mut user_root_cands: Vec<UserRootCandidate> = Vec::new();
+    let mut span_best: FxHashMap<usize, Vec<SpanWord>> = FxHashMap::default();
+
+    let mut reachable_starts = vec![false; n + 1];
+    reachable_starts[0] = true;
+    for pos in 0..n {
+        if !reachable_starts[pos] {
+            continue;
+        }
+        for e in &graph.edges[pos] {
+            if e.to <= n {
+                if !allow_interior_abbrev
+                    && e.kind == EdgeKind::Abbrev
+                    && !(pos == 0 && allow_root_abbrev)
+                {
+                    continue;
+                }
+                reachable_starts[e.to] = true;
+            }
+        }
+    }
+
+    let active_user = userdb.filter(|u| !u.is_empty());
+
+    for (start, &is_reachable) in reachable_starts.iter().enumerate().take(n) {
+        if !is_reachable || graph.edges[start].is_empty() {
+            continue;
+        }
+        let use_abbrev = if start == 0 {
+            allow_root_abbrev
+        } else {
+            allow_interior_abbrev
+        };
+        span_best.clear();
+        extract_spans_from(
+            dict,
+            active_user,
+            graph,
+            start,
+            max_syls,
+            use_abbrev,
+            opts.include_rare,
+            &mut span_best,
+            if start == 0 {
+                Some(&mut root_matches)
+            } else {
+                None
+            },
+        );
+        if let Some(udb) = active_user {
+            extract_user_spans_from(
+                dict,
+                udb,
+                graph,
+                start,
+                max_syls,
+                use_abbrev,
+                &mut span_best,
+                if start == 0 {
+                    Some(&mut user_root_cands)
+                } else {
+                    None
+                },
+            );
+        }
+        for (end, list) in span_best.drain() {
+            spans_by_end[end].extend(list);
+        }
+    }
+
+    // 2. Top-K Beam Viterbi DP（融入用户级 Bigram 搭配加分）
+    let mut dp: Vec<Vec<PathState>> = vec![Vec::new(); n + 1];
+    dp[0].push(PathState {
+        score: 0.0,
+        word_count: 0,
+        text: String::new(),
+        last_word: String::new(),
+        syls: Vec::new(),
+        segs: Vec::new(),
+    });
+
+    for end in 1..=n {
+        if spans_by_end[end].is_empty() {
+            continue;
+        }
+        let mut next_paths: Vec<PathState> = Vec::new();
+        for span in &spans_by_end[end] {
+            if dp[span.start].is_empty() {
+                continue;
+            }
+            for prev in &dp[span.start] {
+                let bg_bonus = if let Some(udb) = active_user {
+                    if !prev.last_word.is_empty() {
+                        udb.bigram_bonus(&prev.last_word, &span.text)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let score = prev.score + span.score + bg_bonus;
+                let mut text = String::with_capacity(prev.text.len() + span.text.len());
+                text.push_str(&prev.text);
+                text.push_str(&span.text);
+                let sc = span.seg_count as usize;
+                let mut syls = Vec::with_capacity(prev.syls.len() + sc);
+                syls.extend_from_slice(&prev.syls);
+                syls.extend_from_slice(&span.syls[..sc]);
+                let mut segs = Vec::with_capacity(prev.segs.len() + sc);
+                segs.extend_from_slice(&prev.segs);
+                let mut seg_from = span.start;
+                for i in 0..sc {
+                    let seg_to = span.seg_ends[i] as usize;
+                    segs.push((seg_from, seg_to));
+                    seg_from = seg_to;
+                }
+                next_paths.push(PathState {
+                    score,
+                    word_count: prev.word_count + 1,
+                    text,
+                    last_word: span.text.clone(),
+                    syls,
+                    segs,
+                });
+            }
+        }
+        if next_paths.is_empty() {
+            continue;
+        }
+        next_paths.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+        let mut kept: Vec<PathState> = Vec::with_capacity(VITERBI_BEAM_K);
+        for p in next_paths {
+            if !kept.iter().any(|k| k.text == p.text) {
+                kept.push(p);
+                if kept.len() >= VITERBI_BEAM_K {
+                    break;
+                }
+            }
+        }
+        dp[end] = kept;
+    }
+
+    let best_end = (1..=n).rev().find(|&e| !dp[e].is_empty()).unwrap_or(0);
+    let preedit = if best_end > 0 {
+        format_preedit(&graph.input, &dp[best_end][0].segs, best_end)
+    } else {
+        graph.input.clone()
+    };
+
+    // 3. 拼装候选列表（去重 + 合理排序）
+    let mut candidates: Vec<Candidate> = Vec::with_capacity(opts.max_candidates.min(64));
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+
+    // 3a. 满长候选（Viterbi 整句 + 词典满长词 + 用户词库满长词）
+    let mut full_cands: Vec<Candidate> = Vec::new();
+    if best_end == n {
+        for p in &dp[n] {
+            let kind = if p.word_count <= 1 {
+                CandidateKind::FullWord
+            } else {
+                CandidateKind::Sentence
+            };
+            full_cands.push(Candidate {
+                text: p.text.clone(),
+                canonical_text: p.text.clone(),
+                comment: None,
+                consumed_bytes: n,
+                syls: p.syls.clone(),
+                score: p.score,
+                kind,
+            });
+        }
+    }
+
+    for uc in &user_root_cands {
+        if uc.end == n {
+            let kind = if uc.syls.len() <= 1 {
+                CandidateKind::SingleChar
+            } else {
+                CandidateKind::FullWord
+            };
+            full_cands.push(Candidate {
+                text: uc.text.clone(),
+                canonical_text: uc.text.clone(),
+                comment: None,
+                consumed_bytes: n,
+                syls: uc.syls.clone(),
+                score: uc.score,
+                kind,
+            });
+        }
+    }
+
+    let mut full_matches: Vec<&RootNodeMatch> =
+        root_matches.iter().filter(|m| m.end == n).collect();
+    full_matches.sort_by(|a, b| {
+        b.edge_penalty
+            .partial_cmp(&a.edge_penalty)
+            .unwrap_or(Ordering::Equal)
+    });
+
+    let per_node_cap = if full_matches.len() <= 2 {
+        opts.max_candidates
+    } else {
+        opts.max_candidates.min(24)
+    };
+    for m in &full_matches {
+        let m_syls = &m.syls[..m.syl_count as usize];
+        let mut taken = 0usize;
+        for entry in dict.node_entries(m.node_idx) {
+            if entry.is_rare() && !opts.include_rare {
+                continue;
+            }
+            let Some(score) = score_dict_entry(dict, active_user, m_syls, entry.text, entry.weight, entry.is_rare(), m.edge_penalty) else {
+                continue;
+            };
+            let kind = if m.syl_count <= 1 {
+                CandidateKind::SingleChar
+            } else {
+                CandidateKind::FullWord
+            };
+            full_cands.push(Candidate {
+                text: entry.text.to_string(),
+                canonical_text: entry.text.to_string(),
+                comment: None,
+                consumed_bytes: n,
+                syls: m_syls.to_vec(),
+                score,
+                kind,
+            });
+            taken += 1;
+            if taken >= per_node_cap {
+                break;
+            }
+        }
+    }
+
+    full_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+    for c in full_cands {
+        if candidates.len() >= opts.max_candidates {
+            break;
+        }
+        if seen.insert(c.text.clone()) {
+            candidates.push(c);
+        }
+    }
+
+    // 局部最优整句（当 best_end < n 时）
+    if best_end > 0 && best_end < n {
+        for p in &dp[best_end] {
+            if candidates.len() >= opts.max_candidates {
+                break;
+            }
+            if seen.insert(p.text.clone()) {
+                candidates.push(Candidate {
+                    text: p.text.clone(),
+                    canonical_text: p.text.clone(),
+                    comment: None,
+                    consumed_bytes: best_end,
+                    syls: p.syls.clone(),
+                    score: p.score,
+                    kind: if p.word_count <= 1 {
+                        CandidateKind::PrefixWord
+                    } else {
+                        CandidateKind::Sentence
+                    },
+                });
+            }
+        }
+    }
+
+    // 3b. 前缀词与首音节单字候选
+    if candidates.len() < opts.max_candidates {
+        let mut prefix_by_end: FxHashMap<usize, Vec<&RootNodeMatch>> = FxHashMap::default();
+        for m in &root_matches {
+            if m.end < n {
+                prefix_by_end.entry(m.end).or_default().push(m);
+            }
+        }
+        let mut user_prefix_by_end: FxHashMap<usize, Vec<&UserRootCandidate>> = FxHashMap::default();
+        for uc in &user_root_cands {
+            if uc.end < n {
+                user_prefix_by_end.entry(uc.end).or_default().push(uc);
+            }
+        }
+        let mut ends_set: FxHashSet<usize> = FxHashSet::default();
+        ends_set.extend(prefix_by_end.keys().copied());
+        ends_set.extend(user_prefix_by_end.keys().copied());
+        let mut ends: Vec<usize> = ends_set.into_iter().collect();
+        ends.sort_unstable_by(|a, b| b.cmp(a));
+        let shortest_end = ends.last().copied().unwrap_or(0);
+
+        for end in ends {
+            if candidates.len() >= opts.max_candidates {
+                break;
+            }
+            let per_len_limit = if end == shortest_end {
+                opts.max_candidates
+            } else {
+                8
+            };
+            let mut bucket: Vec<Candidate> = Vec::new();
+            if let Some(ulist) = user_prefix_by_end.get(&end) {
+                for uc in ulist {
+                    let kind = if uc.syls.len() <= 1 {
+                        CandidateKind::SingleChar
+                    } else {
+                        CandidateKind::PrefixWord
+                    };
+                    bucket.push(Candidate {
+                        text: uc.text.clone(),
+                        canonical_text: uc.text.clone(),
+                        comment: None,
+                        consumed_bytes: end,
+                        syls: uc.syls.clone(),
+                        score: uc.score,
+                        kind,
+                    });
+                }
+            }
+            if let Some(matches) = prefix_by_end.get(&end) {
+                for m in matches {
+                    let m_syls = &m.syls[..m.syl_count as usize];
+                    let mut taken = 0usize;
+                    for entry in dict.node_entries(m.node_idx) {
+                        if entry.is_rare() && !opts.include_rare {
+                            continue;
+                        }
+                        let Some(score) = score_dict_entry(
+                            dict,
+                            active_user,
+                            m_syls,
+                            entry.text,
+                            entry.weight,
+                            entry.is_rare(),
+                            m.edge_penalty,
+                        ) else {
+                            continue;
+                        };
+                        let kind = if m.syl_count <= 1 {
+                            CandidateKind::SingleChar
+                        } else {
+                            CandidateKind::PrefixWord
+                        };
+                        bucket.push(Candidate {
+                            text: entry.text.to_string(),
+                            canonical_text: entry.text.to_string(),
+                            comment: None,
+                            consumed_bytes: end,
+                            syls: m_syls.to_vec(),
+                            score,
+                            kind,
+                        });
+                        taken += 1;
+                        if taken >= per_len_limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            bucket.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+            let mut added_here = 0usize;
+            for c in bucket {
+                if candidates.len() >= opts.max_candidates || added_here >= per_len_limit {
+                    break;
+                }
+                if seen.insert(c.text.clone()) {
+                    candidates.push(c);
+                    added_here += 1;
+                }
+            }
+        }
+    }
+
+    DecodeResult {
+        preedit,
+        interpreted_len: n,
+        candidates,
+    }
+}
+
+/// 计算静态词条得分并叠加 `UserDb` 个人词频加分；若被用户标记删除墓碑则返回 `None`。
+#[inline]
+fn score_dict_entry(
+    dict: &Dict,
+    userdb: Option<&UserDb>,
+    syls: &[SyllableId],
+    text: &str,
+    weight: u32,
+    is_rare: bool,
+    edge_penalty: f32,
+) -> Option<f32> {
+    let base = dict.word_log_prob(weight, is_rare) + edge_penalty;
+    if let Some(udb) = userdb {
+        if let Some(ue) = udb.get_entry(syls, text) {
+            if ue.deleted {
+                return None;
+            }
+            return Some(base + ue.log_boost(udb.tick()));
+        }
+    }
+    Some(base)
+}
+
+/// 判断是否存在无需中间简拼（仅用 Full / Fuzzy / Typo 以及串尾半拼 Prefix）即可到达 `interpreted_len` 的路径。
+/// 关键：`Prefix` 边仅出现在串尾，纳入判定后可彻底消除长句打字中途（如 `jintiantianqizhenh`）
+/// 误触发全串中间简拼束搜索导致的 10–25ms 延迟尖刺。
+fn has_non_abbrev_full_path(graph: &SyllableGraph) -> bool {
+    let n = graph.interpreted_len;
+    if n == 0 {
+        return false;
+    }
+    let mut reach = vec![false; n + 1];
+    reach[0] = true;
+    for pos in 0..n {
+        if !reach[pos] {
+            continue;
+        }
+        for e in &graph.edges[pos] {
+            if !matches!(e.kind, EdgeKind::Abbrev) && e.to <= n {
+                reach[e.to] = true;
+            }
+        }
+    }
+    reach[n]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_spans_from(
+    dict: &Dict,
+    userdb: Option<&UserDb>,
+    graph: &SyllableGraph,
+    start: usize,
+    max_syls: usize,
+    use_abbrev: bool,
+    include_rare: bool,
+    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    mut root_matches: Option<&mut Vec<RootNodeMatch>>,
+) {
+    let n = graph.interpreted_len;
+    let mut frontier: Vec<WalkState> = vec![WalkState {
+        pos: start,
+        node_idx: 0,
+        edge_penalty: 0.0,
+        abbrev_count: 0,
+        fuzzy_count: 0,
+        syl_count: 0,
+        seg_ends: [0; MAX_SPAN_SYLS],
+        syls: [0; MAX_SPAN_SYLS],
+    }];
+
+    let mut next_exact: Vec<WalkState> = Vec::new();
+    let mut next_abbrev: Vec<(WalkState, u8)> = Vec::new();
+    let mut range_buf: Vec<(u32, u8)> = Vec::with_capacity(32);
+
+    for depth in 0..max_syls {
+        if frontier.is_empty() {
+            break;
+        }
+        next_exact.clear();
+        next_abbrev.clear();
+
+        let fanout_cap = if depth == 0 {
+            ABBREV_FANOUT_DEPTH0
+        } else {
+            ABBREV_FANOUT_DEEP
+        };
+
+        for state in &frontier {
+            if state.pos >= n {
+                continue;
+            }
+            for edge in &graph.edges[state.pos] {
+                if edge.to > n {
+                    continue;
+                }
+                if edge.kind == EdgeKind::Abbrev && !use_abbrev {
+                    continue;
+                }
+                let is_non_exact_kind = matches!(edge.kind, EdgeKind::Abbrev | EdgeKind::Prefix);
+                if is_non_exact_kind && state.abbrev_count >= MAX_ABBREV_PER_WORD {
+                    continue;
+                }
+                let is_fuzzy_kind = matches!(edge.kind, EdgeKind::Fuzzy | EdgeKind::Typo);
+                if is_fuzzy_kind && state.fuzzy_count >= MAX_FUZZY_PER_WORD {
+                    continue;
+                }
+
+                let new_penalty = state.edge_penalty + edge.kind.penalty();
+                let new_abbrev = state.abbrev_count + u8::from(is_non_exact_kind);
+                let new_fuzzy = state.fuzzy_count + u8::from(is_fuzzy_kind);
+                let mut new_segs = state.seg_ends;
+                new_segs[depth] = edge.to as u16;
+                let new_syl_count = (depth + 1) as u8;
+
+                if let Some(syl_id) = edge.exact_id() {
+                    if let Some(child_idx) = dict.child_of(state.node_idx, syl_id) {
+                        let child_node = dict.node(child_idx);
+                        let mut new_syls = state.syls;
+                        new_syls[depth] = syl_id;
+                        let ns = WalkState {
+                            pos: edge.to,
+                            node_idx: child_idx,
+                            edge_penalty: new_penalty,
+                            abbrev_count: new_abbrev,
+                            fuzzy_count: new_fuzzy,
+                            syl_count: new_syl_count,
+                            seg_ends: new_segs,
+                            syls: new_syls,
+                        };
+                        if child_node.has_tail() {
+                            match_compressed_tail(
+                                dict,
+                                userdb,
+                                graph,
+                                start,
+                                &ns,
+                                &child_node,
+                                0,
+                                max_syls,
+                                use_abbrev,
+                                include_rare,
+                                span_best,
+                                root_matches.as_deref_mut(),
+                            );
+                        } else {
+                            record_hit(
+                                dict,
+                                userdb,
+                                start,
+                                &ns,
+                                include_rare,
+                                span_best,
+                                root_matches.as_deref_mut(),
+                            );
+                            if edge.to < n && depth + 1 < max_syls && child_node.child_count > 0 {
+                                next_exact.push(ns);
+                            }
+                        }
+                    }
+                } else {
+                    range_buf.clear();
+                    for (child_idx, child_node) in
+                        dict.children_in_range(state.node_idx, edge.range_ids())
+                    {
+                        range_buf.push((child_idx, child_node.subtree_q8));
+                    }
+                    if range_buf.len() > fanout_cap {
+                        range_buf.sort_unstable_by_key(|item| std::cmp::Reverse(item.1));
+                        range_buf.truncate(fanout_cap);
+                    }
+                    for &(child_idx, q8) in &range_buf {
+                        let child_node = dict.node(child_idx);
+                        let mut new_syls = state.syls;
+                        new_syls[depth] = child_node.syl_id;
+                        let ns = WalkState {
+                            pos: edge.to,
+                            node_idx: child_idx,
+                            edge_penalty: new_penalty,
+                            abbrev_count: new_abbrev,
+                            fuzzy_count: new_fuzzy,
+                            syl_count: new_syl_count,
+                            seg_ends: new_segs,
+                            syls: new_syls,
+                        };
+                        if child_node.has_tail() {
+                            match_compressed_tail(
+                                dict,
+                                userdb,
+                                graph,
+                                start,
+                                &ns,
+                                &child_node,
+                                0,
+                                max_syls,
+                                use_abbrev,
+                                include_rare,
+                                span_best,
+                                root_matches.as_deref_mut(),
+                            );
+                        } else {
+                            record_hit(
+                                dict,
+                                userdb,
+                                start,
+                                &ns,
+                                include_rare,
+                                span_best,
+                                root_matches.as_deref_mut(),
+                            );
+                            if edge.to < n && depth + 1 < max_syls && child_node.child_count > 0 {
+                                next_abbrev.push((ns, q8));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 限制精确/模糊展开宽度，避免 7 组模糊音在长词上指数爆炸
+        if next_exact.len() > MAX_EXACT_FRONTIER {
+            next_exact.sort_unstable_by(|a, b| {
+                b.edge_penalty
+                    .partial_cmp(&a.edge_penalty)
+                    .unwrap_or(Ordering::Equal)
+            });
+            next_exact.truncate(MAX_EXACT_FRONTIER);
+        }
+
+        if next_abbrev.len() > MAX_ABBREV_FRONTIER {
+            next_abbrev.sort_unstable_by(|a, b| {
+                let sa = a.0.edge_penalty + (a.1 as f32) * 0.087;
+                let sb = b.0.edge_penalty + (b.1 as f32) * 0.087;
+                sb.partial_cmp(&sa).unwrap_or(Ordering::Equal)
+            });
+            next_abbrev.truncate(MAX_ABBREV_FRONTIER);
+        }
+
+        frontier.clear();
+        frontier.extend_from_slice(&next_exact);
+        for (st, _) in &next_abbrev {
+            frontier.push(*st);
+        }
+    }
+}
+
+/// 同步遍历内存 `UserTrie`，注入用户自造新词及被简拼束剪枝漏掉的高频个人词条。
+#[allow(clippy::too_many_arguments)]
+fn extract_user_spans_from(
+    dict: &Dict,
+    userdb: &UserDb,
+    graph: &SyllableGraph,
+    start: usize,
+    max_syls: usize,
+    use_abbrev: bool,
+    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    mut user_root_cands: Option<&mut Vec<UserRootCandidate>>,
+) {
+    let n = graph.interpreted_len;
+    let mut frontier: Vec<WalkState> = vec![WalkState {
+        pos: start,
+        node_idx: 0,
+        edge_penalty: 0.0,
+        abbrev_count: 0,
+        fuzzy_count: 0,
+        syl_count: 0,
+        seg_ends: [0; MAX_SPAN_SYLS],
+        syls: [0; MAX_SPAN_SYLS],
+    }];
+    let mut next_frontier: Vec<WalkState> = Vec::new();
+    let now_tick = userdb.tick();
+
+    for depth in 0..max_syls {
+        if frontier.is_empty() {
+            break;
+        }
+        next_frontier.clear();
+
+        for state in &frontier {
+            if state.pos >= n {
+                continue;
+            }
+            for edge in &graph.edges[state.pos] {
+                if edge.to > n {
+                    continue;
+                }
+                if edge.kind == EdgeKind::Abbrev && !use_abbrev {
+                    continue;
+                }
+                let is_non_exact_kind = matches!(edge.kind, EdgeKind::Abbrev | EdgeKind::Prefix);
+                if is_non_exact_kind && state.abbrev_count >= MAX_ABBREV_PER_WORD {
+                    continue;
+                }
+                let is_fuzzy_kind = matches!(edge.kind, EdgeKind::Fuzzy | EdgeKind::Typo);
+                if is_fuzzy_kind && state.fuzzy_count >= MAX_FUZZY_PER_WORD {
+                    continue;
+                }
+                let new_penalty = state.edge_penalty + edge.kind.penalty();
+                let new_abbrev = state.abbrev_count + u8::from(is_non_exact_kind);
+                let new_fuzzy = state.fuzzy_count + u8::from(is_fuzzy_kind);
+                let mut new_segs = state.seg_ends;
+                new_segs[depth] = edge.to as u16;
+                let new_syl_count = (depth + 1) as u8;
+
+                if let Some(syl_id) = edge.exact_id() {
+                    if let Some(cidx) = userdb.child_of(state.node_idx, syl_id) {
+                        let mut new_syls = state.syls;
+                        new_syls[depth] = syl_id;
+                        let ns = WalkState {
+                            pos: edge.to,
+                            node_idx: cidx,
+                            edge_penalty: new_penalty,
+                            abbrev_count: new_abbrev,
+                            fuzzy_count: new_fuzzy,
+                            syl_count: new_syl_count,
+                            seg_ends: new_segs,
+                            syls: new_syls,
+                        };
+                        record_user_hit(
+                            dict,
+                            userdb,
+                            now_tick,
+                            start,
+                            &ns,
+                            span_best,
+                            user_root_cands.as_deref_mut(),
+                        );
+                        if edge.to < n
+                            && depth + 1 < max_syls
+                            && !userdb.node(cidx).children.is_empty()
+                        {
+                            next_frontier.push(ns);
+                        }
+                    }
+                } else {
+                    for &(syl_id, cidx) in
+                        userdb.children_in_range(state.node_idx, edge.range_ids())
+                    {
+                        let mut new_syls = state.syls;
+                        new_syls[depth] = syl_id;
+                        let ns = WalkState {
+                            pos: edge.to,
+                            node_idx: cidx,
+                            edge_penalty: new_penalty,
+                            abbrev_count: new_abbrev,
+                            fuzzy_count: new_fuzzy,
+                            syl_count: new_syl_count,
+                            seg_ends: new_segs,
+                            syls: new_syls,
+                        };
+                        record_user_hit(
+                            dict,
+                            userdb,
+                            now_tick,
+                            start,
+                            &ns,
+                            span_best,
+                            user_root_cands.as_deref_mut(),
+                        );
+                        if edge.to < n
+                            && depth + 1 < max_syls
+                            && !userdb.node(cidx).children.is_empty()
+                        {
+                            next_frontier.push(ns);
+                        }
+                    }
+                }
+            }
+        }
+
+        if next_frontier.len() > MAX_ABBREV_FRONTIER {
+            next_frontier.sort_unstable_by(|a, b| {
+                b.edge_penalty
+                    .partial_cmp(&a.edge_penalty)
+                    .unwrap_or(Ordering::Equal)
+            });
+            next_frontier.truncate(MAX_ABBREV_FRONTIER);
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+}
+
+fn record_user_hit(
+    dict: &Dict,
+    userdb: &UserDb,
+    now_tick: u64,
+    start: usize,
+    state: &WalkState,
+    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    mut user_root_cands: Option<&mut Vec<UserRootCandidate>>,
+) {
+    let unode = userdb.node(state.node_idx);
+    if unode.entries.is_empty() {
+        return;
+    }
+    let sc = state.syl_count as usize;
+    let syl_slice = &state.syls[..sc];
+    let dict_node = dict.lookup_node(syl_slice);
+
+    let bucket = span_best.entry(state.pos).or_default();
+    for ue in &unode.entries {
+        if ue.deleted {
+            continue;
+        }
+        // 若词在静态词典中存在，沿用静态词典权重 + 动态加分；否则视为自造新词赋虚拟权重
+        let score = if let Some(didx) = dict_node {
+            if let Some(de) = dict.node_entries(didx).find(|e| e.text == ue.word) {
+                dict.word_log_prob(de.weight, de.is_rare())
+                    + ue.log_boost(now_tick)
+                    + state.edge_penalty
+            } else {
+                dict.word_log_prob(ue.virtual_weight(now_tick), false) + state.edge_penalty
+            }
+        } else {
+            dict.word_log_prob(ue.virtual_weight(now_tick), false) + state.edge_penalty
+        };
+
+        if let Some(ref mut rc) = user_root_cands {
+            rc.push(UserRootCandidate {
+                end: state.pos,
+                text: ue.word.clone(),
+                score,
+                syls: syl_slice.to_vec(),
+            });
+        }
+        upsert_span_word(bucket, start, &ue.word, score, state);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_compressed_tail(
+    dict: &Dict,
+    userdb: Option<&UserDb>,
+    graph: &SyllableGraph,
+    start: usize,
+    state: &WalkState,
+    leaf_node: &crate::dict::TrieNode,
+    tail_idx: usize,
+    max_syls: usize,
+    use_abbrev: bool,
+    include_rare: bool,
+    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    mut root_matches: Option<&mut Vec<RootNodeMatch>>,
+) {
+    let total_tail = leaf_node.tail_len as usize;
+    if tail_idx >= total_tail {
+        record_hit(
+            dict,
+            userdb,
+            start,
+            state,
+            include_rare,
+            span_best,
+            root_matches,
+        );
+        return;
+    }
+    let n = graph.interpreted_len;
+    let syl_depth = state.syl_count as usize;
+    if state.pos >= n || syl_depth >= max_syls {
+        return;
+    }
+    let want_syl = dict.tail_syl(leaf_node, tail_idx);
+    for edge in &graph.edges[state.pos] {
+        if edge.to > n {
+            continue;
+        }
+        if edge.kind == EdgeKind::Abbrev && !use_abbrev {
+            continue;
+        }
+        if want_syl < edge.syl_start || want_syl >= edge.syl_end {
+            continue;
+        }
+        let is_non_exact_kind = matches!(edge.kind, EdgeKind::Abbrev | EdgeKind::Prefix);
+        if is_non_exact_kind && state.abbrev_count >= MAX_ABBREV_PER_WORD {
+            continue;
+        }
+        let is_fuzzy_kind = matches!(edge.kind, EdgeKind::Fuzzy | EdgeKind::Typo);
+        if is_fuzzy_kind && state.fuzzy_count >= MAX_FUZZY_PER_WORD {
+            continue;
+        }
+        let mut new_segs = state.seg_ends;
+        new_segs[syl_depth] = edge.to as u16;
+        let mut new_syls = state.syls;
+        new_syls[syl_depth] = want_syl;
+        let ns = WalkState {
+            pos: edge.to,
+            node_idx: state.node_idx,
+            edge_penalty: state.edge_penalty + edge.kind.penalty(),
+            abbrev_count: state.abbrev_count + u8::from(is_non_exact_kind),
+            fuzzy_count: state.fuzzy_count + u8::from(is_fuzzy_kind),
+            syl_count: (syl_depth + 1) as u8,
+            seg_ends: new_segs,
+            syls: new_syls,
+        };
+        match_compressed_tail(
+            dict,
+            userdb,
+            graph,
+            start,
+            &ns,
+            leaf_node,
+            tail_idx + 1,
+            max_syls,
+            use_abbrev,
+            include_rare,
+            span_best,
+            root_matches.as_deref_mut(),
+        );
+    }
+}
+
+fn record_hit(
+    dict: &Dict,
+    userdb: Option<&UserDb>,
+    start: usize,
+    state: &WalkState,
+    include_rare: bool,
+    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    root_matches: Option<&mut Vec<RootNodeMatch>>,
+) {
+    let node = dict.node(state.node_idx);
+    if node.entry_count == 0 {
+        return;
+    }
+
+    if let Some(rm) = root_matches {
+        rm.push(RootNodeMatch {
+            end: state.pos,
+            node_idx: state.node_idx,
+            edge_penalty: state.edge_penalty,
+            syl_count: state.syl_count,
+            syls: state.syls,
+        });
+    }
+
+    let syl_slice = &state.syls[..state.syl_count as usize];
+    let bucket = span_best.entry(state.pos).or_default();
+    let mut inserted = 0usize;
+    for entry in dict.node_entries(state.node_idx) {
+        if entry.is_rare() && !include_rare {
+            continue;
+        }
+        let Some(score) = score_dict_entry(
+            dict,
+            userdb,
+            syl_slice,
+            entry.text,
+            entry.weight,
+            entry.is_rare(),
+            state.edge_penalty,
+        ) else {
+            continue;
+        };
+        if !upsert_span_word(bucket, start, entry.text, score, state) && userdb.is_none() {
+            break;
+        }
+        inserted += 1;
+        if inserted >= TOP_WORDS_PER_SPAN {
+            break;
+        }
+    }
+}
+
+fn upsert_span_word(
+    bucket: &mut Vec<SpanWord>,
+    start: usize,
+    text: &str,
+    score: f32,
+    state: &WalkState,
+) -> bool {
+    if let Some(existing) = bucket.iter_mut().find(|w| w.text == text) {
+        if score > existing.score {
+            existing.score = score;
+            existing.seg_ends = state.seg_ends;
+            existing.syls = state.syls;
+            existing.seg_count = state.syl_count;
+            return true;
+        }
+        return false;
+    }
+    if bucket.len() < TOP_WORDS_PER_SPAN {
+        bucket.push(SpanWord {
+            start,
+            text: text.to_string(),
+            score,
+            seg_ends: state.seg_ends,
+            syls: state.syls,
+            seg_count: state.syl_count,
+        });
+        return true;
+    }
+    if let Some((min_i, min_w)) = bucket
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.score.partial_cmp(&b.1.score).unwrap_or(Ordering::Equal))
+    {
+        if score > min_w.score {
+            bucket[min_i] = SpanWord {
+                start,
+                text: text.to_string(),
+                score,
+                seg_ends: state.seg_ends,
+                syls: state.syls,
+                seg_count: state.syl_count,
+            };
+            return true;
+        }
+    }
+    false
+}
+
+fn format_preedit(input: &str, segs: &[(usize, usize)], interpreted_len: usize) -> String {
+    let mut out = String::with_capacity(input.len() + segs.len());
+    for &(from, to) in segs {
+        let slice = input[from..to].trim_matches('\'');
+        if slice.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(slice);
+    }
+    if interpreted_len < input.len() {
+        let tail = input[interpreted_len..].trim_start_matches('\'');
+        if !tail.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tail);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::DictBuilder;
+    use crate::dict::ENTRY_FLAG_RARE;
+    use crate::syllable::{lookup_syllable, FuzzyConfig, SyllabifyOptions};
+
+    fn sample_dict() -> Dict {
+        let mut b = DictBuilder::new();
+        let add = |b: &mut DictBuilder, py: &str, w: &str, weight: u32, flags: u8| {
+            let syls: Vec<_> = py
+                .split_whitespace()
+                .map(|s| lookup_syllable(s).unwrap())
+                .collect();
+            b.add_entry(&syls, w, weight, flags);
+        };
+        add(&mut b, "ni", "你", 10_000_000, 0);
+        add(&mut b, "de", "的", 2_000_000_000, 0); // 贴近真实 7.6B 词库总权重尺度
+        add(&mut b, "ni", "拟", 10_000, 0);
+        add(&mut b, "ni", "𠇍", 0, ENTRY_FLAG_RARE);
+        add(&mut b, "hao", "好", 8_000_000, 0);
+        add(&mut b, "hui", "会", 8_000_000, 0);
+        add(&mut b, "nv", "女", 5_000_000, 0);
+        add(&mut b, "hai", "孩", 4_000_000, 0);
+        add(&mut b, "wo", "我", 15_000_000, 0);
+        add(&mut b, "shi", "是", 20_000_000, 0);
+        add(&mut b, "zhong", "中", 6_000_000, 0);
+        add(&mut b, "guo", "国", 5_000_000, 0);
+        add(&mut b, "ren", "人", 8_000_000, 0);
+        add(&mut b, "xi", "西", 2_000_000, 0);
+        add(&mut b, "an", "安", 2_000_000, 0);
+        add(&mut b, "xian", "先", 3_000_000, 0);
+        add(&mut b, "xian", "现", 2_500_000, 0);
+        add(&mut b, "zong", "总", 2_000_000, 0);
+        add(&mut b, "heng", "衡", 500_000, 0);
+        add(&mut b, "shu", "输", 1_000_000, 0);
+        add(&mut b, "ru", "入", 1_000_000, 0);
+        add(&mut b, "fa", "法", 1_000_000, 0);
+        // 词组（还原雾凇真实权重：女孩 500k > 你会 450k > 你好 332k）
+        add(&mut b, "ni hao", "你好", 332_885, 0);
+        add(&mut b, "ni hui", "你会", 449_705, 0);
+        add(&mut b, "nv hai", "女孩", 500_470, 0);
+        add(&mut b, "wo shi", "我是", 400_000, 0);
+        add(&mut b, "zhong guo", "中国", 1_500_000, 0);
+        add(&mut b, "zhong guo ren", "中国人", 600_000, 0);
+        add(&mut b, "xi an", "西安", 800_000, 0);
+        add(&mut b, "shu ru fa", "输入法", 500_000, 0);
+        add(&mut b, "ren gong zhi neng", "人工智能", 700_000, 0);
+
+        let (bytes, stats) = b.build_bytes();
+        assert!(stats.compressed_tail_syls >= 2, "expected leaf-chain compression");
+        Dict::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn decodes_phrase_sentence_ambiguity_abbrev_prefix_fuzzy_and_typo() {
+        let dict = sample_dict();
+
+        let g = SyllableGraph::build("nihao", SyllabifyOptions::default());
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.preedit, "ni hao");
+        assert_eq!(r.candidates[0].text, "你好");
+
+        let g = SyllableGraph::build("woshizhongguoren", SyllabifyOptions::default());
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.preedit, "wo shi zhong guo ren");
+        assert_eq!(r.candidates[0].text, "我是中国人");
+
+        let g = SyllableGraph::build("xian", SyllabifyOptions::default());
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.candidates[0].text, "先");
+        assert!(r.candidates.iter().any(|c| c.text == "西安"));
+
+        let g = SyllableGraph::build("xi'an", SyllabifyOptions::default());
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.candidates[0].text, "西安");
+
+        let g = SyllableGraph::build("zgr", SyllabifyOptions::default());
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.candidates[0].text, "中国人");
+
+        let fuzzy = FuzzyConfig {
+            zh_z: true,
+            ..Default::default()
+        };
+        let g = SyllableGraph::build(
+            "zongguo",
+            SyllabifyOptions {
+                fuzzy,
+                ..Default::default()
+            },
+        );
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.candidates[0].text, "中国");
+
+        let g = SyllableGraph::build(
+            "zohngguo",
+            SyllabifyOptions {
+                enable_typo: true,
+                ..Default::default()
+            },
+        );
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.candidates[0].text, "中国");
+
+        let g = SyllableGraph::build("rengongzhineng", SyllabifyOptions::default());
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.preedit, "ren gong zhi neng");
+        assert_eq!(r.candidates[0].text, "人工智能");
+
+        let g = SyllableGraph::build("rgzn", SyllabifyOptions::default());
+        let r = decode(&dict, &g, DecodeOptions::default());
+        assert_eq!(r.candidates[0].text, "人工智能");
+    }
+
+    #[test]
+    fn userdb_boosts_abbrev_and_prefix_and_auto_phrases() {
+        let dict = sample_dict();
+        let mut udb = UserDb::new_memory();
+
+        // 静态词典下 nh -> 女孩, nih -> 你会
+        let g_nh = SyllableGraph::build("nh", SyllabifyOptions::default());
+        assert_eq!(decode_with_user(&dict, Some(&udb), &g_nh, DecodeOptions::default()).candidates[0].text, "女孩");
+        let g_nih = SyllableGraph::build("nih", SyllabifyOptions::default());
+        assert_eq!(decode_with_user(&dict, Some(&udb), &g_nih, DecodeOptions::default()).candidates[0].text, "你会");
+
+        // 提交 1 次「你好」后，nh 与 nih 都应立即把「你好」顶到 #1！
+        let ni_hao = vec![lookup_syllable("ni").unwrap(), lookup_syllable("hao").unwrap()];
+        udb.record_commit(&ni_hao, "你好");
+        assert_eq!(decode_with_user(&dict, Some(&udb), &g_nh, DecodeOptions::default()).candidates[0].text, "你好");
+        assert_eq!(decode_with_user(&dict, Some(&udb), &g_nih, DecodeOptions::default()).candidates[0].text, "你好");
+
+        // 自造新词「衡输入法」（静态词典里无此整词）在简拼 hsrf 与全拼均应命中 #1
+        udb.record_segments(&[
+            (vec![lookup_syllable("heng").unwrap()], "衡".to_string()),
+            (
+                vec![
+                    lookup_syllable("shu").unwrap(),
+                    lookup_syllable("ru").unwrap(),
+                    lookup_syllable("fa").unwrap(),
+                ],
+                "输入法".to_string(),
+            ),
+        ]);
+        let g_hsrf = SyllableGraph::build("hsrf", SyllabifyOptions::default());
+        assert_eq!(
+            decode_with_user(&dict, Some(&udb), &g_hsrf, DecodeOptions::default()).candidates[0].text,
+            "衡输入法"
+        );
+    }
+}

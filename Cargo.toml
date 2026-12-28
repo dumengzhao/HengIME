@@ -1,12 +1,19 @@
 [workspace]
 resolver = "2"
-members = ["core", "server", "tools/heng-cli", "crates/heng-dict", "crates/heng-settings-core"]
+members = ["core", "server", "tools/heng-cli", "crates/heng-dict", "crates/heng-settings-core", "crates/heng-engine"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 
 # macOS 27 dyld 拒绝 llvm-objcopy strip 出的未对齐 LINKEDIT（mis-aligned string pool，
-# rust#157750）：cdylib 供 .app 链接必须关闭 strip，否则 Xcode 链接报错
+# rust#157750）：cdylib 供 .app 链接必须关闭 strip，否则 Xcode 链接报错。
+# 不可设 panic = "abort"：capi.rs 依赖 catch_unwind（ffi_guard!）拦住跨 FFI panic。
 [profile.release]
 strip = "none"
+lto = "thin"
+codegen-units = 1
+
+# 调试构建优化三方依赖（Slint 软渲染、png/image 解码等），本仓库 crate 仍保持快速增量编译
+[profile.dev.package."*"]
+opt-level = 2

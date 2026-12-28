@@ -1,0 +1,14 @@
+[package]
+name = "heng-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+memmap2 = "0.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "heng-engine-cli"
+path = "src/bin/heng-engine-cli.rs"
