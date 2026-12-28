@@ -41,12 +41,15 @@ pub const APPLICABLE_OPTIONS: &[&str] = &[
 /// 也存进 heng_options.yaml（键前缀 heng/ 区分），跨重启保留、改动即时生效。
 pub const FEATURE_ENGLISH_PRIORITY: &str = "heng/english_priority";
 pub const FEATURE_EMOJI_CANDIDATES: &str = "heng/emoji_candidates";
+/// 原生引擎邻键换位纠错开关（默认关；开启后纠正 `wozneme` → `我怎么` 等快打手误，即时生效）
+pub const FEATURE_TYPO_CORRECTION: &str = "heng/typo_correction";
 /// 纯 Rust 原生引擎开关（默认关 = librime；开 = heng-engine，支持热切换并跨重启持久化）
 pub const FEATURE_NATIVE_ENGINE: &str = "heng/native_engine";
 
 /// 热路径无锁缓存：供 NativeBackend / display override 每键零锁读取。
 static CACHED_ENGLISH_PRIORITY: AtomicBool = AtomicBool::new(true);
 static CACHED_EMOJI_CANDIDATES: AtomicBool = AtomicBool::new(true);
+static CACHED_TYPO_CORRECTION: AtomicBool = AtomicBool::new(false);
 
 fn is_feature_key(key: &str) -> bool {
     key.starts_with("heng/")
@@ -62,21 +65,28 @@ pub fn emoji_candidates_enabled() -> bool {
     CACHED_EMOJI_CANDIDATES.load(Ordering::Relaxed)
 }
 
+#[inline]
+pub fn typo_correction_enabled() -> bool {
+    CACHED_TYPO_CORRECTION.load(Ordering::Relaxed)
+}
+
 fn sync_cached_feature(key: &str, value: bool) {
     if key == FEATURE_ENGLISH_PRIORITY {
         CACHED_ENGLISH_PRIORITY.store(value, Ordering::Relaxed);
     } else if key == FEATURE_EMOJI_CANDIDATES {
         CACHED_EMOJI_CANDIDATES.store(value, Ordering::Relaxed);
+    } else if key == FEATURE_TYPO_CORRECTION {
+        CACHED_TYPO_CORRECTION.store(value, Ordering::Relaxed);
     }
 }
 
-/// 功能开关取值（启用 librime 时 `heng/native_engine` 默认关，纯 Rust 构建时恒为开；其余功能位默认开）
+/// 功能开关取值（`heng/native_engine` 在启用 librime 时默认关、`heng/typo_correction` 默认关；其余功能位默认开）
 pub fn feature_enabled(key: &str) -> bool {
     #[cfg(not(feature = "librime"))]
     if key == FEATURE_NATIVE_ENGINE {
         return true;
     }
-    let default_val = key != FEATURE_NATIVE_ENGINE;
+    let default_val = key != FEATURE_NATIVE_ENGINE && key != FEATURE_TYPO_CORRECTION;
     PERSISTED_OPTIONS
         .lock_unpoisoned()
         .get(key)
@@ -790,6 +800,7 @@ fn write_state(eng: &Engine) {
         // 候选行为与核心引擎开关（core 功能位，设置页展示用）
         "english_priority": feature_enabled(FEATURE_ENGLISH_PRIORITY),
         "emoji_candidates": feature_enabled(FEATURE_EMOJI_CANDIDATES),
+        "typo_correction": feature_enabled(FEATURE_TYPO_CORRECTION),
         "native_engine": eng.backend() == crate::engine::EngineBackend::Native,
         "sync": {
             "configured": sync.configured,

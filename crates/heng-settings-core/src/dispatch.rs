@@ -248,6 +248,7 @@ pub fn dispatch(
             let key = match args.get("key").and_then(|x| x.as_str()).unwrap_or("") {
                 "english_priority" => "heng/english_priority",
                 "emoji_candidates" => "heng/emoji_candidates",
+                "typo_correction" => "heng/typo_correction",
                 "native_engine" => "heng/native_engine",
                 _ => return Err("未知开关".into()),
             };

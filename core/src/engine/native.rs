@@ -141,11 +141,15 @@ fn parse_key_bindings(val: &serde_yaml::Value) -> Vec<KeyBinding> {
 fn sync_feature_flags(sess: &mut NativeSession) {
     let en = crate::global::english_priority_enabled();
     let em = crate::global::emoji_candidates_enabled();
+    let typo = crate::global::typo_correction_enabled();
     if sess.get_option("english_priority") != en {
         sess.set_option("english_priority", en);
     }
     if sess.get_option("emoji") != em {
         sess.set_option("emoji", em);
+    }
+    if sess.enable_typo() != typo {
+        sess.set_enable_typo(typo);
     }
 }
 

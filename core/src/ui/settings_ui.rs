@@ -415,12 +415,14 @@ pub(super) fn settings_apply_page(sui: &SettingsWindow, st: &SettingsState, page
             head = "标点符号 · 拨杆立即生效".into();
         }
         4 => {
-            // 候选页两个拨杆由 slint! 里的专属块渲染，行点击不参与
+            // 候选页三个拨杆由 slint! 里的专属块渲染，行点击不参与
             let en = crate::global::feature_enabled(crate::global::FEATURE_ENGLISH_PRIORITY);
             let em = crate::global::feature_enabled(crate::global::FEATURE_EMOJI_CANDIDATES);
+            let tp = crate::global::feature_enabled(crate::global::FEATURE_TYPO_CORRECTION);
             sui.set_english_priority(en);
             sui.set_emoji_candidates(em);
-            head = "候选 · 显示层两个开关，拨杆即时生效（不重部署）".into();
+            sui.set_typo_correction(tp);
+            head = "候选 · 英文/表情与快打拼写纠错开关，拨杆即时生效（不重部署）".into();
         }
         5 => {
             head = format!(

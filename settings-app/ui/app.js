@@ -359,15 +359,18 @@ function pageCand() {
   head("候选 · 英文与表情的显示策略，改完立即生效");
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
-  // [显示名, state.json 里的键, 开启时的说明, 关闭时的说明]
+  // [显示名, state.json 里的键, 默认值, 开启时的说明, 关闭时的说明]
   const defs = [
-    ["英文词优先", "english_priority",
+    ["英文词优先", "english_priority", true,
       "整串是英文单词时排到第一个候选", "按 rime 原始顺序（英文可能在后几页）"],
-    ["表情候选", "emoji_candidates",
+    ["表情候选", "emoji_candidates", true,
       "命中的候选词后面跟一个对应表情", "不插入表情候选"],
+    ["快打拼写纠错", "typo_correction", false,
+      "原生引擎自动纠正相邻字母误敲（如 wozneme → 我怎么）",
+      "仅保留雾凇内置纠错（如 qui→qiu、hoa→hao）"],
   ];
-  for (const [name, key, onText, offText] of defs) {
-    const on = runtimeOn(key, true);
+  for (const [name, key, defOn, onText, offText] of defs) {
+    const on = runtimeOn(key, defOn);
     rows.appendChild(row(name, on ? onText : offText, {
       pill: on,
       onPill: async () => {

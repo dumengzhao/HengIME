@@ -4580,30 +4580,35 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                         }
                     }
                 }
-                "english" | "emoji" => {
+                "english" | "emoji" | "typo" => {
                     // core 功能位：只进 heng_options.yaml 的 heng/ 前缀，不灌 librime；
-                    // 取值在候选第 1 页合成时读，改完下一次按键就生效。
-                    let (key, cur) = if tag == "english" {
-                        (
+                    // 改完下一次按键即生效。
+                    let (key, cur) = match tag.as_str() {
+                        "english" => (
                             crate::global::FEATURE_ENGLISH_PRIORITY,
                             crate::global::feature_enabled(
                                 crate::global::FEATURE_ENGLISH_PRIORITY,
                             ),
-                        )
-                    } else {
-                        (
+                        ),
+                        "emoji" => (
                             crate::global::FEATURE_EMOJI_CANDIDATES,
                             crate::global::feature_enabled(
                                 crate::global::FEATURE_EMOJI_CANDIDATES,
                             ),
-                        )
+                        ),
+                        _ => (
+                            crate::global::FEATURE_TYPO_CORRECTION,
+                            crate::global::feature_enabled(
+                                crate::global::FEATURE_TYPO_CORRECTION,
+                            ),
+                        ),
                     };
                     let on = !cur;
                     crate::global::record_option_change(&engine, key, on);
-                    if tag == "english" {
-                        sui.set_english_priority(on);
-                    } else {
-                        sui.set_emoji_candidates(on);
+                    match tag.as_str() {
+                        "english" => sui.set_english_priority(on),
+                        "emoji" => sui.set_emoji_candidates(on),
+                        _ => sui.set_typo_correction(on),
                     }
                     ui_log(&format!("toggle_clicked: {key}={on}"));
                 }

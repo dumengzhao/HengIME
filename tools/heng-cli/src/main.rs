@@ -1186,7 +1186,7 @@ fn cmd_compare() -> Result<(), Box<dyn std::error::Error>> {
         ("模糊音", "rime_ice", "niunai"),
         ("模糊音", "rime_ice", "fanzhan"),
         ("模糊音", "rime_ice", "jintian"),
-        // 6. 中英混输与特殊 (12)
+        // 6. 中英混输、农历、拆字与特殊 (17)
         ("中英特殊", "rime_ice", "hello"),
         ("中英特殊", "rime_ice", "python"),
         ("中英特殊", "rime_ice", "github"),
@@ -1199,6 +1199,11 @@ fn cmd_compare() -> Result<(), Box<dyn std::error::Error>> {
         ("中英特殊", "rime_ice", "upzhu"),
         ("中英特殊", "rime_ice", "R123.45"),
         ("中英特殊", "rime_ice", "U4e2d"),
+        ("中英特殊", "rime_ice", "N20240210"),
+        ("中英特殊", "rime_ice", "N20250725"),
+        ("中英特殊", "rime_ice", "N20260217"),
+        ("中英特殊", "rime_ice", "uUmumumu"),
+        ("中英特殊", "rime_ice", "uUkoukoukou"),
         // 7. 小鹤双拼 (10)
         ("小鹤双拼", "double_pinyin_flypy", "nihc"),
         ("小鹤双拼", "double_pinyin_flypy", "vsgo"),

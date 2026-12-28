@@ -384,9 +384,10 @@ slint::slint! {
         in property <int> font-size;
         in property <bool> inline-preedit;
         in property <bool> ascii-punct;
-        // 页4 候选：显示层两个功能位（core 功能位，不是 rime option）
+        // 页4 候选：显示层与原生引擎拼写纠错功能位（core 功能位，不是 rime option）
         in property <bool> english-priority;
         in property <bool> emoji-candidates;
+        in property <bool> typo-correction;
         // 页6 服务：核心引擎切换（false = librime, true = 纯 Rust heng-engine）
         in property <bool> native-engine;
         in property <string> about-lines;
@@ -831,6 +832,25 @@ slint::slint! {
                         }
                     }
                     mpa := TouchArea { mouse-cursor: pointer; clicked => { root.toggle_clicked("emoji"); } }
+                }
+                if root.page == 4: Rectangle {
+                    height: 44px; border-radius: 8px; background: #ffffff;
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; spacing: 8px;
+                        Text { text: "快打拼写纠错"; font-size: 14px; color: #1f2328; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: "原生引擎纠正相邻字母误敲（wozneme → 我怎么）"; font-size: 12px; color: #999999; vertical-alignment: center; overflow: elide; }
+                        Rectangle {
+                            width: 40px; height: 22px; border-radius: 11px; y: 11px;
+                            background: root.typo-correction ? #2164f1 : #c9ced6;
+                            Rectangle {
+                                x: root.typo-correction ? 20px : 2px; y: 2px;
+                                width: 18px; height: 18px; border-radius: 9px;
+                                background: #ffffff;
+                            }
+                        }
+                    }
+                    tpa := TouchArea { mouse-cursor: pointer; clicked => { root.toggle_clicked("typo"); } }
                 }
                 // —— 页5 词库：只留导入；部署/目录/备份归「服务」页 ——
                 if root.page == 5: HorizontalLayout {
