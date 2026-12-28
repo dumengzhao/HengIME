@@ -58,6 +58,7 @@ pub mod decoder;
 pub mod dict;
 pub mod engine;
 pub mod english;
+pub mod lunar;
 pub mod opencc;
 pub mod session;
 pub mod shuangpin;
@@ -75,6 +76,7 @@ pub use decoder::{
 pub use dict::{Dict, DictEntry, DictHeader, ENTRY_FLAG_RARE, ENTRY_FLAG_TENCENT};
 pub use engine::{NativeEngine, NativeEngineConfig, ENGINE_VERSION};
 pub use english::EnglishDict;
+pub use lunar::{gregorian_to_lunar, LunarDate};
 pub use opencc::OpenCc;
 pub use session::{KeyBinding, KeyBindingAction, Session, SessionContext, SessionOptions};
 pub use shuangpin::{InputScheme, ShuangpinScheme, ShuangpinTable};

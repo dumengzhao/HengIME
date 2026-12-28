@@ -12,12 +12,14 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::english::EnglishDict;
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::lunar;
 use crate::opencc::OpenCc;
 
 /// 辅助翻译器产出的轻量候选（带可选注释）。
@@ -36,6 +38,105 @@ impl AuxCandidate {
     }
 }
 
+/// 部件拆字反查索引（从 `radical_pinyin.dict.yaml` 懒加载，平时零启动耗时与内存占用）。
+#[derive(Default)]
+struct RadicalIndex {
+    /// 按归一化无撇号编码升序排列的 `(code, char_text, weight)`，支持 O(log N) 前缀二分。
+    entries: Vec<(String, String, u32)>,
+}
+
+impl RadicalIndex {
+    fn load(path: &Path) -> Self {
+        let Ok(file) = File::open(path) else {
+            return Self::default();
+        };
+        let reader = BufReader::with_capacity(128 * 1024, file);
+        let mut entries = Vec::with_capacity(65_536);
+        let mut started = false;
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !started {
+                if trimmed == "..." {
+                    started = true;
+                }
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut it = line.split('\t');
+            let Some(text) = it.next().map(str::trim) else {
+                continue;
+            };
+            let Some(raw_code) = it.next().map(str::trim) else {
+                continue;
+            };
+            if text.is_empty() || raw_code.is_empty() {
+                continue;
+            }
+            let code: String = raw_code
+                .bytes()
+                .filter(|b| b.is_ascii_alphabetic())
+                .map(|b| b.to_ascii_lowercase() as char)
+                .collect();
+            if code.is_empty() {
+                continue;
+            }
+            let weight = it
+                .next()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(1);
+            entries.push((code, text.to_string(), weight));
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
+        Self { entries }
+    }
+
+    fn lookup(&self, code: &str, max_results: usize) -> Vec<String> {
+        if code.is_empty() || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let lower = code.to_ascii_lowercase();
+        let lo = self
+            .entries
+            .partition_point(|(k, _, _)| k.as_str() < lower.as_str());
+        let mut exact: Vec<(&str, u32)> = Vec::new();
+        let mut prefix: Vec<(usize, &str, u32)> = Vec::new();
+        for (k, text, w) in &self.entries[lo..] {
+            if !k.starts_with(&lower) {
+                break;
+            }
+            if k == &lower {
+                exact.push((text.as_str(), *w));
+            } else if prefix.len() < 128 {
+                prefix.push((k.len(), text.as_str(), *w));
+            }
+        }
+        exact.sort_unstable_by_key(|item| std::cmp::Reverse(item.1));
+        prefix.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
+
+        let mut out = Vec::with_capacity(max_results.min(32));
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for (t, _) in exact {
+            if out.len() >= max_results {
+                break;
+            }
+            if seen.insert(t) {
+                out.push(t.to_string());
+            }
+        }
+        for (_, t, _) in prefix {
+            if out.len() >= max_results {
+                break;
+            }
+            if seen.insert(t) {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+}
+
 /// 聚合所有静态辅助资产（由引擎共享只读 `Arc<AuxAssets>`）。
 pub struct AuxAssets {
     pub english: EnglishDict,
@@ -43,6 +144,8 @@ pub struct AuxAssets {
     pub custom_phrases: FxHashMap<String, Vec<(String, u32)>>,
     pub pinned_cands: FxHashMap<String, Vec<String>>,
     pub symbols_v: FxHashMap<String, Vec<String>>,
+    radical_path: Option<PathBuf>,
+    radical_index: OnceLock<RadicalIndex>,
 }
 
 impl AuxAssets {
@@ -55,6 +158,8 @@ impl AuxAssets {
             custom_phrases: FxHashMap::default(),
             pinned_cands,
             symbols_v: FxHashMap::default(),
+            radical_path: None,
+            radical_index: OnceLock::new(),
         }
     }
 
@@ -66,15 +171,45 @@ impl AuxAssets {
             assets.opencc = OpenCc::load_from_rime_shared(shared);
             assets.load_custom_phrase_file(&shared.join("custom_phrase.txt"));
             assets.load_symbols_v(&shared.join("symbols_v.yaml"));
+            let rad = shared.join("radical_pinyin.dict.yaml");
+            if rad.is_file() {
+                assets.radical_path = Some(rad);
+            }
         }
         if let Some(user) = user_dir {
             assets.load_custom_phrase_file(&user.join("custom_phrase.txt"));
+            let user_rad = user.join("radical_pinyin.dict.yaml");
+            if user_rad.is_file() {
+                assets.radical_path = Some(user_rad);
+            }
         }
         // 按权重降序整理每条编码下的自定义短语
         for list in assets.custom_phrases.values_mut() {
             list.sort_by_key(|item| std::cmp::Reverse(item.1));
         }
         assets
+    }
+
+    /// 供单元测试向内存部件拆字表注入词条。
+    #[cfg(test)]
+    pub(crate) fn set_test_radicals(&mut self, entries: Vec<(&str, &str, u32)>) {
+        let mut v: Vec<(String, String, u32)> = entries
+            .into_iter()
+            .map(|(c, t, w)| (c.to_string(), t.to_string(), w))
+            .collect();
+        v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
+        let _ = self.radical_index.set(RadicalIndex { entries: v });
+    }
+
+    /// 部件拆字反查（`uU<部件拼音>`，如 `mumumu` → `森`）。首次调用时按需加载 `radical_pinyin.dict.yaml`。
+    pub fn lookup_radical(&self, code: &str, max_results: usize) -> Vec<String> {
+        let idx = self.radical_index.get_or_init(|| {
+            self.radical_path
+                .as_deref()
+                .map(RadicalIndex::load)
+                .unwrap_or_default()
+        });
+        idx.lookup(code, max_results)
     }
 
     fn load_custom_phrase_file(&mut self, path: &Path) {
@@ -177,7 +312,15 @@ impl AuxAssets {
             }
         }
 
-        // 4. V 模式符号：`v...`（如 `vjt`、`vsx`、`va`、`vhelp`）
+        // 4. 公历转农历：`N<YYYYMMDD>`（对齐雾凇 `lunar.lua` `^N[0-9]{1,8}$`）
+        if let Some(digits) = raw_input.strip_prefix('N') {
+            if !digits.is_empty() && digits.len() <= 8 && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return (true, translate_gregorian_to_lunar(digits));
+            }
+        }
+
+        // 5. V 模式符号：`v...`（如 `vjt`、`vsx`、`va`、`vhelp`）
         if raw_input.starts_with('v') && raw_input.len() >= 2 {
             if let Some(items) = self.symbols_v.get(raw_input) {
                 let cands = items
@@ -188,7 +331,7 @@ impl AuxAssets {
             }
         }
 
-        // 5. 非独占特殊触发器（与拼音候选共存并排在前列）：日期/时间/星期/UUID/自定义短语
+        // 6. 非独占特殊触发器（与拼音候选共存并排在前列）：日期/时间/星期/农历/UUID/自定义短语
         let mut out = Vec::new();
         if let Some(phrases) = self.custom_phrases.get(raw_input) {
             for (text, _) in phrases {
@@ -197,9 +340,14 @@ impl AuxAssets {
         }
 
         match raw_input {
-            "rq" | "sj" | "xq" | "dt" | "ts" | "rqzh" | "rqen" => {
-                out.extend(translate_datetime(raw_input));
-            }
+            "rq" | "date" => out.extend(translate_datetime("rq")),
+            "sj" | "time" => out.extend(translate_datetime("sj")),
+            "xq" | "week" => out.extend(translate_datetime("xq")),
+            "dt" | "datetime" => out.extend(translate_datetime("dt")),
+            "ts" | "timestamp" => out.extend(translate_datetime("ts")),
+            "rqzh" | "datezh" => out.extend(translate_datetime("rqzh")),
+            "rqen" | "dateen" => out.extend(translate_datetime("rqen")),
+            "lunar" => out.extend(translate_today_lunar()),
             "uuid" => {
                 out.push(AuxCandidate::new(generate_uuid_v4(), Some("UUID")));
             }
@@ -207,6 +355,41 @@ impl AuxAssets {
         }
 
         (false, out)
+    }
+}
+
+fn translate_today_lunar() -> Vec<AuxCandidate> {
+    let dt = now_local_datetime();
+    if let Some(ld) = lunar::gregorian_to_lunar(dt.year, dt.month, dt.day) {
+        let comment = ld.format_comment();
+        vec![AuxCandidate::new(ld.format_default(), Some(&comment))]
+    } else {
+        Vec::new()
+    }
+}
+
+fn translate_gregorian_to_lunar(digits: &str) -> Vec<AuxCandidate> {
+    if digits.len() < 8 {
+        return vec![AuxCandidate::new("输入完整的日期", Some("YYYYMMDD"))];
+    }
+    let Ok(year) = digits[0..4].parse::<i32>() else {
+        return vec![AuxCandidate::new("错误", Some("日期格式无效"))];
+    };
+    let Ok(month) = digits[4..6].parse::<u32>() else {
+        return vec![AuxCandidate::new("错误", Some("日期格式无效"))];
+    };
+    let Ok(day) = digits[6..8].parse::<u32>() else {
+        return vec![AuxCandidate::new("错误", Some("日期格式无效"))];
+    };
+    if !(1900..=2100).contains(&year) {
+        return vec![AuxCandidate::new("错误", Some("仅支持1900-2100之间的日期"))];
+    }
+    match lunar::gregorian_to_lunar(year, month, day) {
+        Some(ld) => {
+            let comment = ld.format_comment();
+            vec![AuxCandidate::new(ld.format_default(), Some(&comment))]
+        }
+        None => vec![AuxCandidate::new("错误", Some("未找到对应的农历信息"))],
     }
 }
 

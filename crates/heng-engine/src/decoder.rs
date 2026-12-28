@@ -255,7 +255,12 @@ pub fn decode_with_user(
                 continue;
             }
             for prev in &dp[span.start] {
-                let bg_bonus = if let Some(udb) = active_user {
+                let static_bg = if !prev.last_word.is_empty() {
+                    dict.static_bigram_bonus(&prev.last_word, &span.text)
+                } else {
+                    0.0
+                };
+                let user_bg = if let Some(udb) = active_user {
                     if !prev.last_word.is_empty() {
                         udb.bigram_bonus(&prev.last_word, &span.text)
                     } else {
@@ -264,7 +269,18 @@ pub fn decode_with_user(
                 } else {
                     0.0
                 };
-                let score = prev.score + span.score + bg_bonus;
+                // 长句中非虚词单字孤立切分时施加轻微罚分，避免 `高权单字+短语`（如 `感觉有点+满`）
+                // 压过更自然的整词组合（如 `感觉+有点慢`）
+                let isolated_char_penalty = if span.seg_count == 1
+                    && (prev.word_count > 0 || end < n)
+                    && !is_common_function_char(&span.text)
+                {
+                    -1.85
+                } else {
+                    0.0
+                };
+                let score =
+                    prev.score + span.score + static_bg + user_bg + isolated_char_penalty;
                 let mut text = String::with_capacity(prev.text.len() + span.text.len());
                 text.push_str(&prev.text);
                 text.push_str(&span.text);
@@ -1154,6 +1170,27 @@ fn upsert_span_word(
         }
     }
     false
+}
+
+/// 汉语高频虚词/代词/介词/语气助词单字集合（在整句 Viterbi 中天然独立成词，不施加孤立单字罚分）。
+#[inline]
+fn is_common_function_char(s: &str) -> bool {
+    let mut chars = s.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    matches!(
+        c,
+        '的' | '了' | '地' | '得' | '着' | '过' | '在' | '是' | '有' | '不' | '没'
+            | '也' | '就' | '都' | '和' | '与' | '及' | '或' | '给' | '把' | '被'
+            | '让' | '向' | '从' | '到' | '对' | '为' | '于' | '而' | '但' | '却'
+            | '又' | '再' | '还' | '很' | '太' | '更' | '最' | '真' | '我' | '你'
+            | '他' | '她' | '它' | '这' | '那' | '哪' | '谁' | '吗' | '呢' | '吧'
+            | '啊' | '呀' | '哦' | '嗯' | '一' | '二' | '三' | '四' | '五' | '六'
+            | '七' | '八' | '九' | '十' | '个' | '去' | '来' | '上' | '下' | '中'
+            | '大' | '小' | '多' | '少' | '好' | '说' | '看' | '用' | '写' | '做'
+            | '想' | '要' | '能' | '会' | '可' | '请' | '帮'
+    )
 }
 
 fn format_preedit(input: &str, segs: &[(usize, usize)], interpreted_len: usize) -> String {

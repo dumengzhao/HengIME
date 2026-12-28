@@ -1,40 +1,45 @@
-//! `.hdict` v2 零拷贝 `mmap` 压缩音节 Trie 词典二进制格式与只读查询引擎。
+//! `.hdict` v3 零拷贝 `mmap` 压缩音节 Trie + 静态 Bigram 词典二进制格式与只读查询引擎。
 //!
 //! 二进制布局（全部小端序，跨架构无关）：
-//! - Header (64 B):
-//!   - `[0..8]`   magic = `b"HDICT002"`
-//!   - `[8..12]`  version = 2 (`u32`)
-//!   - `[12..16]` flags (`u32`, bit 0 = has_tencent, bit 1 = has_rare)
+//! - Header (72 B):
+//!   - `[0..8]`   magic = `b"HDICT003"`
+//!   - `[8..12]`  version = 3 (`u32`)
+//!   - `[12..16]` flags (`u32`, bit 0 = has_tencent, bit 1 = has_rare, bit 2 = has_bigram)
 //!   - `[16..20]` node_count (`u32`)
 //!   - `[20..24]` entry_count (`u32`)
 //!   - `[24..28]` tails_len (`u32`, `u16` 元素个数)
 //!   - `[28..32]` strings_len (`u32`, 字节数)
 //!   - `[32..40]` total_weight (`u64`)
-//!   - `[40..48]` nodes_off (`u64`, 固定 64)
+//!   - `[40..48]` nodes_off (`u64`, 固定 72)
 //!   - `[48..56]` tails_off (`u64`)
 //!   - `[56..64]` entries_off (`u64`; `strings_off = entries_off + entry_count * 10`)
-//! - Nodes (`node_count * 12` B，BFS 铺平，单链叶子做 Radix 尾音节压缩):
-//!   - `w0: u32`: bits `0..24` = `child_start`（或叶压缩时的 `tail_off`），bits `24..32` = `subtree_q8`
-//!   - `w1: u32`: bits `0..24` = `entry_start`，bits `24..28` = `tail_len`（0..15），bits `28..32` = 保留
-//!   - `w2: u32`: bits `0..10` = `syl_id`（0..415，根为 1023），bits `10..20` = `child_count`，bits `20..32` = `entry_count`
+//!   - `[64..68]` bigram_count (`u32`; `bigrams_off = align8(strings_off + strings_len)`)
+//!   - `[68..72]` reserved (`u32`, 固定 0)
+//! - Nodes (`node_count * 12` B，BFS 铺平，单链叶子做 Radix 尾音节压缩)
 //! - Tails (`tails_len * 2` B，`u16` 压缩叶链尾音节表)
 //! - Entries (`entry_count * 10` B，同一节点内按 `(非生僻, weight 降序)` 预排)
 //! - Strings (`strings_len` B，去重 UTF-8 词串池)
+//! - Padding (0..7 B，8 字节对齐)
+//! - Bigram Hashes (`bigram_count * 8` B，按升序排列的 `u64` FNV-1a 哈希，支持零拷贝二分)
+//! - Bigram Bonuses (`bigram_count * 1` B，`u8` 量化对数搭配加分，`q * 0.025`)
 
 use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use memmap2::Mmap;
 
-use crate::syllable::{SyllableId, SYLLABLES};
+use crate::fxhash::FxHashMap;
+use crate::syllable::{syllable_str, SyllableId, SYLLABLES};
 
-pub const HDICT_MAGIC: &[u8; 8] = b"HDICT002";
-pub const HDICT_VERSION: u32 = 2;
-pub const HEADER_SIZE: usize = 64;
+pub const HDICT_MAGIC: &[u8; 8] = b"HDICT003";
+pub const HDICT_VERSION: u32 = 3;
+pub const HEADER_SIZE: usize = 72;
 pub const NODE_SIZE: usize = 12;
 pub const ENTRY_SIZE: usize = 10;
+pub const BIGRAM_BONUS_SCALE: f32 = 0.025;
 
 pub const MAX_24BIT: usize = (1 << 24) - 1;
 pub const MAX_ENTRY_COUNT_PER_NODE: usize = (1 << 12) - 1;
@@ -43,6 +48,29 @@ pub const MAX_TAIL_LEN: usize = 15;
 /// Header flags
 pub const HEADER_FLAG_TENCENT: u32 = 1 << 0;
 pub const HEADER_FLAG_RARE: u32 = 1 << 1;
+pub const HEADER_FLAG_BIGRAM: u32 = 1 << 2;
+
+/// 计算静态二元搭配 `(prev_word, next_word)` 的跨平台 64 位 FNV-1a 哈希键。
+#[inline]
+pub fn bigram_key_hash(prev: &str, next: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in prev.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= b'\t' as u64;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in next.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+pub fn align8(n: u64) -> u64 {
+    (n + 7) & !7
+}
 
 /// Entry flags
 pub const ENTRY_FLAG_RARE: u8 = 1 << 0;
@@ -76,12 +104,23 @@ pub struct DictHeader {
     pub nodes_off: u64,
     pub tails_off: u64,
     pub entries_off: u64,
+    pub bigram_count: u32,
 }
 
 impl DictHeader {
     #[inline]
     pub fn strings_off(&self) -> u64 {
         self.entries_off + (self.entry_count as u64) * (ENTRY_SIZE as u64)
+    }
+
+    #[inline]
+    pub fn bigrams_off(&self) -> u64 {
+        align8(self.strings_off() + self.strings_len as u64)
+    }
+
+    #[inline]
+    pub fn bigram_bonuses_off(&self) -> u64 {
+        self.bigrams_off() + (self.bigram_count as u64) * 8
     }
 
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
@@ -97,6 +136,7 @@ impl DictHeader {
         buf[40..48].copy_from_slice(&self.nodes_off.to_le_bytes());
         buf[48..56].copy_from_slice(&self.tails_off.to_le_bytes());
         buf[56..64].copy_from_slice(&self.entries_off.to_le_bytes());
+        buf[64..68].copy_from_slice(&self.bigram_count.to_le_bytes());
         buf
     }
 
@@ -110,7 +150,7 @@ impl DictHeader {
         if &data[0..8] != HDICT_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid hdict magic (expected HDICT002)",
+                "invalid hdict magic (expected HDICT003)",
             ));
         }
         let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
@@ -129,6 +169,7 @@ impl DictHeader {
         let nodes_off = u64::from_le_bytes(data[40..48].try_into().unwrap());
         let tails_off = u64::from_le_bytes(data[48..56].try_into().unwrap());
         let entries_off = u64::from_le_bytes(data[56..64].try_into().unwrap());
+        let bigram_count = u32::from_le_bytes(data[64..68].try_into().unwrap());
 
         if node_count == 0 {
             return Err(io::Error::new(
@@ -148,12 +189,20 @@ impl DictHeader {
         let strings_end = entries_end
             .checked_add(strings_len as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "strings overflow"))?;
+        let bigrams_end = if bigram_count > 0 {
+            align8(strings_end)
+                .checked_add((bigram_count as u64) * 9)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bigrams overflow"))?
+        } else {
+            strings_end
+        };
 
         let file_len = data.len() as u64;
         if nodes_off < HEADER_SIZE as u64
             || nodes_end > file_len
             || tails_end > file_len
             || strings_end > file_len
+            || bigrams_end > file_len
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -172,6 +221,7 @@ impl DictHeader {
             nodes_off,
             tails_off,
             entries_off,
+            bigram_count,
         })
     }
 }
@@ -306,10 +356,15 @@ pub struct Dict {
     tails_off: usize,
     entries_off: usize,
     strings_off: usize,
+    bigrams_off: usize,
+    bigram_bonuses_off: usize,
+    bigram_count: usize,
     /// `ln(total_weight.max(1))`，预计算避免解码热路径反复求对数。
     log_total_weight: f32,
     /// 根节点第一层音节直查表（416 个音节 → 子节点索引，`NO_NODE` 表示不存在），O(1) 启动首跳。
     root_children: Vec<u32>,
+    /// 单字 → 读音反查表（供 `uU` 部件拆字注释使用，首次触发时懒构建，平时零内存开销）。
+    char_pinyins_cache: OnceLock<FxHashMap<char, Vec<SyllableId>>>,
 }
 
 impl Dict {
@@ -344,6 +399,9 @@ impl Dict {
         let tails_off = header.tails_off as usize;
         let entries_off = header.entries_off as usize;
         let strings_off = header.strings_off() as usize;
+        let bigrams_off = header.bigrams_off() as usize;
+        let bigram_bonuses_off = header.bigram_bonuses_off() as usize;
+        let bigram_count = header.bigram_count as usize;
         let log_total_weight = (header.total_weight.max(1) as f64).ln() as f32;
 
         let mut dict = Self {
@@ -353,8 +411,12 @@ impl Dict {
             tails_off,
             entries_off,
             strings_off,
+            bigrams_off,
+            bigram_bonuses_off,
+            bigram_count,
             log_total_weight,
             root_children: vec![NO_NODE; SYLLABLES.len()],
+            char_pinyins_cache: OnceLock::new(),
         };
 
         let root = dict.node(0);
@@ -567,6 +629,74 @@ impl Dict {
             return None;
         }
         Some(self.read_entry(n.entry_start))
+    }
+
+    /// 零拷贝二分查询静态二元搭配加分（O(log N) ≈ 40ns，无堆分配）。
+    #[inline]
+    pub fn static_bigram_bonus(&self, prev: &str, next: &str) -> f32 {
+        if self.bigram_count == 0 || prev.is_empty() || next.is_empty() {
+            return 0.0;
+        }
+        let target = bigram_key_hash(prev, next);
+        let data = self.storage.as_slice();
+        let mut lo = 0usize;
+        let mut hi = self.bigram_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = self.bigrams_off + mid * 8;
+            let val = u64::from_le_bytes([
+                data[off],
+                data[off + 1],
+                data[off + 2],
+                data[off + 3],
+                data[off + 4],
+                data[off + 5],
+                data[off + 6],
+                data[off + 7],
+            ]);
+            if val < target {
+                lo = mid + 1;
+            } else if val > target {
+                hi = mid;
+            } else {
+                let q = data[self.bigram_bonuses_off + mid];
+                return (q as f32) * BIGRAM_BONUS_SCALE;
+            }
+        }
+        0.0
+    }
+
+    /// 懒构建单字读音反查表并返回某汉字的读音列表（最多 3 个常用读音，供 `uU` 拆字注释）。
+    pub fn char_pinyins(&self, ch: char) -> Vec<&'static str> {
+        let map = self.char_pinyins_cache.get_or_init(|| {
+            let mut m: FxHashMap<char, Vec<(SyllableId, u32)>> = FxHashMap::default();
+            for (syl_idx, &node_idx) in self.root_children.iter().enumerate() {
+                if node_idx == NO_NODE {
+                    continue;
+                }
+                let syl_id = syl_idx as SyllableId;
+                for entry in self.node_entries(node_idx) {
+                    let mut chars = entry.text.chars();
+                    if let (Some(c), None) = (chars.next(), chars.next()) {
+                        let list = m.entry(c).or_default();
+                        if !list.iter().any(|&(s, _)| s == syl_id) {
+                            list.push((syl_id, entry.weight));
+                        }
+                    }
+                }
+            }
+            let mut out: FxHashMap<char, Vec<SyllableId>> =
+                FxHashMap::with_capacity_and_hasher(m.len(), Default::default());
+            for (c, mut list) in m {
+                list.sort_unstable_by_key(|item| std::cmp::Reverse(item.1));
+                list.truncate(3);
+                out.insert(c, list.into_iter().map(|(s, _)| s).collect());
+            }
+            out
+        });
+        map.get(&ch)
+            .map(|ids| ids.iter().map(|&id| syllable_str(id)).collect())
+            .unwrap_or_default()
     }
 }
 

@@ -289,6 +289,19 @@ impl Session {
         self.options.scheme
     }
 
+    pub fn enable_typo(&self) -> bool {
+        self.syllabify_opts.enable_typo
+    }
+
+    pub fn set_enable_typo(&mut self, enable: bool) {
+        if self.syllabify_opts.enable_typo != enable {
+            self.syllabify_opts.enable_typo = enable;
+            if self.is_composing() {
+                self.recompute();
+            }
+        }
+    }
+
     pub fn is_composing(&self) -> bool {
         !self.raw_input.is_empty()
     }
@@ -415,6 +428,9 @@ impl Session {
         }
         if self.raw_input.starts_with('U') {
             return ch.is_ascii_hexdigit();
+        }
+        if self.raw_input.starts_with('N') {
+            return ch.is_ascii_digit() && self.raw_input.len() < 9;
         }
         if self.raw_input.starts_with('v') {
             return ch.is_ascii_alphanumeric();
@@ -614,11 +630,12 @@ impl Session {
                 _ => {}
             }
 
-            // 特殊计算器/金额/Unicode/V 模式优先吸收数字与运算符
+            // 特殊计算器/金额/Unicode/公历转农历模式优先吸收数字与运算符
             if let Some(ch) = char::from_u32(keycode as u32) {
                 if (self.raw_input.starts_with("cC")
                     || self.raw_input.starts_with('R')
-                    || self.raw_input.starts_with('U'))
+                    || self.raw_input.starts_with('U')
+                    || self.raw_input.starts_with('N'))
                     && self.accepts_input_char(ch)
                 {
                     return self.push_char(ch);
@@ -1056,7 +1073,63 @@ impl Session {
         }
         let rem = &self.raw_input[self.confirmed_bytes..];
 
-        // 1. 特殊翻译器（计算器/金额/Unicode/V模式/日期/时间/UUID/自定义短语）
+        // 0. 部件拆字反查：`uU<部件拼音>`（对齐雾凇 `radical_lookup` + 词典读音反查注释）
+        if let Some(rad_code) = rem.strip_prefix("uU") {
+            if rad_code.is_empty() || rad_code.bytes().all(|b| b.is_ascii_lowercase()) {
+                self.preedit = if rad_code.is_empty() {
+                    "uU".to_string()
+                } else {
+                    rad_code.to_string()
+                };
+                let mut cands = Vec::new();
+                if rad_code.is_empty() {
+                    cands.push(Candidate {
+                        text: "部件拆字".to_string(),
+                        canonical_text: "部件拆字".to_string(),
+                        comment: Some("输入部件拼音，如 uUmumumu → 森".to_string()),
+                        consumed_bytes: rem.len(),
+                        syls: Vec::new(),
+                        score: 0.0,
+                        kind: CandidateKind::Auxiliary,
+                    });
+                } else {
+                    for text in self.aux.lookup_radical(rad_code, 30) {
+                        let comment = text
+                            .chars()
+                            .next()
+                            .filter(|_| text.chars().count() == 1)
+                            .map(|ch| self.dict.char_pinyins(ch))
+                            .filter(|p| !p.is_empty())
+                            .map(|p| p.join(" "));
+                        cands.push(Candidate {
+                            canonical_text: text.clone(),
+                            text,
+                            comment,
+                            consumed_bytes: rem.len(),
+                            syls: Vec::new(),
+                            score: 0.0,
+                            kind: CandidateKind::Auxiliary,
+                        });
+                    }
+                    if cands.is_empty() {
+                        cands.push(Candidate {
+                            text: rem.to_string(),
+                            canonical_text: rem.to_string(),
+                            comment: Some("原样上屏".to_string()),
+                            consumed_bytes: rem.len(),
+                            syls: Vec::new(),
+                            score: -100.0,
+                            kind: CandidateKind::Auxiliary,
+                        });
+                    }
+                }
+                self.candidates = cands;
+                self.clamp_pagination();
+                return;
+            }
+        }
+
+        // 1. 特殊翻译器（计算器/金额/Unicode/农历/V模式/日期/时间/UUID/自定义短语）
         let (exclusive, special_cands) = self.aux.translate_special(rem);
         if exclusive {
             self.preedit = rem.to_string();
@@ -1678,5 +1751,78 @@ mod tests {
         assert_eq!(sess.context().candidates[0].text, "and");
         sess.set_option("english_priority", false);
         assert_ne!(sess.context().candidates[0].text, "and");
+    }
+
+    #[test]
+    fn lunar_radical_bigram_and_typo_correction_end_to_end() {
+        let mut b = DictBuilder::new();
+        let mut add = |py: &str, w: &str, wt: u32| {
+            let syls: Vec<_> = py
+                .split_whitespace()
+                .map(|s| lookup_syllable(s).unwrap())
+                .collect();
+            b.add_entry(&syls, w, wt, 0);
+        };
+        add("wo", "我", 15_000_000);
+        add("zen", "怎", 3_000_000);
+        add("me", "么", 8_000_000);
+        add("zen me", "怎么", 2_000_000);
+        add("sen", "森", 500_000);
+        add("gan jue", "感觉", 500_000);
+        add("you dian", "有点", 500_000);
+        add("gan jue you dian", "感觉有点", 14_000);
+        add("man", "满", 1_200_000);
+        add("man", "慢", 800_000);
+        add("you dian man", "有点慢", 6_500);
+        let (bytes, stats) = b.build_bytes();
+        assert!(stats.bigram_count > 0, "static bigrams should be extracted");
+        let dict = Arc::new(Dict::from_bytes(bytes).unwrap());
+        assert!(dict.static_bigram_bonus("有点", "慢") > 0.0);
+        assert_eq!(dict.char_pinyins('森'), vec!["sen"]);
+
+        let mut aux = AuxAssets::empty();
+        aux.set_test_radicals(vec![("mumumu", "森", 3000)]);
+        let aux = Arc::new(aux);
+
+        let mut sess = Session::full(
+            dict,
+            None,
+            aux,
+            SyllabifyOptions::default(),
+            DecodeOptions::default(),
+            SessionOptions::default(),
+        );
+
+        // 1. 农历触发与指定日期转换
+        assert!(sess.simulate_key_sequence("N20260217"));
+        let ctx = sess.context();
+        assert_eq!(ctx.candidates[0].text, "丙午马年正月初一");
+        assert_eq!(ctx.candidates[0].comment.as_deref(), Some("星期二"));
+        sess.clear();
+
+        assert!(sess.simulate_key_sequence("N2026"));
+        assert_eq!(sess.context().candidates[0].text, "输入完整的日期");
+        sess.clear();
+
+        assert!(sess.simulate_key_sequence("lunar"));
+        assert!(sess.context().candidates[0].text.contains('年'));
+        sess.clear();
+
+        // 2. uU 部件拆字反查（带词典读音注释）
+        assert!(sess.simulate_key_sequence("uUmumumu"));
+        let uctx = sess.context();
+        assert_eq!(uctx.candidates[0].text, "森");
+        assert_eq!(uctx.candidates[0].comment.as_deref(), Some("sen"));
+        sess.clear();
+
+        // 3. 静态 Bigram 消歧：感觉有点慢 胜过 感觉有点满
+        assert!(sess.simulate_key_sequence("ganjueyoudianman"));
+        assert_eq!(sess.context().candidates[0].text, "感觉有点慢");
+        sess.clear();
+
+        // 4. 动态开启快打邻键纠错：wozneme -> 我怎么
+        sess.set_enable_typo(true);
+        assert!(sess.simulate_key_sequence("wozneme"));
+        assert_eq!(sess.context().candidates[0].text, "我怎么");
     }
 }

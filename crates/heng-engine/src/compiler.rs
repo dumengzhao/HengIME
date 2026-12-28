@@ -14,9 +14,10 @@ use std::time::Instant;
 use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::dict::{
-    weight_to_q8, DictHeader, RawEntry, TrieNode, ENTRY_FLAG_RARE, ENTRY_FLAG_TENCENT,
-    HEADER_FLAG_RARE, HEADER_FLAG_TENCENT, HEADER_SIZE, HDICT_VERSION, MAX_ENTRY_COUNT_PER_NODE,
-    MAX_TAIL_LEN, NODE_SIZE, ROOT_SYL_ID,
+    bigram_key_hash, weight_to_q8, DictHeader, RawEntry, TrieNode, BIGRAM_BONUS_SCALE,
+    ENTRY_FLAG_RARE, ENTRY_FLAG_TENCENT, HEADER_FLAG_BIGRAM, HEADER_FLAG_RARE,
+    HEADER_FLAG_TENCENT, HEADER_SIZE, HDICT_VERSION, MAX_ENTRY_COUNT_PER_NODE, MAX_TAIL_LEN,
+    NODE_SIZE, ROOT_SYL_ID,
 };
 use crate::syllable::{lookup_syllable, SyllableId};
 
@@ -53,6 +54,7 @@ pub struct CompileStats {
     pub unique_strings: usize,
     pub node_count: usize,
     pub compressed_tail_syls: usize,
+    pub bigram_count: usize,
     pub total_weight: u64,
     pub output_bytes: usize,
     pub elapsed_ms: u128,
@@ -684,11 +686,18 @@ impl DictBuilder {
 
         debug_assert_eq!(flat_entries.len(), total_entries);
 
-        // 4. 组装二进制文件
+        // 4. 从词典多字短语（3..=6 字）中自动挖掘高频静态二元搭配（Bigram）
+        let bigrams = self.extract_static_bigrams();
+        if !bigrams.is_empty() {
+            self.header_flags |= HEADER_FLAG_BIGRAM;
+        }
+
+        // 5. 组装二进制文件（.hdict v3）
         let nodes_off = HEADER_SIZE as u64;
         let tails_off = nodes_off + (flat_nodes.len() as u64) * (NODE_SIZE as u64);
         let entries_off = tails_off + (flat_tails.len() as u64) * 2;
         let strings_len = self.pool.bytes.len() as u32;
+        let bigram_count = bigrams.len() as u32;
 
         let header = DictHeader {
             version: HDICT_VERSION,
@@ -701,9 +710,11 @@ impl DictBuilder {
             nodes_off,
             tails_off,
             entries_off,
+            bigram_count,
         };
 
-        let total_size = header.strings_off() as usize + self.pool.bytes.len();
+        let bigrams_off = header.bigrams_off() as usize;
+        let total_size = bigrams_off + bigrams.len() * 9;
         let mut out = Vec::with_capacity(total_size);
         out.extend_from_slice(&header.to_bytes());
         for n in &flat_nodes {
@@ -716,15 +727,127 @@ impl DictBuilder {
             out.extend_from_slice(&e.to_bytes());
         }
         out.extend_from_slice(&self.pool.bytes);
+        while out.len() < bigrams_off {
+            out.push(0);
+        }
+        for &(hash, _) in &bigrams {
+            out.extend_from_slice(&hash.to_le_bytes());
+        }
+        for &(_, q) in &bigrams {
+            out.push(q);
+        }
 
         self.stats.unique_strings = self.pool.count;
         self.stats.node_count = flat_nodes.len();
         self.stats.compressed_tail_syls = flat_tails.len();
+        self.stats.bigram_count = bigrams.len();
         self.stats.total_weight = total_weight;
         self.stats.output_bytes = out.len();
         self.stats.elapsed_ms += t0.elapsed().as_millis();
 
         (out, self.stats)
+    }
+
+    /// 从当前已载入的多字词条（3..=6 字）中按阻尼 PMI 提取最多 25 万条静态二元搭配，
+    /// 无需外部 `.gram` 文件即可大幅提升长句 Viterbi 消歧能力（如 `有点+慢`、`感觉+有点`）。
+    fn extract_static_bigrams(&self) -> Vec<(u64, u8)> {
+        const MAX_STATIC_BIGRAMS: usize = 250_000;
+        let pool = &self.pool.bytes;
+
+        // 1. 收集所有高频原子词（1..=4 字）的最大词频
+        let mut word_max: FxHashMap<&str, u32> = FxHashMap::default();
+        for node in &self.nodes {
+            for e in &node.entries {
+                if (e.flags & ENTRY_FLAG_RARE) != 0 || e.weight < 50 {
+                    continue;
+                }
+                let start = e.str_off as usize;
+                let end = start + e.str_len as usize;
+                let Ok(s) = std::str::from_utf8(&pool[start..end]) else {
+                    continue;
+                };
+                let ccnt = s.chars().count();
+                if !(1..=4).contains(&ccnt) {
+                    continue;
+                }
+                let slot = word_max.entry(s).or_insert(0);
+                if e.weight > *slot {
+                    *slot = e.weight;
+                }
+            }
+        }
+        if word_max.is_empty() {
+            return Vec::new();
+        }
+
+        // 2. 扫描所有 3..=6 字有效短语，按词典原子词边界拆分为 (left, right) 累加共现权重
+        // value = (sum_pair_weight, left_max_weight, right_max_weight)
+        let mut pairs: FxHashMap<u64, (u64, u32, u32)> = FxHashMap::default();
+        let mut char_pos = [0usize; 8];
+        for node in &self.nodes {
+            for e in &node.entries {
+                if (e.flags & ENTRY_FLAG_RARE) != 0 || e.weight < 100 {
+                    continue;
+                }
+                let start = e.str_off as usize;
+                let end = start + e.str_len as usize;
+                let Ok(s) = std::str::from_utf8(&pool[start..end]) else {
+                    continue;
+                };
+                let mut ccnt = 0usize;
+                for (bi, _) in s.char_indices() {
+                    if ccnt < 7 {
+                        char_pos[ccnt] = bi;
+                    }
+                    ccnt += 1;
+                }
+                if !(3..=6).contains(&ccnt) {
+                    continue;
+                }
+                char_pos[ccnt] = s.len();
+
+                let w = e.weight as u64;
+                for (split, &byte_mid) in char_pos.iter().enumerate().take(ccnt).skip(1) {
+                    let lc = split;
+                    let rc = ccnt - split;
+                    if lc > 4 || rc > 4 {
+                        continue;
+                    }
+                    let left = &s[..byte_mid];
+                    let right = &s[byte_mid..];
+                    let (Some(&lw), Some(&rw)) = (word_max.get(left), word_max.get(right)) else {
+                        continue;
+                    };
+                    let key = bigram_key_hash(left, right);
+                    let entry = pairs.entry(key).or_insert((0, lw, rw));
+                    entry.0 = entry.0.saturating_add(w);
+                }
+            }
+        }
+
+        // 3. 计算阻尼 PMI（避免低频项过早顶满上限，按连续得分保留最强的 25 万条搭配）
+        let mut scored: Vec<(u64, u8, f32)> = Vec::with_capacity(pairs.len().min(MAX_STATIC_BIGRAMS));
+        for (hash, (sum_w, lw, rw)) in pairs {
+            let denom = ((lw as f64) + 20_000.0).sqrt() * ((rw as f64) + 20_000.0).sqrt();
+            let ratio = (sum_w as f64) * 8_000.0 / denom;
+            if ratio <= 1.15 {
+                continue;
+            }
+            let pmi = ratio.ln();
+            let rank = (pmi * (1.0 + (sum_w as f64).ln() * 0.15)) as f32;
+            let bonus = (pmi * 0.36).clamp(0.15, 2.8) as f32;
+            let q = (bonus / BIGRAM_BONUS_SCALE).round().clamp(1.0, 255.0) as u8;
+            scored.push((hash, q, rank));
+        }
+
+        if scored.len() > MAX_STATIC_BIGRAMS {
+            scored.sort_unstable_by(|a, b| {
+                b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored.truncate(MAX_STATIC_BIGRAMS);
+        }
+        scored.sort_unstable_by_key(|&(h, _, _)| h);
+        scored.into_iter().map(|(h, q, _)| (h, q)).collect()
     }
 }
 
