@@ -713,7 +713,7 @@ final class SquirrelInputController: IMKInputController {
   override func commitComposition(_ sender: Any!) {
     self.client ?= sender as? IMKTextInput
     if session != 0 {
-      if let input = hengGetInput(session) {
+      if let input = hengGetInput(session), !input.isEmpty {
         commit(string: input)
         heng_clear(session)
       }
