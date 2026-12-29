@@ -3,692 +3,2227 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HengIME 同步服务</title>
+<title>衡输入法 · 云同步控制台</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23246BF2'/%3E%3Cstop offset='100%25' stop-color='%2312BA8C'/%3E%3C/linearGradient%3E%3Cmask id='m'%3E%3Crect width='128' height='128' fill='%23fff'/%3E%3Crect x='39.5' y='50.25' width='49' height='27.5' rx='13.75' fill='%23000'/%3E%3C/mask%3E%3C/defs%3E%3Crect width='128' height='128' rx='30' fill='url(%23bg)'/%3E%3Cg mask='url(%23m)' fill='%23fff'%3E%3Crect x='25.5' y='23.25' width='27.75' height='66' rx='13.875'/%3E%3Crect x='74.75' y='38.75' width='27.75' height='66' rx='13.875'/%3E%3C/g%3E%3Crect x='43.75' y='54.5' width='40.5' height='19' rx='9.5' fill='%23B8FCF5'/%3E%3Crect x='81.6' y='23.5' width='14' height='7.25' rx='3.625' fill='%23B8FCF5'/%3E%3C/svg%3E">
 <style>
 /*
- * heng-sync-server 管理页面（docs/SYNC-PLAN.md §8）。
+ * heng-sync-server 管理控制台（单文件零外部依赖，include_str! 编译进二进制）
  *
- * 单文件 HTML，include_str! 进二进制，由 axum 直接返回：不引构建链、
- * 不引外部 CDN。设计 token 化、暗色科技范（网格底纹、霓虹青强调、
- * 等宽数字、微发光边框）、空态带 SVG、表格分页、自定义 modal/toast。
- * 顶栏右端显示实时状态聚合（GET /api/admin/stats）。
- *
- * 交互模型：
- *   未初始化（库里没有任何账号）→ 创建管理员卡片
- *   已初始化未登录 → 登录卡片
- *   已登录 → 四个标签 + 顶栏状态条
- * 令牌与输入法同步用的是同一个（`token` 表里的随机串）：`/admin#t=<token>`
- * 可直接进主界面，设置页的「打开管理后台」就是这么拼的；读到后立即落
- * localStorage 并从地址栏抹掉。改密会作废该账号全部令牌，前端 401 时自动清除。
+ * 设计语言：
+ * - 呼应衡输入法 P5 蓝青渐变品牌标识（#246BF2 → #12BA8C）
+ * - 默认清爽浅色瓷白模式 + 一键切换精致深空暗黑模式（自动跟随系统并持久化）
+ * - 左侧固定导航栏（移动端自适应抽屉/顶栏）+ 顶部 4 格核心指标 Bento 卡片
+ * - 设备检索/状态筛选/平台图标 + 弹窗新增用户 + 同步快照排序视图 + 中继地址一键复制
  */
 
-/* ============ 设计 token ============ */
 :root {
-  /* 主色：霓虹青（科技范标志性色）。hover 加深而非减淡，暗底上更亮 */
-  --accent: #00d4ff;
-  --accent-hover: #33ddff;
-  --accent-dim: rgba(0, 212, 255, .12);
-  --accent-glow: rgba(0, 212, 255, .35);
-  --success: #34d399;
-  --warn: #fbbf24;
-  --info: #60a5fa;
-  --danger: #f87171;
-  --danger-soft: rgba(248, 113, 113, .12);
-  --danger-soft-hover: rgba(248, 113, 113, .2);
+  --brand-blue: #246bf2;
+  --brand-teal: #12ba8c;
+  --brand-grad: linear-gradient(135deg, #246bf2 0%, #12ba8c 100%);
+  --brand-grad-hover: linear-gradient(135deg, #1d5de0 0%, #0fa57b 100%);
+  --accent: #246bf2;
+  --accent-soft: rgba(36, 107, 242, .09);
+  --accent-border: rgba(36, 107, 242, .22);
+  --teal-soft: rgba(18, 186, 140, .11);
+  --success: #10b981;
+  --success-soft: rgba(16, 185, 129, .12);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, .12);
+  --danger: #e11d48;
+  --danger-soft: rgba(225, 29, 72, .09);
+  --danger-border: rgba(225, 29, 72, .26);
 
-  /* 深色底：近黑偏蓝，卡片略亮一档，形成层次 */
-  --bg: #0a0e14;
-  --bg-grid: rgba(0, 212, 255, .025);
-  --card: #11161d;
-  --card-raised: #151c25;
-  --line: #1e2630;
-  --line-strong: #2c3845;
-  --line-glow: rgba(0, 212, 255, .25);
-  --text: #e2e8f0;
-  --text-soft: #b0b8c4;
-  --sub: #7d8a99;
-  --subtle: #5a6673;
+  --bg: #f4f7fb;
+  --bg-mesh: radial-gradient(ellipse 90% 60% at 15% -10%, rgba(36, 107, 242, .07), transparent 60%),
+             radial-gradient(ellipse 70% 50% at 90% 0%, rgba(18, 186, 140, .07), transparent 55%);
+  --surface: #ffffff;
+  --surface-2: #f8fafc;
+  --surface-hover: #f1f5f9;
+  --sidebar: #ffffff;
+  --border: #e5ebf3;
+  --border-strong: #d3dce8;
+  --text: #0f172a;
+  --text-2: #475569;
+  --muted: #64748b;
+  --subtle: #94a3b8;
+  --code-bg: #f1f5f9;
+  --code-text: #1e40af;
+  --overlay: rgba(15, 23, 42, .46);
 
-  --r-sm: 4px; --r-md: 8px; --r-lg: 12px;
-  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-5: 24px; --s-6: 32px;
-  --t-1: 12px; --t-2: 13px; --t-3: 14px; --t-4: 16px; --t-5: 20px;
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, .04);
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, .05), 0 1px 2px rgba(15, 23, 42, .03);
+  --shadow-md: 0 10px 30px rgba(15, 23, 42, .08), 0 2px 6px rgba(15, 23, 42, .04);
+  --shadow-lg: 0 24px 60px rgba(15, 23, 42, .18);
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .4);
-  --shadow-md: 0 4px 16px rgba(0, 0, 0, .5);
-  --shadow-lg: 0 12px 40px rgba(0, 0, 0, .7);
-  --glow-accent: 0 0 12px var(--accent-glow);
-
-  --row-hover: #161d26;
-  --th-bg: #0d1218;
-  --modal-overlay: rgba(4, 8, 14, .78);
-
-  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Consolas, monospace;
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 20px;
+  --sidebar-w: 248px;
+  --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
 
-* { box-sizing: border-box; }
-[hidden] { display: none !important; } /* HTML hidden 属性被任意 display: 覆盖的经典坑 */
+html[data-theme="dark"] {
+  --accent: #4c8dff;
+  --accent-soft: rgba(76, 141, 255, .14);
+  --accent-border: rgba(76, 141, 255, .32);
+  --teal-soft: rgba(25, 211, 150, .14);
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, .14);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, .14);
+  --danger: #fb7185;
+  --danger-soft: rgba(251, 113, 133, .14);
+  --danger-border: rgba(251, 113, 133, .32);
+
+  --bg: #0c1017;
+  --bg-mesh: radial-gradient(ellipse 80% 50% at 15% -10%, rgba(36, 107, 242, .16), transparent 60%),
+             radial-gradient(ellipse 65% 45% at 88% -5%, rgba(18, 186, 140, .12), transparent 55%);
+  --surface: #141a23;
+  --surface-2: #19212c;
+  --surface-hover: #1e2836;
+  --sidebar: #11161f;
+  --border: #222c3a;
+  --border-strong: #2e3b4e;
+  --text: #f1f5f9;
+  --text-2: #cbd5e1;
+  --muted: #8b9bb0;
+  --subtle: #64748b;
+  --code-bg: #1b2432;
+  --code-text: #7dd3fc;
+  --overlay: rgba(2, 6, 14, .72);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, .28);
+  --shadow-sm: 0 4px 16px rgba(0, 0, 0, .28);
+  --shadow-md: 0 12px 36px rgba(0, 0, 0, .42);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, .62);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { height: 100%; }
 body {
   margin: 0;
-  background: var(--bg);
-  /* 网格底纹：细线 + 中心微光，静态 CSS 绘制、零请求 */
-  background-image:
-    linear-gradient(var(--bg-grid) 1px, transparent 1px),
-    linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px),
-    radial-gradient(ellipse 80% 50% at 50% -20%, rgba(0, 212, 255, .06), transparent);
-  background-size: 40px 40px, 40px 40px, 100% 100%;
+  background-color: var(--bg);
+  background-image: var(--bg-mesh);
+  background-attachment: fixed;
   color: var(--text);
-  font: var(--t-3)/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font: 14px/1.55 var(--font);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
-a { color: var(--accent); }
-a:hover { text-shadow: 0 0 8px var(--accent-glow); }
+
+button, input, textarea, select { font-family: inherit; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
 code {
   font-family: var(--mono);
-  font-size: .92em;
-  background: rgba(0, 212, 255, .07);
-  color: var(--accent);
-  padding: 1px 6px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--line-strong);
+  font-size: 12px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  padding: 2px 6px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border);
 }
 
-/* ============ 顶栏 ============ */
-header {
-  position: sticky; top: 0; z-index: 5;
-  background: rgba(17, 22, 29, .85);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border-bottom: 1px solid var(--line);
-  padding: var(--s-3) var(--s-5);
-  display: grid;
-  grid-template-columns: 1fr auto auto;
-  gap: var(--s-4);
+/* ============ 通用按钮 & 表单 ============ */
+.btn {
+  display: inline-flex;
   align-items: center;
-  min-height: 60px;
-  /* 底部霓虹细线 */
-  box-shadow: 0 1px 0 0 rgba(0, 212, 255, .12), 0 4px 24px rgba(0, 0, 0, .3);
-}
-header h1 {
-  font-size: var(--t-4); margin: 0; font-weight: 600;
-  letter-spacing: 1px;
-  color: var(--text);
-}
-header h1::before {
-  content: "▮ ";
-  color: var(--accent);
-  text-shadow: 0 0 8px var(--accent-glow);
-}
-header .meta { color: var(--sub); font-size: var(--t-1); margin-left: var(--s-3); font-family: var(--mono); }
-header .status {
-  font-size: var(--t-1);
-  color: var(--text-soft);
-  display: flex; gap: var(--s-2); align-items: center;
-  white-space: nowrap;
-  padding: var(--s-1) var(--s-3);
-  background: var(--card-raised);
-  border: 1px solid var(--line);
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
   border-radius: var(--r-sm);
-  font-family: var(--mono);
-}
-header .status b { color: var(--accent); font-weight: 600; }
-header .status .dot {
-  width: 7px; height: 7px; border-radius: 50%;
-  background: var(--subtle);
-  transition: background .3s;
-}
-header .status.live .dot {
-  background: var(--success);
-  box-shadow: 0 0 8px var(--success);
-  animation: pulse 2s ease-in-out infinite;
-}
-@keyframes pulse {
-  0%, 100% { opacity: 1; box-shadow: 0 0 8px var(--success); }
-  50% { opacity: .5; box-shadow: 0 0 3px var(--success); }
-}
-nav { display: flex; gap: 2px; }
-nav button {
-  border: 1px solid transparent;
-  background: transparent;
-  padding: 6px 14px;
-  border-radius: var(--r-sm);
-  font-size: var(--t-2);
-  color: var(--sub);
-  cursor: pointer;
-  transition: all .15s;
-  font-family: var(--mono);
-  letter-spacing: .5px;
-}
-nav button.on {
-  background: var(--accent-dim);
-  color: var(--accent);
-  border-color: var(--line-glow);
-  box-shadow: inset 0 0 12px rgba(0, 212, 255, .06);
-}
-nav button:not(.on):hover {
-  color: var(--text);
-  border-color: var(--line-strong);
-}
-
-/* ============ 主区 ============ */
-main { max-width: 1100px; margin: 0 auto; padding: var(--s-5); }
-
-.card {
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
-  padding: var(--s-5);
-  margin-bottom: var(--s-4);
-  box-shadow: var(--shadow-sm);
-  position: relative;
-  /* 顶部左侧霓虹标记 */
-}
-.card::before {
-  content: "";
-  position: absolute;
-  top: 0; left: var(--s-4); right: var(--s-4);
-  height: 1px;
-  background: linear-gradient(90deg, var(--accent-glow), transparent 30%);
-}
-.card h2 {
-  font-size: var(--t-1);
-  color: var(--accent);
-  text-transform: uppercase;
-  letter-spacing: 1.5px;
-  margin: 0 0 var(--s-3);
-  font-weight: 600;
-  font-family: var(--mono);
-}
-.card h2::before { content: "// "; color: var(--subtle); }
-.center-card {
-  max-width: 480px;
-  margin: 10vh auto 0;
-  padding: var(--s-6);
-  border-color: var(--line-glow);
-  box-shadow: var(--shadow-md), 0 0 40px rgba(0, 212, 255, .05);
-}
-.center-card h1 {
-  font-size: var(--t-5); margin: 0 0 var(--s-1);
-  font-weight: 600;
-  letter-spacing: .5px;
-}
-.center-card .sub {
-  color: var(--accent);
-  font-size: var(--t-1);
-  margin-bottom: var(--s-5);
-  font-family: var(--mono);
-  letter-spacing: 1px;
-}
-
-.hint { font-size: var(--t-1); color: var(--sub); line-height: 1.8; margin: 0 0 var(--s-4); }
-.hint b { color: var(--text); font-weight: 600; }
-.muted { color: var(--sub); }
-
-/* ============ 表单 ============ */
-.row { display: flex; gap: var(--s-3); align-items: flex-end; flex-wrap: wrap; }
-.row.grow > * { flex: 1 1 200px; }
-.field { margin-bottom: var(--s-3); min-width: 0; }
-label {
-  font-size: var(--t-1);
-  color: var(--sub);
-  display: block;
-  margin-bottom: var(--s-1);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 13px;
   font-weight: 500;
-  font-family: var(--mono);
-  letter-spacing: .5px;
-  text-transform: uppercase;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s, box-shadow .15s, transform .1s;
+  white-space: nowrap;
 }
-input[type=text], input[type=password], textarea {
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
-  padding: 8px 12px;
-  font-size: var(--t-2);
-  width: 100%;
-  background: var(--bg);
+.btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+.btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
   color: var(--text);
-  font-family: inherit;
-  transition: border-color .15s, box-shadow .15s;
 }
-input[type=text]:focus, input[type=password]:focus, textarea:focus {
+.btn:active:not(:disabled) { transform: scale(.985); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+
+.btn-primary {
+  border-color: transparent;
+  background: var(--brand-grad);
+  color: #fff;
+  box-shadow: 0 2px 8px rgba(36, 107, 242, .25);
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--brand-grad-hover);
+  color: #fff;
+  border-color: transparent;
+  box-shadow: 0 4px 14px rgba(36, 107, 242, .34);
+}
+.btn-danger {
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+.btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.btn-ghost:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.btn-sm { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+.btn-icon { width: 34px; height: 34px; padding: 0; }
+.btn-full { width: 100%; height: 42px; font-size: 14px; font-weight: 600; border-radius: 10px; }
+
+.field { margin-bottom: 14px; }
+.field label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  margin-bottom: 6px;
+}
+.input-wrap { position: relative; display: flex; align-items: center; }
+.input {
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  transition: border-color .15s, box-shadow .15s, background .15s;
+}
+.input.has-eye { padding-right: 40px; }
+.input:focus {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent), 0 0 16px var(--accent-glow);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
-input::placeholder, textarea::placeholder { color: var(--subtle); }
-textarea { resize: vertical; font-family: var(--mono); font-size: var(--t-1); line-height: 1.6; }
-
-/* ============ 按钮 ============ */
-button { font-family: inherit; }
-button.primary {
-  border: 1px solid var(--accent);
-  border-radius: var(--r-sm);
-  padding: 8px 20px;
-  font-size: var(--t-2);
-  font-weight: 500;
-  background: var(--accent-dim);
-  color: var(--accent);
-  cursor: pointer;
-  transition: all .15s;
-  font-family: var(--mono);
-  letter-spacing: .5px;
-  text-transform: uppercase;
-}
-button.primary:hover {
-  background: rgba(0, 212, 255, .2);
-  box-shadow: var(--glow-accent);
-  text-shadow: 0 0 8px var(--accent-glow);
-}
-button.act {
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
-  padding: 4px 12px;
-  font-size: var(--t-1);
+.input::placeholder { color: var(--subtle); }
+.eye-btn {
+  position: absolute;
+  right: 6px;
+  width: 30px;
+  height: 30px;
+  border: none;
   background: transparent;
-  color: var(--text-soft);
+  color: var(--muted);
+  border-radius: 6px;
   cursor: pointer;
-  transition: all .15s;
-  font-family: var(--mono);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
-button.act:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-  box-shadow: 0 0 8px rgba(0, 212, 255, .15);
+.eye-btn:hover { background: var(--surface-hover); color: var(--text); }
+.eye-btn svg { width: 16px; height: 16px; }
+
+.alert {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  font-size: 12.5px;
+  line-height: 1.5;
+  margin-top: 12px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
 }
-button.act.danger { color: var(--danger); }
-button.act.danger:hover {
+.alert:empty { display: none; }
+.alert.err {
   background: var(--danger-soft);
-  border-color: var(--danger);
-  box-shadow: 0 0 8px rgba(248, 113, 113, .2);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+.alert.ok {
+  background: var(--success-soft);
+  color: var(--success);
+  border: 1px solid rgba(16, 185, 129, .3);
 }
 
-/* ============ 卡片网格 ============ */
-.grid-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: var(--s-3);
-}
-.cell-card {
-  background: var(--card-raised);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-md);
-  padding: var(--s-4);
-  display: flex; flex-direction: column; gap: var(--s-2);
-  transition: border-color .15s, box-shadow .15s, transform .15s;
+/* ============ 认证界面（初始化 / 登录） ============ */
+.auth-stage {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 16px;
   position: relative;
 }
-.cell-card:hover {
-  border-color: var(--line-glow);
-  box-shadow: 0 0 16px rgba(0, 212, 255, .1);
-  transform: translateY(-2px);
+.auth-theme-bar {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 10;
 }
-.cell-card .cell-head {
-  display: flex; align-items: center; gap: var(--s-2);
-  min-width: 0;
+.auth-card {
+  width: 100%;
+  max-width: 430px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  padding: 32px 30px 28px;
+  box-shadow: var(--shadow-md);
 }
-.cell-card .cell-title {
-  font-family: var(--mono);
-  font-size: var(--t-2);
-  font-weight: 600;
+.auth-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  margin-bottom: 24px;
+}
+.auth-logo {
+  width: 56px;
+  height: 56px;
+  margin-bottom: 14px;
+  filter: drop-shadow(0 6px 16px rgba(36, 107, 242, .22));
+}
+.auth-brand h1 {
+  margin: 0 0 4px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -.01em;
+}
+.auth-brand p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.auth-note {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 12px 14px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+  margin-bottom: 18px;
+}
+.auth-note b { color: var(--text); }
+.auth-details {
+  margin-top: 16px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.auth-details summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 500;
+  user-select: none;
+}
+.auth-details p { margin: 8px 0 0; line-height: 1.65; }
+
+/* ============ 主控制台布局 ============ */
+.shell {
+  display: flex;
+  min-height: 100vh;
+}
+.sidebar {
+  width: var(--sidebar-w);
+  flex-shrink: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  padding: 18px 14px 16px;
+  z-index: 20;
+}
+.sb-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 4px 8px 18px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+.sb-brand svg {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 3px 8px rgba(36, 107, 242, .2));
+}
+.sb-brand-title {
+  font-size: 15px;
+  font-weight: 700;
   color: var(--text);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  line-height: 1.25;
 }
-.cell-card .cell-sub {
-  font-size: var(--t-1);
-  color: var(--sub);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.cell-card .cell-meta {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--s-1) var(--s-3);
-  font-size: var(--t-1);
-  color: var(--sub);
-  border-top: 1px solid var(--line);
-  padding-top: var(--s-2);
-}
-.cell-card .cell-meta .k { color: var(--subtle); }
-.cell-card .cell-meta .v {
-  font-family: var(--mono);
-  color: var(--text-soft);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.cell-card .cell-acts {
-  display: flex; gap: var(--s-2); justify-content: flex-end;
-  border-top: 1px solid var(--line);
-  padding-top: var(--s-2);
-  margin-top: auto;
+.sb-brand-sub {
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
-/* ============ 空态 ============ */
-.empty-state {
-  display: flex; flex-direction: column; align-items: center;
-  padding: var(--s-6) var(--s-4);
-  text-align: center;
-  color: var(--sub);
+.sb-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
 }
-.empty-state svg {
-  width: 64px; height: 64px;
-  color: var(--accent);
-  opacity: .5;
-  margin-bottom: var(--s-3);
-  stroke-width: 1.5;
-  filter: drop-shadow(0 0 8px var(--accent-glow));
-}
-.empty-state h3 {
-  font-size: var(--t-3);
-  color: var(--text-soft);
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13.5px;
   font-weight: 500;
-  margin: 0 0 var(--s-1);
+  cursor: pointer;
+  text-align: left;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.nav-item svg { width: 17px; height: 17px; color: var(--muted); flex-shrink: 0; }
+.nav-item:hover { background: var(--surface-hover); color: var(--text); }
+.nav-item:hover svg { color: var(--text-2); }
+.nav-item.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+.nav-item.on svg { color: var(--accent); }
+.nav-count {
+  margin-left: auto;
+  font-size: 11.5px;
   font-family: var(--mono);
-  letter-spacing: .5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.nav-item.on .nav-count {
+  background: rgba(36, 107, 242, .12);
+  color: var(--accent);
+  border-color: transparent;
+}
+
+.sb-footer {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.live-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--subtle);
+  flex-shrink: 0;
+}
+.live-pill.live .live-dot {
+  background: var(--success);
+  box-shadow: 0 0 0 3px var(--success-soft);
+  animation: pulse 2.2s ease-in-out infinite;
+}
+@keyframes pulse {
+  0%, 100% { box-shadow: 0 0 0 3px var(--success-soft); }
+  50% { box-shadow: 0 0 0 6px transparent; }
+}
+.sb-user {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+}
+.avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--brand-grad);
+  color: #fff;
+  font-weight: 700;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  text-transform: uppercase;
+}
+.avatar.muted-av {
+  background: var(--surface-2);
+  color: var(--text-2);
+  border: 1px solid var(--border-strong);
+}
+.sb-user-info { min-width: 0; flex: 1; }
+.sb-user-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-user-role { font-size: 11px; color: var(--muted); }
+.sb-footer-actions { display: flex; gap: 4px; }
+
+/* 移动端顶部栏 */
+.mobile-header {
+  display: none;
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 14px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.mobile-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 700;
+  font-size: 15px;
+}
+.mobile-brand svg { width: 28px; height: 28px; }
+.mobile-tabs {
+  display: none;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 6px 12px;
+  gap: 6px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.mobile-tabs .nav-item {
+  width: auto;
+  padding: 6px 12px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+/* 主内容区 */
+.content-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.main {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 26px 28px 48px;
+}
+
+.page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+}
+.page-head h2 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -.015em;
+}
+.page-head p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.page-head-actions { display: flex; gap: 8px; align-items: center; }
+
+/* ============ 4 格 Bento KPI 卡片 ============ */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 22px;
+}
+.kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  padding: 16px 18px;
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  transition: border-color .15s, box-shadow .15s;
+}
+.kpi-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+.kpi-label {
+  font-size: 12.5px;
+  color: var(--muted);
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+.kpi-value {
+  font-size: 24px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.02em;
+  line-height: 1.15;
+  color: var(--text);
+}
+.kpi-sub {
+  margin-top: 5px;
+  font-size: 11.5px;
+  color: var(--subtle);
+}
+.kpi-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.kpi-icon svg { width: 19px; height: 19px; }
+.kpi-icon.blue { background: var(--accent-soft); color: var(--accent); }
+.kpi-icon.green { background: var(--success-soft); color: var(--success); }
+.kpi-icon.teal { background: var(--teal-soft); color: var(--brand-teal); }
+.kpi-icon.amber { background: var(--warn-soft); color: var(--warn); }
+
+/* ============ 面板卡片 & 工具条 ============ */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  margin-bottom: 18px;
+}
+.panel-bar {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.panel-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.panel-body { padding: 18px; }
+.panel-body.tight { padding: 0; }
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+.search-box {
+  position: relative;
+  flex: 1 1 220px;
+  max-width: 320px;
+}
+.search-box svg {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+  color: var(--subtle);
+  pointer-events: none;
+}
+.search-box input {
+  width: 100%;
+  height: 34px;
+  padding: 0 12px 0 34px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+}
+.search-box input:focus {
+  outline: none;
+  background: var(--surface);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.seg {
+  display: inline-flex;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+}
+.seg button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background .15s, color .15s, box-shadow .15s;
+}
+.seg button.on {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-xs);
+}
+.seg button:hover:not(.on) { color: var(--text); }
+
+/* ============ 设备卡片网格 ============ */
+.dev-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 14px;
+}
+.dev-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: border-color .15s, box-shadow .15s, transform .15s;
+}
+.dev-card:hover {
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+.dev-card.revoked {
+  background: var(--surface-2);
+  border-style: dashed;
+}
+.dev-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+.plat-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.plat-badge svg { width: 19px; height: 19px; }
+.dev-info { min-width: 0; flex: 1; }
+.dev-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.dev-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.dev-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.id-chip {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: middle;
+}
+.id-chip:hover { border-color: var(--accent); }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+.badge .b-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.badge-online { background: var(--success-soft); color: var(--success); }
+.badge-normal { background: var(--accent-soft); color: var(--accent); }
+.badge-revoked { background: var(--danger-soft); color: var(--danger); }
+.badge-admin { background: var(--teal-soft); color: var(--brand-teal); }
+.badge-neutral { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+
+.dev-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.stat-kv { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.stat-kv .k { font-size: 11px; color: var(--subtle); }
+.stat-kv .v {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+.dev-foot .tip {
+  margin-right: auto;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* ============ 表格视图（用户列表 / 同步记录） ============ */
+.table-wrap { width: 100%; overflow-x: auto; }
+table.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+table.data-table th {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface-2);
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+table.data-table td {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  vertical-align: middle;
+}
+table.data-table tr:last-child td { border-bottom: none; }
+table.data-table tbody tr:hover td { background: var(--surface-hover); }
+.td-num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.td-acts { text-align: right; white-space: nowrap; }
+.td-acts .btn { margin-left: 6px; }
+.user-cell { display: flex; align-items: center; gap: 10px; }
+.user-cell .u-name { font-weight: 600; color: var(--text); }
+
+.size-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 120px;
+}
+.size-track {
+  width: 56px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--border);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.size-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--brand-grad);
+}
+
+/* ============ 安全与连接卡片 ============ */
+.sec-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr);
+  gap: 18px;
+  align-items: start;
+}
+.endpoint-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  margin: 12px 0;
+}
+.endpoint-box code {
+  flex: 1;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.guide-list {
+  margin: 12px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.8;
+}
+.guide-list b { color: var(--text-2); }
+
+/* ============ 空态 & 骨架加载 ============ */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 52px 24px;
+}
+.empty-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 14px;
+}
+.empty-icon svg { width: 26px; height: 26px; }
+.empty-state h3 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
 }
 .empty-state p {
-  font-size: var(--t-1);
-  color: var(--sub);
   margin: 0;
-  line-height: 1.6;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 360px;
+  line-height: 1.65;
+}
+.loading-state {
+  padding: 40px 20px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
 }
 
 /* ============ 分页 ============ */
 .pager {
   display: flex;
   align-items: center;
-  gap: var(--s-2);
-  margin-top: var(--s-3);
-  padding-top: var(--s-3);
-  border-top: 1px solid var(--line);
-  font-size: var(--t-1);
-  color: var(--sub);
-  font-family: var(--mono);
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12.5px;
+  color: var(--muted);
+  flex-wrap: wrap;
 }
-.pager-pages { display: flex; gap: 2px; }
+.pager-ctrl { display: flex; align-items: center; gap: 4px; }
 .pager button {
-  border: 1px solid var(--line-strong);
-  background: transparent;
-  color: var(--text-soft);
-  border-radius: var(--r-sm);
-  padding: 4px 10px;
-  font-size: var(--t-1);
-  cursor: pointer;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  border-radius: 7px;
+  height: 30px;
   min-width: 30px;
-  font-family: var(--mono);
+  padding: 0 9px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all .15s;
 }
-.pager button:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.pager button:disabled { opacity: .35; cursor: not-allowed; }
+.pager button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.pager button:disabled { opacity: .4; cursor: not-allowed; }
 .pager button.on {
-  background: var(--accent-dim);
-  color: var(--accent);
+  background: var(--accent);
   border-color: var(--accent);
-  box-shadow: 0 0 8px var(--accent-glow);
+  color: #fff;
+  font-weight: 600;
 }
 
 /* ============ Modal ============ */
 .modal-root {
-  position: fixed; inset: 0;
+  position: fixed;
+  inset: 0;
   z-index: 100;
-  display: flex; align-items: center; justify-content: center;
-  padding: var(--s-4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
 }
 .modal-backdrop {
-  position: absolute; inset: 0;
-  background: var(--modal-overlay);
+  position: absolute;
+  inset: 0;
+  background: var(--overlay);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
-  animation: fade-in .12s ease-out;
+  animation: fade-in .14s ease-out;
 }
 .modal {
   position: relative;
-  background: var(--card);
-  border: 1px solid var(--line-glow);
-  border-radius: var(--r-md);
-  box-shadow: var(--shadow-lg), 0 0 32px rgba(0, 212, 255, .08);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-lg);
   max-width: 440px;
   width: 100%;
-  padding: var(--s-5);
-  animation: pop-in .15s ease-out;
+  padding: 22px 24px 20px;
+  animation: pop-in .16s ease-out;
 }
-.modal h3 {
-  margin: 0 0 var(--s-3);
-  font-size: var(--t-4);
-  font-weight: 600;
-  font-family: var(--mono);
-  letter-spacing: .5px;
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
 }
-.modal .modal-body { margin-bottom: var(--s-4); color: var(--text-soft); }
-.modal .modal-actions {
-  display: flex; gap: var(--s-2); justify-content: flex-end;
-}
+.modal-head h3 { margin: 0; font-size: 16px; font-weight: 700; color: var(--text); }
+.modal-body { font-size: 13.5px; color: var(--text-2); line-height: 1.65; margin-bottom: 18px; }
+.modal-body p { margin: 0 0 10px; }
+.modal-body p:last-child { margin-bottom: 0; }
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
 @keyframes fade-in { from { opacity: 0; } }
 @keyframes pop-in {
-  from { opacity: 0; transform: scale(.96) translateY(4px); }
+  from { opacity: 0; transform: scale(.96) translateY(6px); }
   to { opacity: 1; transform: none; }
 }
 
 /* ============ Toast ============ */
 .toast-root {
   position: fixed;
-  top: var(--s-4); right: var(--s-4);
+  top: 18px;
+  right: 18px;
   z-index: 200;
-  display: flex; flex-direction: column; gap: var(--s-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   pointer-events: none;
   max-width: 360px;
 }
 .toast {
   pointer-events: auto;
-  background: var(--card-raised);
-  border: 1px solid var(--line-strong);
-  border-left: 3px solid var(--sub);
-  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
   box-shadow: var(--shadow-md);
-  padding: 10px 14px;
-  font-size: var(--t-2);
+  padding: 11px 14px;
+  font-size: 13px;
   color: var(--text);
-  display: flex; align-items: flex-start; gap: var(--s-2);
+  display: flex;
+  align-items: center;
+  gap: 9px;
   animation: slide-in .18s ease-out;
-  font-family: var(--mono);
+  cursor: pointer;
 }
-.toast.success { border-left-color: var(--success); box-shadow: var(--shadow-md), 0 0 12px rgba(52, 211, 153, .15); }
-.toast.error   { border-left-color: var(--danger);  box-shadow: var(--shadow-md), 0 0 12px rgba(248, 113, 113, .15); }
-.toast.warn    { border-left-color: var(--warn);    box-shadow: var(--shadow-md), 0 0 12px rgba(251, 191, 36, .15); }
-.toast.info    { border-left-color: var(--info);    box-shadow: var(--shadow-md), 0 0 12px rgba(96, 165, 250, .15); }
-.toast .toast-msg { flex: 1; line-height: 1.5; }
+.toast-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.toast.success .toast-dot { background: var(--success); }
+.toast.error   .toast-dot { background: var(--danger); }
+.toast.warn    .toast-dot { background: var(--warn); }
+.toast.info    .toast-dot { background: var(--accent); }
 .toast.fade-out { animation: fade-out .18s ease-in forwards; }
 @keyframes slide-in {
-  from { opacity: 0; transform: translateX(20px); }
+  from { opacity: 0; transform: translateX(18px); }
   to { opacity: 1; transform: none; }
 }
 @keyframes fade-out {
-  to { opacity: 0; transform: translateX(8px); }
+  to { opacity: 0; transform: translateX(10px); }
 }
 
-/* ============ 杂项 ============ */
-.tag {
-  display: inline-block;
-  padding: 1px 8px;
-  border-radius: var(--r-sm);
-  font-size: var(--t-1);
-  background: var(--accent-dim);
+.info-banner {
+  margin: 14px 18px 0;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  font-size: 12.5px;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.info-banner svg { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; }
+
+/* ============ 云剪贴板（端到端加密） ============ */
+.clip-lock-card {
+  max-width: 480px;
+  margin: 22px auto;
+  padding: 28px 26px 24px;
+  text-align: center;
+}
+.clip-lock-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
   color: var(--accent);
-  font-family: var(--mono);
-  border: 1px solid var(--line-glow);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 14px;
 }
-/* 已断开的设备：与正常的青色标签区分开，一眼能看出这台被踢下线了 */
-.tag.warn {
-  background: var(--danger-soft);
-  color: var(--danger);
-  border-color: rgba(248, 113, 113, .35);
+.clip-lock-icon svg { width: 26px; height: 26px; }
+.clip-lock-card h3 { margin: 0 0 6px; font-size: 17px; font-weight: 700; }
+.clip-lock-card p { margin: 0 0 18px; font-size: 13px; color: var(--muted); line-height: 1.65; }
+.clip-lock-form { text-align: left; }
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  margin: 10px 0 16px;
+  cursor: pointer;
+  user-select: none;
 }
-details { font-size: var(--t-1); color: var(--sub); margin-top: var(--s-2); }
-details summary { cursor: pointer; color: var(--accent); font-family: var(--mono); }
-details summary:hover { text-shadow: 0 0 8px var(--accent-glow); }
-pre {
-  font-family: var(--mono);
-  font-size: var(--t-1);
-  line-height: 1.7;
-  background: var(--th-bg);
-  border: 1px solid var(--line);
-  border-left: 2px solid var(--accent);
-  border-radius: var(--r-sm);
-  padding: var(--s-2) var(--s-3);
-  margin: var(--s-2) 0 0;
-  white-space: pre-wrap;
-  word-break: break-all;
-  color: var(--text-soft);
+.check-row input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+
+.clip-compose-box {
+  width: 100%;
+  min-height: 86px;
+  max-height: 220px;
+  resize: vertical;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.6;
+  transition: border-color .15s, box-shadow .15s, background .15s;
+}
+.clip-compose-box:focus {
+  outline: none;
+  background: var(--surface);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.clip-compose-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+.clip-meta-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
 }
 
-/* 滚动条 */
-::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-track { background: var(--bg); }
-::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 5px; }
-::-webkit-scrollbar-thumb:hover { background: var(--subtle); }
+.clip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.clip-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color .15s, box-shadow .15s;
+}
+.clip-card:hover {
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-xs);
+}
+.clip-card.pinned {
+  border-color: var(--accent-border);
+  background: linear-gradient(180deg, var(--accent-soft) 0%, var(--surface) 44%);
+}
+.clip-card.locked-fail {
+  border-style: dashed;
+  background: var(--surface-2);
+}
+.clip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.clip-src {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.clip-src .plat-badge { width: 26px; height: 26px; border-radius: 7px; }
+.clip-src .plat-badge svg { width: 14px; height: 14px; }
+.clip-dev { font-weight: 600; color: var(--text); }
+.clip-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.clip-content {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+  transition: filter .15s;
+}
+.clip-content.masked {
+  filter: blur(5px);
+  user-select: none;
+}
+.clip-content.masked:hover { filter: blur(0); }
+.clip-fail-msg {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* ============ 响应式适配 ============ */
+@media (max-width: 1024px) {
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sec-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 820px) {
+  .shell { flex-direction: column; }
+  .sidebar { display: none; }
+  .mobile-header { display: flex; }
+  .mobile-tabs { display: flex; }
+  .main { padding: 18px 14px 40px; }
+  .kpi-grid { gap: 10px; }
+  .kpi-card { padding: 14px; }
+  .kpi-value { font-size: 20px; }
+  .dev-grid { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
 
 <!-- ========== 未初始化：创建管理员卡片 ========== -->
-<div id="init" class="card center-card" hidden>
-  <h1>HengIME 同步服务</h1>
-  <div class="sub">FIRST-TIME SETUP · 首次使用，先创建管理员账号</div>
-  <p class="hint">
-    这里建的是<b>第一个账号</b>，自动带管理员权限：它既是输入法里登录的同步账号，
-    也是本页的登录账号 —— 只有一套账号，同一个令牌两边通用。<br>
-    口令明文只在这一次请求里出现，落库的是 Argon2id 哈希；至少 8 位，不能用
-    <code>heng</code>。<br>
-    建完之后这个入口就关闭（库里有账号即一律拒绝），账号由本页「用户」标签继续创建。
-  </p>
-  <div class="field"><label>用户名</label><input id="iu" type="text" autocomplete="username" placeholder="admin"></div>
-  <div class="field"><label>口令（至少 8 位）</label><input id="ih" type="password" autocomplete="new-password"></div>
-  <div class="field"><label>再输一遍</label><input id="ih2" type="password" autocomplete="new-password"></div>
-  <button class="primary" onclick="doInit()">创建并启用</button>
-  <div id="imsg" class="msg err"></div>
-  <details>
-    <summary>忘了口令怎么办？</summary>
-    <p class="hint" style="margin-top:8px">
-      管理员就是普通账号加了 <code>is_admin</code> 标记，口令存在数据库里，
-      <b>没有任何后门口令</b>。真忘了只能停服、删掉数据目录下的
-      <code>heng-sync.db</code>（连同所有账号与词库快照一起没了），重启后重新走本流程。
-    </p>
-  </details>
+<div id="init" class="auth-stage" hidden>
+  <div class="auth-theme-bar">
+    <button class="btn btn-icon" onclick="toggleTheme()" title="切换明暗主题" aria-label="切换主题">
+      <span class="theme-icon-slot"></span>
+    </button>
+  </div>
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="auth-logo brand-logo-slot"></div>
+      <h1>初始化衡输入法同步服务</h1>
+      <p>首次部署 · 创建第一个管理员账号</p>
+    </div>
+    <div class="auth-note">
+      第一个账号自动具备<b>管理员权限</b>，同时用于输入法云词库同步与本后台登录（同一套令牌）。
+      密码经 Argon2id 哈希存储，至少 <b>8 位</b>且不能使用 <code>heng</code>；创建完成后本初始化入口自动关闭。
+    </div>
+    <div class="field">
+      <label for="iu">管理员用户名</label>
+      <input id="iu" class="input" type="text" autocomplete="username" placeholder="例如 admin">
+    </div>
+    <div class="field">
+      <label for="ih">设置密码（至少 8 位）</label>
+      <div class="input-wrap">
+        <input id="ih" class="input has-eye" type="password" autocomplete="new-password" placeholder="请输入 8 位以上密码">
+        <button type="button" class="eye-btn" data-eye="ih" aria-label="显示或隐藏密码"></button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="ih2">确认密码</label>
+      <div class="input-wrap">
+        <input id="ih2" class="input has-eye" type="password" autocomplete="new-password" placeholder="请再次输入密码">
+        <button type="button" class="eye-btn" data-eye="ih2" aria-label="显示或隐藏密码"></button>
+      </div>
+    </div>
+    <button class="btn btn-primary btn-full" id="btn-init" onclick="doInit()">创建管理员并进入控制台</button>
+    <div id="imsg" class="alert err"></div>
+    <details class="auth-details">
+      <summary>忘记管理员密码怎么办？</summary>
+      <p>
+        服务端不设后门口令。如遗忘管理员密码，需停止服务并删除数据目录下的
+        <code>heng-sync.db</code>（将同时清空所有账号与同步元数据），重启后即可重新初始化。
+      </p>
+    </details>
+  </div>
 </div>
 
-<!-- ========== 已初始化未登录：登录卡片 ========== -->
-<div id="login" class="card center-card" hidden>
-  <h1>HengIME 同步服务</h1>
-  <div class="sub">管理员登录。非管理员账号只能用输入法同步，进不了本页。</div>
-  <div class="field"><label>用户名</label><input id="lu" type="text" autocomplete="username"></div>
-  <div class="field"><label>密码</label><input id="lp" type="password" autocomplete="current-password"></div>
-  <button class="primary" onclick="doLogin()">登录</button>
-  <div id="lmsg" class="msg err"></div>
+<!-- ========== 已初始化未登录：管理员登录卡片 ========== -->
+<div id="login" class="auth-stage" hidden>
+  <div class="auth-theme-bar">
+    <button class="btn btn-icon" onclick="toggleTheme()" title="切换明暗主题" aria-label="切换主题">
+      <span class="theme-icon-slot"></span>
+    </button>
+  </div>
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="auth-logo brand-logo-slot"></div>
+      <h1>衡输入法 · 云同步服务</h1>
+      <p>管理员登录（普通账号仅用于客户端同步）</p>
+    </div>
+    <div class="field">
+      <label for="lu">用户名</label>
+      <input id="lu" class="input" type="text" autocomplete="username" placeholder="请输入管理员用户名">
+    </div>
+    <div class="field">
+      <label for="lp">密码</label>
+      <div class="input-wrap">
+        <input id="lp" class="input has-eye" type="password" autocomplete="current-password" placeholder="请输入密码">
+        <button type="button" class="eye-btn" data-eye="lp" aria-label="显示或隐藏密码"></button>
+      </div>
+    </div>
+    <button class="btn btn-primary btn-full" id="btn-login" onclick="doLogin()">登录控制台</button>
+    <div id="lmsg" class="alert err"></div>
+  </div>
 </div>
 
-<!-- ========== 已登录：主界面 ========== -->
-<div id="app" hidden>
-  <header>
-    <div>
-      <h1>HengIME 同步服务</h1>
-      <span class="meta" id="who"></span>
+<!-- ========== 已登录：主控制台 ========== -->
+<div id="app" class="shell" hidden>
+  <!-- 移动端顶部栏 -->
+  <div class="mobile-header">
+    <div class="mobile-brand">
+      <span class="brand-logo-slot"></span>
+      <span>衡输入法 · 同步台</span>
     </div>
-    <div class="status" id="status" title="实时状态（每 30 秒刷新）">
-      <span class="dot"></span><span id="status-text">加载中…</span>
+    <div style="display:flex;align-items:center;gap:6px">
+      <button class="btn btn-icon" onclick="refreshCurrent()" title="刷新数据" aria-label="刷新">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+      </button>
+      <button class="btn btn-icon" onclick="toggleTheme()" title="切换明暗主题" aria-label="切换主题">
+        <span class="theme-icon-slot"></span>
+      </button>
+      <button class="btn btn-sm" onclick="logout()">退出</button>
     </div>
-    <nav>
-      <button id="tab-devices" class="on" onclick="showTab('devices')">设备</button>
-      <button id="tab-users" onclick="showTab('users')">用户</button>
-      <button id="tab-records" onclick="showTab('records')">同步记录</button>
-      <button id="tab-pwd" onclick="showTab('pwd')">改密码</button>
-      <button onclick="logout()">退出</button>
+  </div>
+  <!-- 移动端横向导航 -->
+  <div class="mobile-tabs">
+    <button class="nav-item on" data-tab="devices" onclick="showTab('devices')">设备</button>
+    <button class="nav-item" data-tab="clip" onclick="showTab('clip')">云剪贴板</button>
+    <button class="nav-item" data-tab="users" onclick="showTab('users')">用户</button>
+    <button class="nav-item" data-tab="records" onclick="showTab('records')">同步快照</button>
+    <button class="nav-item" data-tab="pwd" onclick="showTab('pwd')">安全与连接</button>
+  </div>
+
+  <!-- 桌面端左侧导航栏 -->
+  <aside class="sidebar">
+    <div class="sb-brand">
+      <span class="brand-logo-slot"></span>
+      <div>
+        <div class="sb-brand-title">衡输入法</div>
+        <div class="sb-brand-sub">云词库同步控制台</div>
+      </div>
+    </div>
+    <nav class="sb-nav">
+      <button class="nav-item on" data-tab="devices" onclick="showTab('devices')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+        <span>设备管理</span>
+        <span class="nav-count" id="nav-cnt-devices">0</span>
+      </button>
+      <button class="nav-item" data-tab="clip" onclick="showTab('clip')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+        <span>云剪贴板</span>
+        <span class="nav-count" id="nav-cnt-clip">0</span>
+      </button>
+      <button class="nav-item" data-tab="users" onclick="showTab('users')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>用户账号</span>
+        <span class="nav-count" id="nav-cnt-users">—</span>
+      </button>
+      <button class="nav-item" data-tab="records" onclick="showTab('records')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        <span>同步快照</span>
+      </button>
+      <button class="nav-item" data-tab="pwd" onclick="showTab('pwd')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>安全与连接</span>
+      </button>
     </nav>
-  </header>
-  <main>
-    <div id="pane-devices">
-      <div class="card">
-        <h2>设备</h2>
-        <div id="dev-body"><div class="empty">加载中…</div></div>
+    <div class="sb-footer">
+      <div class="live-pill" id="live-pill" title="每 30 秒自动刷新服务统计">
+        <span class="live-dot"></span>
+        <span id="live-text">服务运行中</span>
       </div>
-    </div>
-    <div id="pane-users" hidden>
-      <div class="card">
-        <h2>新增用户</h2>
-        <div class="row grow">
-          <div class="field"><label>用户名</label><input id="nu" type="text"></div>
-          <div class="field"><label>密码（至少 4 位）</label><input id="np" type="password"></div>
-          <div class="field" style="flex:0 0 auto"><label>&nbsp;</label>
-            <button class="primary" onclick="createUser()">创建</button></div>
+      <div class="sb-user">
+        <div class="avatar" id="who-avatar">A</div>
+        <div class="sb-user-info">
+          <div class="sb-user-name" id="who">—</div>
+          <div class="sb-user-role">系统管理员</div>
         </div>
-        <div id="nmsg" class="msg"></div>
-      </div>
-      <div class="card">
-        <h2>用户列表</h2>
-        <div id="usr-body"><div class="empty">加载中…</div></div>
-      </div>
-    </div>
-    <div id="pane-records" hidden>
-      <div class="card">
-        <h2>各设备最近一次同步</h2>
-        <div class="muted" style="font-size:12px;margin-bottom:10px">
-          只保留最后一次同步状态，不存历史流水。合并由各端 librime 在本地完成，
-          服务端只做每设备一个槽位的快照存储。
+        <div class="sb-footer-actions">
+          <button class="btn btn-ghost btn-icon" onclick="toggleTheme()" title="切换明暗主题" aria-label="切换主题">
+            <span class="theme-icon-slot"></span>
+          </button>
+          <button class="btn btn-ghost btn-icon" onclick="logout()" title="退出登录" aria-label="退出登录">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
         </div>
-        <div id="rec-body"><div class="empty">加载中…</div></div>
       </div>
     </div>
-    <div id="pane-pwd" hidden>
-      <div class="card">
-        <h2>修改我的密码</h2>
-        <div class="muted" style="font-size:12px;margin-bottom:12px">
-          改的是当前管理员账号（也是输入法里同步用的那个）的口令。至少 8 位，不能是默认口令。
-          改完后该账号的全部令牌失效：本页需要重新登录，其它设备上的输入法也要重新登录。
+  </aside>
+
+  <!-- 主内容区 -->
+  <div class="content-wrap">
+    <main class="main">
+      <!-- 顶部 4 格 Bento KPI 概览 -->
+      <section class="kpi-grid" aria-label="实时服务统计">
+        <div class="kpi-card">
+          <div>
+            <div class="kpi-label">绑定设备</div>
+            <div class="kpi-value" id="kpi-total">0</div>
+            <div class="kpi-sub">跨端已注册槽位</div>
+          </div>
+          <div class="kpi-icon blue">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+          </div>
         </div>
-        <div class="field"><label>当前密码</label><input id="op" type="password" autocomplete="current-password" style="max-width:320px"></div>
-        <div class="field"><label>新密码</label><input id="npw" type="password" autocomplete="new-password" style="max-width:320px"></div>
-        <button class="primary" onclick="changePass()">修改</button>
-        <div id="pmsg" class="msg"></div>
-      </div>
-    </div>
-  </main>
+        <div class="kpi-card">
+          <div>
+            <div class="kpi-label">当前在线</div>
+            <div class="kpi-value" id="kpi-online">0</div>
+            <div class="kpi-sub">近 5 分钟有心跳</div>
+          </div>
+          <div class="kpi-icon green">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+          </div>
+        </div>
+        <div class="kpi-card">
+          <div>
+            <div class="kpi-label">24h 活跃同步</div>
+            <div class="kpi-value" id="kpi-active">0</div>
+            <div class="kpi-sub">最近 24 小时同步过</div>
+          </div>
+          <div class="kpi-icon teal">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          </div>
+        </div>
+        <div class="kpi-card">
+          <div>
+            <div class="kpi-label">快照总占用</div>
+            <div class="kpi-value" id="kpi-size">0 B</div>
+            <div class="kpi-sub">用户词库磁盘存储</div>
+          </div>
+          <div class="kpi-icon amber">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 标签 1：设备管理 ========== -->
+      <section id="pane-devices">
+        <div class="page-head">
+          <div>
+            <h2>设备管理</h2>
+            <p>查看所有客户端绑定状态，可按需踢下线或清空云端快照槽位</p>
+          </div>
+          <div class="page-head-actions">
+            <button class="btn" onclick="refreshCurrent()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              刷新
+            </button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-bar">
+            <div class="toolbar">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="dev-search" type="text" placeholder="搜索设备名、账号或设备 ID…" oninput="onDeviceFilterChange()">
+              </div>
+              <div class="seg" id="dev-status-filter">
+                <button class="on" data-filter="all" onclick="setDeviceFilter('all')">全部</button>
+                <button data-filter="active" onclick="setDeviceFilter('active')">正常</button>
+                <button data-filter="revoked" onclick="setDeviceFilter('revoked')">已断开</button>
+              </div>
+            </div>
+          </div>
+          <div id="dev-body" class="panel-body"><div class="loading-state">正在加载设备列表…</div></div>
+          <div id="dev-pager"></div>
+        </div>
+      </section>
+
+      <!-- ========== 标签 1.5：云剪贴板 ========== -->
+      <section id="pane-clip" hidden>
+        <div class="page-head">
+          <div>
+            <h2>云剪贴板</h2>
+            <p>端到端加密（AES-256-GCM）跨设备纯文本同步 · 服务端仅存密文 · 24h 自动过期</p>
+          </div>
+          <div class="page-head-actions">
+            <button class="btn" id="btn-clip-mask" onclick="toggleClipMask()" hidden>隐私遮罩：关</button>
+            <button class="btn" id="btn-clip-lock" onclick="lockClipboard()" hidden>锁定 / 换口令</button>
+            <button class="btn btn-danger" id="btn-clip-clear" onclick="openClearClipModal()" hidden>清空非置顶</button>
+            <button class="btn" onclick="loadClipboard(false)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              刷新
+            </button>
+          </div>
+        </div>
+
+        <!-- 未解锁态：本地口令解锁卡片 -->
+        <div id="clip-locked" class="panel">
+          <div class="clip-lock-card">
+            <div class="clip-lock-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <h3>输入端到端加密口令以解锁</h3>
+            <p>
+              所有剪贴板内容均在设备本地经 <code>AES-256-GCM</code> 加密后上传，服务器无法解密。
+              请输入您在 macOS / Android 端衡输入法中设置的同一口令（口令仅用于浏览器本地派生密钥，绝不发送至服务端）。
+            </p>
+            <div class="clip-lock-form">
+              <div class="field">
+                <label for="clip-pass">剪贴板加密口令</label>
+                <div class="input-wrap">
+                  <input id="clip-pass" class="input has-eye" type="password" autocomplete="off" placeholder="请输入与各端一致的加密口令">
+                  <button type="button" class="eye-btn" data-eye="clip-pass" aria-label="显示或隐藏口令"></button>
+                </div>
+              </div>
+              <label class="check-row">
+                <input id="clip-remember" type="checkbox">
+                <span>在当前浏览器记住口令（仅存本地 localStorage）</span>
+              </label>
+              <button class="btn btn-primary btn-full" id="btn-clip-unlock" onclick="unlockClipboard()">本地派生密钥并解锁</button>
+              <div id="clip-unlock-msg" class="alert err"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 已解锁态：隔空发送 + 实时剪贴板流 -->
+        <div id="clip-unlocked" hidden>
+          <div class="panel">
+            <div class="panel-bar">
+              <span class="panel-title">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                隔空发送文本到所有设备
+              </span>
+              <span class="badge badge-online" id="clip-poll-badge"><span class="b-dot"></span>实时监听中</span>
+            </div>
+            <div class="panel-body">
+              <textarea id="clip-compose" class="clip-compose-box" placeholder="输入或粘贴要同步的文本（支持 Cmd/Ctrl + Enter 发送）…发送后将端到端加密并自动写入 Mac 剪贴板，Android 键盘顶部立即出现一键粘贴胶囊。"></textarea>
+              <div class="clip-compose-foot">
+                <div class="clip-meta-hint">
+                  <span id="clip-char-count">0 字符</span>
+                  <span>·</span>
+                  <span id="clip-crypto-mode">AES-256-GCM 端到端加密</span>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center">
+                  <button class="btn btn-sm" onclick="pasteFromBrowserClipboard()">读取本机剪贴板</button>
+                  <button class="btn btn-primary btn-sm" id="btn-clip-send" onclick="sendClipText()">加密并发送</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-bar">
+              <div class="toolbar">
+                <div class="search-box">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="clip-search" type="text" placeholder="搜索已解密剪贴板内容或来源设备…" oninput="renderClipboardView()">
+                </div>
+                <div class="seg" id="clip-filter">
+                  <button class="on" data-filter="all" onclick="setClipFilter('all')">全部</button>
+                  <button data-filter="pinned" onclick="setClipFilter('pinned')">已置顶</button>
+                  <button data-filter="temp" onclick="setClipFilter('temp')">24h 临时</button>
+                </div>
+              </div>
+            </div>
+            <div id="clip-body" class="panel-body"><div class="loading-state">正在拉取并本地解密云剪贴板…</div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 标签 2：用户账号 ========== -->
+      <section id="pane-users" hidden>
+        <div class="page-head">
+          <div>
+            <h2>用户账号</h2>
+            <p>管理允许连接本中继服务同步词库的账号（客户端与后台共用账号体系）</p>
+          </div>
+          <div class="page-head-actions">
+            <button class="btn" onclick="loadUsers(false)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              刷新
+            </button>
+            <button class="btn btn-primary" onclick="openCreateUserModal()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              新增用户
+            </button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-bar">
+            <div class="toolbar">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="usr-search" type="text" placeholder="搜索用户名…" oninput="renderUsersView(true)">
+              </div>
+            </div>
+          </div>
+          <div id="usr-body" class="panel-body tight"><div class="loading-state">正在加载用户列表…</div></div>
+          <div id="usr-pager"></div>
+        </div>
+      </section>
+
+      <!-- ========== 标签 3：同步快照 ========== -->
+      <section id="pane-records" hidden>
+        <div class="page-head">
+          <div>
+            <h2>同步快照</h2>
+            <p>按最近同步时间排序展示各设备的云端快照槽位与磁盘占用</p>
+          </div>
+          <div class="page-head-actions">
+            <button class="btn" onclick="loadRecords(false)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              刷新
+            </button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="info-banner">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+            <span>服务端为每台设备保留最新一份词库快照槽位，不留历史流水；多端词频与自造词合并由各端衡输入法在本地自动完成。</span>
+          </div>
+          <div id="rec-body" class="panel-body tight" style="margin-top:14px"><div class="loading-state">正在加载同步记录…</div></div>
+          <div id="rec-pager"></div>
+        </div>
+      </section>
+
+      <!-- ========== 标签 4：安全与连接 ========== -->
+      <section id="pane-pwd" hidden>
+        <div class="page-head">
+          <div>
+            <h2>安全与连接</h2>
+            <p>获取客户端同步配置地址，或修改当前管理员账号密码</p>
+          </div>
+        </div>
+        <div class="sec-grid">
+          <div class="panel">
+            <div class="panel-bar"><span class="panel-title">修改管理员密码</span></div>
+            <div class="panel-body">
+              <p style="margin:0 0 16px;font-size:13px;color:var(--muted);line-height:1.65">
+                修改当前登录管理员（同时也是输入法同步账号）的密码。新密码至少 <b>8 位</b>，修改成功后该账号下所有设备的令牌会立即失效，需要重新登录。
+              </p>
+              <div class="field">
+                <label for="op">当前密码</label>
+                <div class="input-wrap">
+                  <input id="op" class="input has-eye" type="password" autocomplete="current-password" placeholder="请输入当前密码">
+                  <button type="button" class="eye-btn" data-eye="op" aria-label="显示或隐藏密码"></button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="npw">新密码（至少 8 位）</label>
+                <div class="input-wrap">
+                  <input id="npw" class="input has-eye" type="password" autocomplete="new-password" placeholder="请输入新密码">
+                  <button type="button" class="eye-btn" data-eye="npw" aria-label="显示或隐藏密码"></button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="npw2">确认新密码</label>
+                <div class="input-wrap">
+                  <input id="npw2" class="input has-eye" type="password" autocomplete="new-password" placeholder="请再次输入新密码">
+                  <button type="button" class="eye-btn" data-eye="npw2" aria-label="显示或隐藏密码"></button>
+                </div>
+              </div>
+              <button class="btn btn-primary" onclick="changePass()">确认修改密码</button>
+              <div id="pmsg" class="alert"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-bar"><span class="panel-title">客户端接入地址</span></div>
+            <div class="panel-body">
+              <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.65">
+                在 macOS / Windows / Android / iOS 端衡输入法的「云词库同步」中填入以下服务器地址与账号密码即可启用自动同步：
+              </p>
+              <div class="endpoint-box">
+                <code id="server-origin">—</code>
+                <button class="btn btn-sm" onclick="copyText($('server-origin').textContent, '已复制服务器地址')">复制</button>
+              </div>
+              <ul class="guide-list">
+                <li><b>同步方式</b>：仅上传 <code>*.userdb.txt</code> 词库快照，不上传配置文件。</li>
+                <li><b>设备隔离</b>：每台设备按 <code>installation_id</code> 独立存储，互不覆盖。</li>
+                <li><b>安全机制</b>：口令 Argon2id 哈希存储，登录失败按源 IP 指数退避锁定。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
-<!-- ========== Modal 根 ========== -->
+<!-- ========== Modal ========== -->
 <div id="modal-root" class="modal-root" hidden>
   <div class="modal-backdrop" data-modal-close></div>
-  <div class="modal" role="dialog" aria-modal="true">
-    <h3 id="modal-title"></h3>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-head">
+      <h3 id="modal-title"></h3>
+      <button class="btn btn-ghost btn-icon" data-modal-close aria-label="关闭弹窗">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
     <div id="modal-body" class="modal-body"></div>
     <div id="modal-actions" class="modal-actions"></div>
   </div>
 </div>
 
-<!-- ========== Toast 根 ========== -->
+<!-- ========== Toast ========== -->
 <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
 <script>
 "use strict";
-let TOKEN = null;
 
-// ---------- 工具 ----------
+// ---------- 品牌 SVG 与图标 ----------
+function makeBrandLogoSvg(uid) {
+  return `<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <defs>
+    <linearGradient id="hengBg_${uid}" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#246BF2"/>
+      <stop offset="100%" stop-color="#12BA8C"/>
+    </linearGradient>
+    <mask id="hengNotch_${uid}">
+      <rect width="128" height="128" fill="#fff"/>
+      <rect x="39.5" y="50.25" width="49" height="27.5" rx="13.75" fill="#000"/>
+    </mask>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#hengBg_${uid})"/>
+  <g mask="url(#hengNotch_${uid})" fill="#FFFFFF">
+    <rect x="25.5" y="23.25" width="27.75" height="66" rx="13.875"/>
+    <rect x="74.75" y="38.75" width="27.75" height="66" rx="13.875"/>
+  </g>
+  <rect x="43.75" y="54.5" width="40.5" height="19" rx="9.5" fill="#B8FCF5"/>
+  <rect x="81.6" y="23.5" width="14" height="7.25" rx="3.625" fill="#B8FCF5"/>
+</svg>`;
+}
+
+const ICON_SUN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+const ICON_MOON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+const ICON_EYE = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
+const ICON_EYE_OFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
+
+function platformIcon(platform) {
+  const p = String(platform || "").toLowerCase();
+  if (p.includes("android")) {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>`;
+  }
+  if (p.includes("ios") || p.includes("iphone") || p.includes("ipad")) {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="3"/><line x1="10" y1="5" x2="14" y2="5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>`;
+  }
+  if (p.includes("mac") || p.includes("darwin")) {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>`;
+  }
+  if (p.includes("win")) {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.2"/><rect x="13" y="3" width="8" height="8" rx="1.2"/><rect x="3" y="13" width="8" height="8" rx="1.2"/><rect x="13" y="13" width="8" height="8" rx="1.2"/></svg>`;
+  }
+  if (p.includes("web")) {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>`;
+}
+
+// ---------- 端到端加密模块（WebCrypto 优先 + 局域网纯 HTTP 纯 JS 回退） ----------
+// 线协议与 Rust core/src/clip_crypto.rs 逐字节一致：
+// - Salt: UTF-8("heng-clipboard-e2ee-v1:" + username)
+// - KDF:  PBKDF2-HMAC-SHA256(passphrase, salt, 100000, 32)
+// - 内容: "e2ee:v1:" + base64(nonce[12] || ciphertext || tag[16])  (AES-256-GCM, AAD="")
+// - Hash: hex(HMAC-SHA256(key, plaintext_utf8))
+const HengClipCrypto = (() => {
+  const TE = new TextEncoder();
+  const TD = new TextDecoder("utf-8", { fatal: true });
+  const PBKDF2_ITERS = 100000;
+  const PREFIX = "e2ee:v1:";
+
+  function bytesToB64(bytes) {
+    let bin = "";
+    const CHUNK = 8192;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function bytesToHex(bytes) {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, "0");
+    return s;
+  }
+  function randomNonce() {
+    const n = new Uint8Array(12);
+    if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+      crypto.getRandomValues(n);
+    } else {
+      for (let i = 0; i < 12; i++) n[i] = (Math.random() * 256) | 0;
+    }
+    return n;
+  }
+
+  // ---- Pure JS SHA-256 / HMAC / PBKDF2 / AES-256-GCM（非安全上下文 HTTP 局域网回退） ----
+  const SHA256_K = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+  ]);
+  const SHA256_IV = new Uint32Array([
+    0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19,
+  ]);
+  const _W = new Uint32Array(64);
+  function sha256Compress(H, blk, off) {
+    for (let i = 0; i < 16; i++) {
+      const o = off + (i << 2);
+      _W[i] = ((blk[o] << 24) | (blk[o + 1] << 16) | (blk[o + 2] << 8) | blk[o + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const w15 = _W[i - 15], w2 = _W[i - 2];
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      _W[i] = (_W[i - 16] + s0 + _W[i - 7] + s1) >>> 0;
+    }
+    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ ((~e) & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + _W[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+  }
+  function sha256From(initH, prefixLen, data) {
+    const H = new Uint32Array(initH);
+    const totalLen = prefixLen + data.length;
+    const rem = data.length & 63;
+    const fullEnd = data.length - rem;
+    for (let off = 0; off < fullEnd; off += 64) sha256Compress(H, data, off);
+    const padLen = rem < 56 ? 64 : 128;
+    const tail = new Uint8Array(padLen);
+    tail.set(data.subarray(fullEnd), 0);
+    tail[rem] = 0x80;
+    const bitHi = Math.floor(totalLen / 0x20000000);
+    const bitLo = (totalLen << 3) >>> 0;
+    const p = padLen - 8;
+    tail[p] = (bitHi >>> 24) & 255; tail[p + 1] = (bitHi >>> 16) & 255;
+    tail[p + 2] = (bitHi >>> 8) & 255; tail[p + 3] = bitHi & 255;
+    tail[p + 4] = (bitLo >>> 24) & 255; tail[p + 5] = (bitLo >>> 16) & 255;
+    tail[p + 6] = (bitLo >>> 8) & 255; tail[p + 7] = bitLo & 255;
+    for (let off = 0; off < padLen; off += 64) sha256Compress(H, tail, off);
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 8; i++) {
+      out[i * 4] = (H[i] >>> 24) & 255; out[i * 4 + 1] = (H[i] >>> 16) & 255;
+      out[i * 4 + 2] = (H[i] >>> 8) & 255; out[i * 4 + 3] = H[i] & 255;
+    }
+    return out;
+  }
+  function sha256(data) { return sha256From(SHA256_IV, 0, data); }
+  function hmacMidstate(keyBytes) {
+    const k = new Uint8Array(64);
+    k.set(keyBytes.length > 64 ? sha256(keyBytes) : keyBytes, 0);
+    const ipad = new Uint8Array(64), opad = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5c; }
+    const iH = new Uint32Array(SHA256_IV); sha256Compress(iH, ipad, 0);
+    const oH = new Uint32Array(SHA256_IV); sha256Compress(oH, opad, 0);
+    return { iH, oH };
+  }
+  function hmacSha256(keyBytes, msg) {
+    const { iH, oH } = hmacMidstate(keyBytes);
+    return sha256From(oH, 64, sha256From(iH, 64, msg));
+  }
+  function pbkdf2Sha256Pure(passBytes, saltBytes, iters) {
+    const { iH, oH } = hmacMidstate(passBytes);
+    const s1 = new Uint8Array(saltBytes.length + 4);
+    s1.set(saltBytes, 0);
+    s1[saltBytes.length + 3] = 1;
+    let u = sha256From(oH, 64, sha256From(iH, 64, s1));
+    const dk = new Uint8Array(u);
+    // 单块 32 字节迭代优化：复用 64 字节尾块缓冲区避免 GC 压力
+    const blk = new Uint8Array(64);
+    blk[32] = 0x80; blk[62] = 0x03; blk[63] = 0x00; // (64 + 32) * 8 = 768 = 0x300
+    const H = new Uint32Array(8);
+    for (let c = 1; c < iters; c++) {
+      for (let i = 0; i < 32; i++) blk[i] = u[i];
+      H.set(iH); sha256Compress(H, blk, 0);
+      for (let i = 0; i < 8; i++) {
+        blk[i * 4] = (H[i] >>> 24) & 255; blk[i * 4 + 1] = (H[i] >>> 16) & 255;
+        blk[i * 4 + 2] = (H[i] >>> 8) & 255; blk[i * 4 + 3] = H[i] & 255;
+      }
+      H.set(oH); sha256Compress(H, blk, 0);
+      for (let i = 0; i < 8; i++) {
+        const w = H[i], b = i * 4;
+        u[b] = (w >>> 24) & 255; u[b + 1] = (w >>> 16) & 255;
+        u[b + 2] = (w >>> 8) & 255; u[b + 3] = w & 255;
+        dk[b] ^= u[b]; dk[b + 1] ^= u[b + 1]; dk[b + 2] ^= u[b + 2]; dk[b + 3] ^= u[b + 3];
+      }
+    }
+    return dk;
+  }
+
+  // AES-256 (FIPS 197) + GCM (NIST SP 800-38D)
+  const SBOX = new Uint8Array(256);
+  (() => {
+    const exp = new Uint8Array(512), log = new Uint8Array(256);
+    let x = 1;
+    for (let i = 0; i < 255; i++) {
+      exp[i] = x; exp[i + 255] = x; log[x] = i;
+      x = (x << 1) ^ (x & 0x80 ? 0x11b : 0) ^ x; // x * 3 in GF(2^8)
+      x &= 0xff;
+    }
+    for (let i = 0; i < 256; i++) {
+      let s = i === 0 ? 0 : exp[255 - log[i]];
+      let t = s;
+      for (let k = 0; k < 4; k++) { s = ((s << 1) | (s >>> 7)) & 0xff; t ^= s; }
+      SBOX[i] = t ^ 0x63;
+    }
+  })();
+  const RCON = [0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36];
+  function aes256Expand(key) {
+    const rk = new Uint8Array(240);
+    rk.set(key, 0);
+    for (let i = 8; i < 60; i++) {
+      let t0 = rk[(i - 1) * 4], t1 = rk[(i - 1) * 4 + 1], t2 = rk[(i - 1) * 4 + 2], t3 = rk[(i - 1) * 4 + 3];
+      if ((i & 7) === 0) {
+        const tmp = t0;
+        t0 = SBOX[t1] ^ RCON[(i >> 3) - 1]; t1 = SBOX[t2]; t2 = SBOX[t3]; t3 = SBOX[tmp];
+      } else if ((i & 7) === 4) {
+        t0 = SBOX[t0]; t1 = SBOX[t1]; t2 = SBOX[t2]; t3 = SBOX[t3];
+      }
+      const p = (i - 8) * 4, o = i * 4;
+      rk[o] = rk[p] ^ t0; rk[o + 1] = rk[p + 1] ^ t1; rk[o + 2] = rk[p + 2] ^ t2; rk[o + 3] = rk[p + 3] ^ t3;
+    }
+    return rk;
+  }
+  const xtime = (a) => ((a << 1) ^ (a & 0x80 ? 0x1b : 0)) & 0xff;
+  function aes256EncryptBlock(rk, inp) {
+    const s = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) s[i] = inp[i] ^ rk[i];
+    for (let r = 1; r <= 14; r++) {
+      // SubBytes + ShiftRows
+      const t0 = SBOX[s[0]],  t1 = SBOX[s[5]],  t2 = SBOX[s[10]], t3 = SBOX[s[15]];
+      const t4 = SBOX[s[4]],  t5 = SBOX[s[9]],  t6 = SBOX[s[14]], t7 = SBOX[s[3]];
+      const t8 = SBOX[s[8]],  t9 = SBOX[s[13]], t10 = SBOX[s[2]], t11 = SBOX[s[7]];
+      const t12 = SBOX[s[12]], t13 = SBOX[s[1]], t14 = SBOX[s[6]], t15 = SBOX[s[11]];
+      const ro = r * 16;
+      if (r < 14) {
+        const cols = [[t0,t1,t2,t3],[t4,t5,t6,t7],[t8,t9,t10,t11],[t12,t13,t14,t15]];
+        for (let c = 0; c < 4; c++) {
+          const [a0, a1, a2, a3] = cols[c];
+          const u = a0 ^ a1 ^ a2 ^ a3;
+          const b = c * 4;
+          s[b]     = a0 ^ u ^ xtime(a0 ^ a1) ^ rk[ro + b];
+          s[b + 1] = a1 ^ u ^ xtime(a1 ^ a2) ^ rk[ro + b + 1];
+          s[b + 2] = a2 ^ u ^ xtime(a2 ^ a3) ^ rk[ro + b + 2];
+          s[b + 3] = a3 ^ u ^ xtime(a3 ^ a0) ^ rk[ro + b + 3];
+        }
+      } else {
+        const arr = [t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11,t12,t13,t14,t15];
+        for (let i = 0; i < 16; i++) s[i] = arr[i] ^ rk[ro + i];
+      }
+    }
+    return s;
+  }
+  function gfMul(x, y) {
+    const z = new Uint8Array(16);
+    const v = new Uint8Array(y);
+    for (let i = 0; i < 16; i++) {
+      let xi = x[i];
+      for (let bit = 7; bit >= 0; bit--) {
+        if ((xi >>> bit) & 1) {
+          for (let j = 0; j < 16; j++) z[j] ^= v[j];
+        }
+        const lsb = v[15] & 1;
+        for (let j = 15; j > 0; j--) v[j] = (v[j] >>> 1) | ((v[j - 1] & 1) << 7);
+        v[0] = v[0] >>> 1;
+        if (lsb) v[0] ^= 0xe1;
+      }
+    }
+    return z;
+  }
+  function ghash(H, ct) {
+    let y = new Uint8Array(16);
+    for (let off = 0; off < ct.length; off += 16) {
+      const n = Math.min(16, ct.length - off);
+      for (let i = 0; i < n; i++) y[i] ^= ct[off + i];
+      y = gfMul(y, H);
+    }
+    const lenBlk = new Uint8Array(16);
+    const bitHi = Math.floor(ct.length / 0x20000000);
+    const bitLo = (ct.length << 3) >>> 0;
+    lenBlk[8] = (bitHi >>> 24) & 255; lenBlk[9] = (bitHi >>> 16) & 255;
+    lenBlk[10] = (bitHi >>> 8) & 255; lenBlk[11] = bitHi & 255;
+    lenBlk[12] = (bitLo >>> 24) & 255; lenBlk[13] = (bitLo >>> 16) & 255;
+    lenBlk[14] = (bitLo >>> 8) & 255; lenBlk[15] = bitLo & 255;
+    for (let i = 0; i < 16; i++) y[i] ^= lenBlk[i];
+    return gfMul(y, H);
+  }
+  function gctr(rk, j0, data) {
+    const out = new Uint8Array(data.length);
+    const ctr = new Uint8Array(j0);
+    for (let off = 0; off < data.length; off += 16) {
+      let c = ((ctr[12] << 24) | (ctr[13] << 16) | (ctr[14] << 8) | ctr[15]) >>> 0;
+      c = (c + 1) >>> 0;
+      ctr[12] = (c >>> 24) & 255; ctr[13] = (c >>> 16) & 255; ctr[14] = (c >>> 8) & 255; ctr[15] = c & 255;
+      const ks = aes256EncryptBlock(rk, ctr);
+      const n = Math.min(16, data.length - off);
+      for (let i = 0; i < n; i++) out[off + i] = data[off + i] ^ ks[i];
+    }
+    return out;
+  }
+  function aesGcmEncryptPure(rawKey, nonce, pt) {
+    const rk = aes256Expand(rawKey);
+    const H = aes256EncryptBlock(rk, new Uint8Array(16));
+    const j0 = new Uint8Array(16); j0.set(nonce, 0); j0[15] = 1;
+    const ct = gctr(rk, j0, pt);
+    const s = ghash(H, ct);
+    const e0 = aes256EncryptBlock(rk, j0);
+    const out = new Uint8Array(ct.length + 16);
+    out.set(ct, 0);
+    for (let i = 0; i < 16; i++) out[ct.length + i] = s[i] ^ e0[i];
+    return out;
+  }
+  function aesGcmDecryptPure(rawKey, nonce, ctAndTag) {
+    if (ctAndTag.length < 16) throw new Error("密文长度不足");
+    const ct = ctAndTag.subarray(0, ctAndTag.length - 16);
+    const tag = ctAndTag.subarray(ctAndTag.length - 16);
+    const rk = aes256Expand(rawKey);
+    const H = aes256EncryptBlock(rk, new Uint8Array(16));
+    const j0 = new Uint8Array(16); j0.set(nonce, 0); j0[15] = 1;
+    const s = ghash(H, ct);
+    const e0 = aes256EncryptBlock(rk, j0);
+    let diff = 0;
+    for (let i = 0; i < 16; i++) diff |= (s[i] ^ e0[i]) ^ tag[i];
+    if (diff !== 0) throw new Error("认证标签校验失败");
+    return gctr(rk, j0, ct);
+  }
+
+  const hasWebCrypto = () => typeof crypto !== "undefined" && !!crypto.subtle;
+
+  async function deriveKey(passphrase, username) {
+    const passBytes = TE.encode(passphrase);
+    const saltBytes = TE.encode("heng-clipboard-e2ee-v1:" + username);
+    if (hasWebCrypto()) {
+      const baseKey = await crypto.subtle.importKey("raw", passBytes, "PBKDF2", false, ["deriveBits"]);
+      const bits = await crypto.subtle.deriveBits(
+        { name: "PBKDF2", salt: saltBytes, iterations: PBKDF2_ITERS, hash: "SHA-256" },
+        baseKey,
+        256
+      );
+      const raw = new Uint8Array(bits);
+      const aesKey = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+      const hmacKey = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      return { mode: "webcrypto", raw, aesKey, hmacKey };
+    }
+    const raw = pbkdf2Sha256Pure(passBytes, saltBytes, PBKDF2_ITERS);
+    return { mode: "purejs", raw };
+  }
+
+  async function encrypt(keyObj, text) {
+    const pt = TE.encode(text);
+    const nonce = randomNonce();
+    let ctTag, hashBytes;
+    if (keyObj.mode === "webcrypto") {
+      const enc = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, keyObj.aesKey, pt);
+      ctTag = new Uint8Array(enc);
+      hashBytes = new Uint8Array(await crypto.subtle.sign("HMAC", keyObj.hmacKey, pt));
+    } else {
+      ctTag = aesGcmEncryptPure(keyObj.raw, nonce, pt);
+      hashBytes = hmacSha256(keyObj.raw, pt);
+    }
+    const combined = new Uint8Array(12 + ctTag.length);
+    combined.set(nonce, 0);
+    combined.set(ctTag, 12);
+    return {
+      content: PREFIX + bytesToB64(combined),
+      content_hash: bytesToHex(hashBytes),
+    };
+  }
+
+  async function decrypt(keyObj, wireContent) {
+    if (typeof wireContent !== "string" || !wireContent.startsWith(PREFIX)) {
+      throw new Error("非 E2EE v1 密文格式");
+    }
+    const raw = b64ToBytes(wireContent.slice(PREFIX.length));
+    if (raw.length < 28) throw new Error("密文过短");
+    const nonce = raw.subarray(0, 12);
+    const ctTag = raw.subarray(12);
+    let pt;
+    if (keyObj.mode === "webcrypto") {
+      pt = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, keyObj.aesKey, ctTag));
+    } else {
+      pt = aesGcmDecryptPure(keyObj.raw, nonce, ctTag);
+    }
+    return TD.decode(pt);
+  }
+
+  return { deriveKey, encrypt, decrypt, hasWebCrypto, _pure: { pbkdf2Sha256Pure, aesGcmEncryptPure, aesGcmDecryptPure, hmacSha256 } };
+})();
+
+// ---------- 全局状态 ----------
+let TOKEN = null;
+let CURRENT_USER = "";
+let ACTIVE_TAB = "devices";
+let DEVICE_FILTER = "all";
+let CACHED_DEVICES = [];
+let CACHED_USERS = [];
+
+let CLIP_KEY = null;
+let CLIP_ITEMS = [];
+let CLIP_LATEST_ID = 0;
+let CLIP_FILTER = "all";
+let CLIP_MASKED = false;
+let CLIP_POLL_CTRL = null;
+
 const $ = (id) => document.getElementById(id);
-// 令牌是不透明随机串（服务端 `token` 表），本身不带过期时间：是否有效只能
-// 问服务端，`boot()` 拉一次 stats 就用它的 401 兜住。改密会删掉该账号全部
-// 令牌，旧令牌下一次请求即 401。
 const TOKEN_KEY = "heng-admin-token";
+const THEME_KEY = "heng-admin-theme";
+const CLIP_PASS_LOCAL_KEY = "heng-clip-pass-local";
+const CLIP_PASS_SESSION_KEY = "heng-clip-pass-session";
+
 const tokenSave = (t) => { try { localStorage.setItem(TOKEN_KEY, t); } catch {} };
 const tokenClear = () => { try { localStorage.removeItem(TOKEN_KEY); } catch {} };
-const tokenLoad = () => {
-  try { return localStorage.getItem(TOKEN_KEY) || null; } catch { return null; }
-};
-// `/admin#t=<令牌>`：设置页「打开管理后台」用系统浏览器打开时就带这个。
-// 读到先落 localStorage，再从地址栏和历史记录里抹掉（令牌不该留在那两处）。
+const tokenLoad = () => { try { return localStorage.getItem(TOKEN_KEY) || null; } catch { return null; } };
+
+function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch {}
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  applyTheme(saved === "dark" || saved === "light" ? saved : (prefersDark ? "dark" : "light"));
+}
+function applyTheme(mode) {
+  document.documentElement.setAttribute("data-theme", mode);
+  try { localStorage.setItem(THEME_KEY, mode); } catch {}
+  const icon = mode === "dark" ? ICON_SUN : ICON_MOON;
+  document.querySelectorAll(".theme-icon-slot").forEach((el) => { el.innerHTML = icon; });
+}
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  applyTheme(cur === "dark" ? "light" : "dark");
+}
+
+function hydrateStaticSlots() {
+  document.querySelectorAll(".brand-logo-slot").forEach((el, idx) => { el.innerHTML = makeBrandLogoSvg(idx); });
+  document.querySelectorAll(".eye-btn[data-eye]").forEach((btn) => {
+    btn.innerHTML = ICON_EYE;
+    btn.addEventListener("click", () => {
+      const inp = $(btn.dataset.eye);
+      if (!inp) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.innerHTML = show ? ICON_EYE_OFF : ICON_EYE;
+    });
+  });
+  const originEl = $("server-origin");
+  if (originEl) originEl.textContent = location.origin;
+}
+
+// `/admin#t=<token>`：设置页「打开管理后台」携带令牌免密进入，读完立即从 URL 抹掉
 function takeTokenFromHash() {
   const m = /^#t=([0-9a-f]{32,})$/.exec(location.hash || "");
   if (!m) return null;
   history.replaceState(null, "", location.pathname + location.search);
   return m[1];
 }
+
 const api = async (path, opts = {}) => {
   const res = await fetch(path, {
     ...opts,
@@ -697,73 +2232,73 @@ const api = async (path, opts = {}) => {
   const body = await res.json().catch(() => ({}));
   if (res.status === 409 && body.code === "not_initialized") { boot(); throw new Error(""); }
   if (res.status === 401) { tokenClear(); boot(); throw new Error("会话已过期，请重新登录"); }
-  // 令牌有效但不是管理员：清掉它，回登录卡片说清楚原因，别让人对着主界面干等
   if (res.status === 403 && body.code === "not_admin") {
     tokenClear(); boot(); throw new Error(body.error || "该账号不是管理员");
   }
   if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
   return body;
 };
+
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const fmtTime = (t) => t ? new Date(t * 1000).toLocaleString() : "—";
-const fmtSize = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB"
-  : n >= 1024 ? (n / 1024).toFixed(1) + " KB" : n + " B";
-const inlineSvg = (svg) =>
-  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">${svg}</svg>`;
 
-// ---------- 空态（4 套内联 SVG） ----------
-const emptyStates = {
-  devices: {
-    title: "还没有设备绑定",
-    body: "客户端在 IME 设置里启用同步并完成首次登录后，会在这里出现。",
-    icon: inlineSvg(`
-      <rect x="3" y="6" width="18" height="12" rx="2"/>
-      <path d="M8 12h.01M12 12h.01M16 12h.01"/>
-      <path d="M3 18v2M21 18v2"/>
-    `),
-  },
-  users: {
-    title: "还没有用户",
-    body: "通过上方「新增用户」卡片创建第一个客户端账号。",
-    icon: inlineSvg(`
-      <circle cx="9" cy="8" r="3"/>
-      <path d="M3 20c0-3 3-5 6-5s6 2 6 5"/>
-      <circle cx="17" cy="6" r="2.5"/>
-      <path d="M14.5 13c2-1 4.5-.5 5.5 1.5"/>
-    `),
-  },
-  records: {
-    title: "暂无同步记录",
-    body: "客户端完成首次同步后，会出现在这里。",
-    icon: inlineSvg(`
-      <circle cx="12" cy="12" r="9"/>
-      <path d="M12 7v5l3 2"/>
-    `),
-  },
-  pwd: {
-    title: "改密从这里开始",
-    body: "填入当前密码与新密码，点击「修改」即可。所有已签发的会话会立即失效。",
-    icon: inlineSvg(`
-      <rect x="5" y="11" width="14" height="9" rx="2"/>
-      <path d="M8 11V7a4 4 0 1 1 8 0v4"/>
-      <circle cx="12" cy="15.5" r="1.2" fill="currentColor"/>
-    `),
-  },
+const fmtTime = (t) => t ? new Date(t * 1000).toLocaleString("zh-CN", { hour12: false }) : "从未";
+
+function fmtRelative(t) {
+  if (!t) return "从未";
+  const diff = Math.floor(Date.now() / 1000) - t;
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+  if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+  if (diff < 86400 * 30) return Math.floor(diff / 86400) + " 天前";
+  return new Date(t * 1000).toLocaleDateString("zh-CN");
+}
+
+const isOnlineRecently = (d) => !d.revoked_at && d.last_seen_at && (Math.floor(Date.now() / 1000) - d.last_seen_at) <= 300;
+
+const fmtSize = (n) => {
+  const v = Number(n) || 0;
+  if (v >= 1048576) return (v / 1048576).toFixed(2) + " MB";
+  if (v >= 1024) return (v / 1024).toFixed(1) + " KB";
+  return v + " B";
 };
-const renderEmpty = (kind) => {
-  const e = emptyStates[kind];
-  return `<div class="empty-state">${e.icon}<h3>${esc(e.title)}</h3><p>${esc(e.body)}</p></div>`;
-};
+
+function copyText(text, label = "已复制") {
+  if (!text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(label, "success")).catch(() => fallbackCopy(text, label));
+  } else {
+    fallbackCopy(text, label);
+  }
+}
+function fallbackCopy(text, label) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); toast(label, "success"); } catch { toast("复制失败，请手动复制", "warn"); }
+  ta.remove();
+}
+
+// ---------- 空态 ----------
+function renderEmpty(title, body, svgInner) {
+  return `<div class="empty-state">
+    <div class="empty-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${svgInner}</svg></div>
+    <h3>${esc(title)}</h3>
+    <p>${esc(body)}</p>
+  </div>`;
+}
 
 // ---------- Toast ----------
 const toast = (msg, kind = "info", ms) => {
   const root = $("toast-root");
   const el = document.createElement("div");
   el.className = "toast " + kind;
-  el.innerHTML = `<div class="toast-msg">${esc(msg)}</div>`;
+  el.innerHTML = `<span class="toast-dot"></span><span>${esc(msg)}</span>`;
   root.appendChild(el);
-  const timeout = ms ?? (kind === "error" ? 6000 : 4000);
+  const timeout = ms ?? (kind === "error" ? 5500 : 3500);
   const t = setTimeout(() => {
     el.classList.add("fade-out");
     setTimeout(() => el.remove(), 200);
@@ -771,7 +2306,7 @@ const toast = (msg, kind = "info", ms) => {
   el.addEventListener("click", () => { clearTimeout(t); el.remove(); });
 };
 
-// ---------- Modal ----------
+// ---------- Modal（修复遮罩点击关闭与焦点恢复） ----------
 let modalLastFocus = null;
 const modal = {
   open({ title, body, actions = [] }) {
@@ -782,18 +2317,20 @@ const modal = {
     acts.innerHTML = "";
     actions.forEach((a) => {
       const btn = document.createElement("button");
-      btn.className = a.kind === "primary" ? "primary" : a.kind === "danger" ? "act danger" : "act";
+      btn.className = a.kind === "primary" ? "btn btn-primary" : a.kind === "danger" ? "btn btn-danger" : "btn";
       btn.textContent = a.label;
-      btn.addEventListener("click", () => {
-        if (a.onClick) a.onClick();
+      btn.addEventListener("click", async () => {
+        if (a.onClick) {
+          const keepOpen = (await a.onClick()) === false;
+          if (keepOpen) return;
+        }
         if (a.close !== false) modal.close();
       });
       acts.appendChild(btn);
     });
     $("modal-root").hidden = false;
-    // 焦点落到第一个 input
     setTimeout(() => {
-      const first = $("modal-body").querySelector("input,textarea,button");
+      const first = $("modal-body").querySelector("input,textarea");
       if (first) first.focus();
     }, 0);
   },
@@ -802,53 +2339,65 @@ const modal = {
     if (modalLastFocus && modalLastFocus.focus) modalLastFocus.focus();
   },
 };
+$("modal-root").addEventListener("click", (e) => {
+  if (e.target.closest("[data-modal-close]")) modal.close();
+});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("modal-root").hidden) modal.close();
 });
 
-// ---------- 顶栏状态聚合 ----------
+// ---------- 实时统计轮询 ----------
 async function loadStats() {
   try {
     const s = await api("/api/admin/stats");
-    const live = s.online_devices > 0;
-    const el = $("status");
-    el.classList.toggle("live", live);
-    $("status-text").innerHTML =
-      `<b>${s.total_devices}</b> 设备 · <b>${s.online_devices}</b> 在线` +
-      ` · 24h 活跃 <b>${s.active_24h}</b> · 累计 ${esc(fmtSize(s.total_size_bytes))}`;
-  } catch { /* 静默：不影响主流程 */ }
+    $("kpi-total").textContent = s.total_devices;
+    $("kpi-online").textContent = s.online_devices;
+    $("kpi-active").textContent = s.active_24h;
+    $("kpi-size").textContent = fmtSize(s.total_size_bytes);
+    $("nav-cnt-devices").textContent = s.total_devices;
+    if (typeof s.clipboard_count === "number") $("nav-cnt-clip").textContent = s.clipboard_count;
+    const pill = $("live-pill");
+    pill.classList.toggle("live", true);
+    $("live-text").textContent = s.online_devices > 0
+      ? `服务在线 · ${s.online_devices} 台活跃`
+      : "服务运行中 · 刚刚刷新";
+    if (s.user) setAdminUser(s.user);
+  } catch { /* 静默：401/403 已在 api() 处理 */ }
+}
+function setAdminUser(name) {
+  CURRENT_USER = name || "admin";
+  $("who").textContent = CURRENT_USER;
+  $("who-avatar").textContent = CURRENT_USER.slice(0, 1).toUpperCase();
 }
 let statsTimer = null;
 const startStatsPolling = () => { stopStatsPolling(); loadStats(); statsTimer = setInterval(loadStats, 30000); };
 const stopStatsPolling = () => { if (statsTimer) { clearInterval(statsTimer); statsTimer = null; } };
 
-// ---------- 入口 / 认证 ----------
+// ---------- 启动与认证 ----------
 async function boot() {
   TOKEN = null;
   stopStatsPolling();
   $("app").hidden = true;
-  // 地址栏带来的令牌优先（设置页「打开管理后台」），先落盘再从 URL 抹掉
   const fromHash = takeTokenFromHash();
   if (fromHash) tokenSave(fromHash);
   let initialized = false;
   try {
     const res = await fetch("/api/admin/init-status");
     initialized = (await res.json()).initialized;
-  } catch { /* 网络异常按未初始化处理 */ }
+  } catch { /* 网络异常按未初始化兜底 */ }
   $("init").hidden = initialized;
   $("login").hidden = !initialized;
-  // 库是空的：只显示创建卡片，别拿任何旧令牌去试
   if (!initialized) return;
   const saved = tokenLoad();
   if (!saved) return;
   TOKEN = saved;
-  // 轻量验证：拉一次 stats，401 / 403 时 api() 已自动 tokenClear + boot（重入安全）
   try {
     const st = await api("/api/admin/stats");
     $("login").hidden = true;
     $("app").hidden = false;
-    $("who").textContent = st.user || "";
+    setAdminUser(st.user);
     startStatsPolling();
+    preloadUserCount();
     showTab("devices");
   } catch (e) {
     if (e.message) $("lmsg").textContent = e.message;
@@ -856,13 +2405,14 @@ async function boot() {
 }
 
 async function doInit() {
-  $("imsg").className = "msg err"; $("imsg").textContent = "";
+  const msg = $("imsg");
+  msg.className = "alert err"; msg.textContent = "";
   const user = $("iu").value.trim();
   const pass = $("ih").value;
-  if (pass !== $("ih2").value) {
-    $("imsg").textContent = "两次输入的口令不一样";
-    return;
-  }
+  if (!user) { msg.textContent = "请输入管理员用户名"; return; }
+  if (pass.length < 8) { msg.textContent = "密码至少需要 8 位"; return; }
+  if (pass !== $("ih2").value) { msg.textContent = "两次输入的密码不一致"; return; }
+  $("btn-init").disabled = true;
   try {
     const res = await fetch("/api/admin/init", {
       method: "POST",
@@ -871,52 +2421,101 @@ async function doInit() {
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
-    $("imsg").className = "msg ok";
-    $("imsg").textContent = "已创建，正在登录…";
-    $("init").hidden = true; $("login").hidden = false;
-    $("lu").value = user; $("lp").value = pass;
+    msg.className = "alert ok";
+    msg.textContent = "管理员已创建，正在登录…";
+    $("init").hidden = true;
+    $("login").hidden = false;
+    $("lu").value = user;
+    $("lp").value = pass;
     await doLogin();
-  } catch (e) { $("imsg").textContent = e.message; }
+  } catch (e) {
+    msg.textContent = e.message;
+  } finally {
+    $("btn-init").disabled = false;
+  }
 }
 
 async function doLogin() {
-  $("lmsg").textContent = "";
+  const msg = $("lmsg");
+  msg.textContent = "";
+  const user = $("lu").value.trim();
+  const pass = $("lp").value;
+  if (!user || !pass) { msg.textContent = "请输入用户名和密码"; return; }
+  $("btn-login").disabled = true;
   try {
     const res = await fetch("/api/admin/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user: $("lu").value.trim(), pass: $("lp").value }),
+      body: JSON.stringify({ user, pass }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok || body.error) throw new Error(body.error || "登录失败");
     TOKEN = body.token;
     tokenSave(TOKEN);
     $("lp").value = "";
-    $("login").hidden = true; $("app").hidden = false;
-    $("who").textContent = body.username || "";
+    $("login").hidden = true;
+    $("app").hidden = false;
+    setAdminUser(body.username);
     startStatsPolling();
+    preloadUserCount();
     showTab("devices");
-  } catch (e) { $("lmsg").textContent = e.message; }
+  } catch (e) {
+    msg.textContent = e.message;
+  } finally {
+    $("btn-login").disabled = false;
+  }
 }
 
 function logout() {
-  TOKEN = null; tokenClear(); $("lp").value = ""; $("app").hidden = true; boot();
+  TOKEN = null;
+  CURRENT_USER = "";
+  CLIP_KEY = null;
+  CLIP_ITEMS = [];
+  CLIP_LATEST_ID = 0;
+  stopClipPolling();
+  try { sessionStorage.removeItem(CLIP_PASS_SESSION_KEY); } catch {}
+  tokenClear();
+  $("lp").value = "";
+  $("app").hidden = true;
+  boot();
 }
 
-// ---------- 标签切换 ----------
+function preloadUserCount() {
+  api("/api/admin/users").then((r) => {
+    CACHED_USERS = r.users || [];
+    $("nav-cnt-users").textContent = CACHED_USERS.length;
+  }).catch(() => {});
+}
+
+// ---------- 导航切换 ----------
 function showTab(name) {
-  for (const t of ["devices", "users", "records", "pwd"]) {
+  ACTIVE_TAB = name;
+  for (const t of ["devices", "clip", "users", "records", "pwd"]) {
     $("pane-" + t).hidden = t !== name;
-    $("tab-" + t).classList.toggle("on", t === name);
   }
-  if (name === "devices") loadDevices();
-  if (name === "users") loadUsers();
-  if (name === "records") loadRecords();
+  document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
+    btn.classList.toggle("on", btn.dataset.tab === name);
+  });
+  if (name !== "clip") stopClipPolling();
+  if (name === "devices") loadDevices(true);
+  if (name === "clip") enterClipTab();
+  if (name === "users") loadUsers(true);
+  if (name === "records") loadRecords(true);
 }
 
-// ---------- 分页 ----------
-const PAGE_SIZE = 10;
+function refreshCurrent() {
+  loadStats();
+  if (ACTIVE_TAB === "devices") loadDevices(false);
+  else if (ACTIVE_TAB === "clip") loadClipboard(false);
+  else if (ACTIVE_TAB === "users") loadUsers(false);
+  else if (ACTIVE_TAB === "records") loadRecords(false);
+  toast("已刷新数据", "info", 1800);
+}
+
+// ---------- 分页（彻底修复翻页被重置回第 1 页的 bug） ----------
+const PAGE_SIZE = 12;
 const currentPage = { devices: 0, users: 0, records: 0 };
+
 function paginate(rows, key) {
   const total = rows.length;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -927,297 +2526,864 @@ function paginate(rows, key) {
     page, pages, total,
   };
 }
-function renderPager(p, key, onChange) {
-  if (p.total === 0) return "";
-  const pageButtons = [];
-  // 简版：当前 ±2，最多 5 个页码按钮；超出范围补「...」
+
+function renderPagerInto(containerId, p, key, onPageChange) {
+  const host = $(containerId);
+  if (p.total <= PAGE_SIZE) { host.innerHTML = ""; return; }
   const show = new Set([0, p.pages - 1, p.page - 2, p.page - 1, p.page, p.page + 1, p.page + 2]);
   const visible = [...show].filter((x) => x >= 0 && x < p.pages).sort((a, b) => a - b);
   let last = -1;
+  const btns = [];
   for (const n of visible) {
-    if (n - last > 1) pageButtons.push(`<span class="muted" style="padding:0 4px">…</span>`);
-    pageButtons.push(`<button class="${n === p.page ? "on" : ""}" data-go="${n}">${n + 1}</button>`);
+    if (n - last > 1) btns.push(`<span style="padding:0 4px">…</span>`);
+    btns.push(`<button class="${n === p.page ? "on" : ""}" data-go="${n}">${n + 1}</button>`);
     last = n;
   }
-  return `
+  host.innerHTML = `
     <div class="pager">
-      <span class="muted">共 ${p.total} 条</span>
-      <button data-go="${p.page - 1}" ${p.page === 0 ? "disabled" : ""}>‹ 上一页</button>
-      <span class="pager-pages">${pageButtons.join("")}</span>
-      <button data-go="${p.page + 1}" ${p.page >= p.pages - 1 ? "disabled" : ""}>下一页 ›</button>
-    </div>
-  `;
-}
-function bindPager(el, key, onChange) {
-  const pager = el.querySelector(".pager");
-  if (!pager) return;
-  pager.addEventListener("click", (e) => {
-    const t = e.target.closest("button[data-go]");
-    if (!t || t.disabled) return;
-    const n = parseInt(t.dataset.go, 10);
+      <span>共 <b>${p.total}</b> 条 · 第 ${p.page + 1} / ${p.pages} 页</span>
+      <div class="pager-ctrl">
+        <button data-go="${p.page - 1}" ${p.page === 0 ? "disabled" : ""}>上一页</button>
+        ${btns.join("")}
+        <button data-go="${p.page + 1}" ${p.page >= p.pages - 1 ? "disabled" : ""}>下一页</button>
+      </div>
+    </div>`;
+  host.querySelector(".pager").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-go]");
+    if (!b || b.disabled) return;
+    const n = parseInt(b.dataset.go, 10);
     if (!Number.isFinite(n) || n === currentPage[key]) return;
     currentPage[key] = n;
-    onChange();
+    onPageChange();
   });
 }
 
-// ---------- 设备 ----------
-async function loadDevices() {
-  const body = $("dev-body");
-  body.innerHTML = '<div class="empty">加载中…</div>';
+// ---------- 设备管理 ----------
+function setDeviceFilter(f) {
+  DEVICE_FILTER = f;
+  $("dev-status-filter").querySelectorAll("button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.filter === f);
+  });
+  onDeviceFilterChange();
+}
+function onDeviceFilterChange() {
   currentPage.devices = 0;
+  renderDevicesView();
+}
+
+async function loadDevices(resetPage = false) {
+  if (resetPage) currentPage.devices = 0;
+  const body = $("dev-body");
+  if (!CACHED_DEVICES.length) body.innerHTML = '<div class="loading-state">正在加载设备列表…</div>';
   try {
     const { devices } = await api("/api/admin/devices");
-    if (!devices.length) { body.innerHTML = renderEmpty("devices"); return; }
-    const p = paginate(devices, "devices");
-    body.innerHTML = `<div class="grid-cards">` + p.slice.map((d) => `
-      <div class="cell-card">
-        <div class="cell-head">
-          <span class="cell-title">${esc(d.display_name)}</span>
-          <span class="tag">${esc(d.platform)}</span>
-          ${d.revoked_at ? '<span class="tag warn">已断开</span>' : ""}
-        </div>
-        <div class="cell-sub">${esc(d.account)} · <code>${esc(d.installation_id)}</code></div>
-        <div class="cell-meta">
-          <span class="k">最近在线</span><span class="v">${esc(fmtTime(d.last_seen_at))}</span>
-          <span class="k">最近同步</span><span class="v">${esc(fmtTime(d.last_sync_at))}</span>
-          <span class="k">快照</span><span class="v">${d.file_count}</span>
-          <span class="k">占用</span><span class="v">${esc(fmtSize(d.total_size))}</span>
-          ${d.revoked_at ? `<span class="k">断开于</span><span class="v">${esc(fmtTime(d.revoked_at))}</span>` : ""}
-        </div>
-        <div class="cell-acts">
-          ${d.revoked_at
-            ? `<span class="muted" style="font-size:12px">在该设备上重新登录即可恢复</span>
-               <button class="act" data-purge="${esc(d.installation_id)}">移除记录</button>`
-            : `<button class="act" data-revoke="${esc(d.installation_id)}">断开</button>
-               <button class="act danger" data-wipe="${esc(d.installation_id)}">删除数据</button>`}
-        </div>
-      </div>`).join("") + `</div>` + renderPager(p, "devices");
-    bindPager(body, "devices", loadDevices);
-    body.addEventListener("click", onDevicesClick);
+    CACHED_DEVICES = devices || [];
+    $("nav-cnt-devices").textContent = CACHED_DEVICES.length;
+    renderDevicesView();
   } catch (e) {
-    if (e.message) body.innerHTML = renderEmpty("devices"); // 失败也按空态呈现，避免错乱
-    toast("加载设备失败：" + e.message, "error");
+    if (e.message) toast("加载设备失败：" + e.message, "error");
+    body.innerHTML = renderEmpty("加载设备失败", e.message || "请检查网络后重试", `<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>`);
+    $("dev-pager").innerHTML = "";
   }
 }
-const onDevicesClick = (e) => {
+
+function renderDevicesView() {
+  const body = $("dev-body");
+  const q = ($("dev-search")?.value || "").trim().toLowerCase();
+  const filtered = CACHED_DEVICES.filter((d) => {
+    if (DEVICE_FILTER === "active" && d.revoked_at) return false;
+    if (DEVICE_FILTER === "revoked" && !d.revoked_at) return false;
+    if (!q) return true;
+    return (d.display_name || "").toLowerCase().includes(q)
+      || (d.account || "").toLowerCase().includes(q)
+      || (d.installation_id || "").toLowerCase().includes(q)
+      || (d.platform || "").toLowerCase().includes(q);
+  });
+
+  if (!CACHED_DEVICES.length) {
+    body.innerHTML = renderEmpty(
+      "还没有绑定任何设备",
+      "在 macOS / Windows / Android / iOS 端衡输入法的「云词库同步」登录本服务后，设备会自动出现在这里。",
+      `<rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/>`
+    );
+    $("dev-pager").innerHTML = "";
+    return;
+  }
+  if (!filtered.length) {
+    body.innerHTML = renderEmpty(
+      "没有匹配的设备",
+      "尝试清空搜索关键词或切换筛选状态。",
+      `<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>`
+    );
+    $("dev-pager").innerHTML = "";
+    return;
+  }
+
+  const p = paginate(filtered, "devices");
+  body.innerHTML = `<div class="dev-grid">` + p.slice.map((d) => {
+    const online = isOnlineRecently(d);
+    const statusBadge = d.revoked_at
+      ? `<span class="badge badge-revoked"><span class="b-dot"></span>已断开</span>`
+      : online
+        ? `<span class="badge badge-online"><span class="b-dot"></span>在线</span>`
+        : `<span class="badge badge-normal">正常</span>`;
+    return `
+      <article class="dev-card ${d.revoked_at ? "revoked" : ""}">
+        <div class="dev-top">
+          <div class="plat-badge" title="${esc(d.platform)}">${platformIcon(d.platform)}</div>
+          <div class="dev-info">
+            <div class="dev-name-row">
+              <span class="dev-name" title="${esc(d.display_name)}">${esc(d.display_name)}</span>
+              ${statusBadge}
+              <span class="badge badge-neutral">${esc(d.platform || "unknown")}</span>
+            </div>
+            <div class="dev-sub">
+              <span>${esc(d.account)}</span>
+              <span class="id-chip" data-copy="${esc(d.installation_id)}" title="点击复制设备 ID：${esc(d.installation_id)}">${esc(d.installation_id)}</span>
+            </div>
+          </div>
+        </div>
+        <div class="dev-stats">
+          <div class="stat-kv">
+            <span class="k">最近在线</span>
+            <span class="v" title="${esc(fmtTime(d.last_seen_at))}">${esc(fmtRelative(d.last_seen_at))}</span>
+          </div>
+          <div class="stat-kv">
+            <span class="k">最近同步</span>
+            <span class="v" title="${esc(fmtTime(d.last_sync_at))}">${esc(fmtRelative(d.last_sync_at))}</span>
+          </div>
+          <div class="stat-kv">
+            <span class="k">词库快照</span>
+            <span class="v">${d.file_count} 份</span>
+          </div>
+          <div class="stat-kv">
+            <span class="k">${d.revoked_at ? "断开时间" : "占用空间"}</span>
+            <span class="v" title="${d.revoked_at ? esc(fmtTime(d.revoked_at)) : ""}">${d.revoked_at ? esc(fmtRelative(d.revoked_at)) : esc(fmtSize(d.total_size))}</span>
+          </div>
+        </div>
+        <div class="dev-foot">
+          ${d.revoked_at
+            ? `<span class="tip">客户端重登即可恢复</span>
+               <button class="btn btn-sm" data-purge="${esc(d.installation_id)}">移除记录</button>`
+            : `<button class="btn btn-sm" data-revoke="${esc(d.installation_id)}">断开连接</button>
+               <button class="btn btn-sm btn-danger" data-wipe="${esc(d.installation_id)}">删除数据</button>`}
+        </div>
+      </article>`;
+  }).join("") + `</div>`;
+
+  renderPagerInto("dev-pager", p, "devices", renderDevicesView);
+}
+
+// 统一事件委托（只绑定一次）
+$("dev-body").addEventListener("click", (e) => {
+  const cp = e.target.closest("[data-copy]");
+  if (cp) return copyText(cp.dataset.copy, "已复制设备 ID");
   const rev = e.target.closest("button[data-revoke]");
   if (rev) return openRevokeModal(rev.dataset.revoke);
   const wipe = e.target.closest("button[data-wipe]");
   if (wipe) return openWipeModal(wipe.dataset.wipe);
   const purge = e.target.closest("button[data-purge]");
   if (purge) return openPurgeModal(purge.dataset.purge);
-};
+});
 
-// 断开 = 踢下线但保留槽位：那台设备下次同步会收到 403，输入法随即清掉令牌
-// 回到未登录；在设备上重新登录同一账号即恢复绑定。与「删除数据」的区别在弹窗里写清楚。
 function openRevokeModal(id) {
   modal.open({
-    title: "断开设备",
-    body: `<p>断开 <code>${esc(id)}</code>？</p>
-           <p class="muted">该设备下一次同步（最多 30 分钟内，或它下次打字时）会退出登录并停止自动同步，
-           词库快照仍保留。要立刻生效，可在那台设备的设置页点「立即同步」。</p>
-           <p class="muted">恢复方式：在那台设备上重新登录同一账号 —— 断开不会自动解除。</p>`,
+    title: "断开设备连接",
+    body: `<p>确定断开设备 <code>${esc(id)}</code>？</p>
+           <p>该设备下次同步时会收到断开通知并自动退出登录，<b>云端词库快照仍会保留</b>。如需恢复，只需在该设备上重新输入账号密码登录。</p>`,
     actions: [
       { label: "取消" },
-      { label: "断开", kind: "danger", onClick: async () => {
+      { label: "确认断开", kind: "danger", onClick: async () => {
         try {
           await api("/api/admin/devices/" + encodeURIComponent(id) + "/revoke", { method: "POST" });
-          toast("已断开 " + id, "success");
-          loadDevices();
+          toast("已断开设备 " + id, "success");
+          loadDevices(false); loadStats();
         } catch (err) { toast("断开失败：" + err.message, "error"); }
       }},
     ],
   });
 }
 
-// 删除数据 = 断开 + 抹掉快照，设备记录留成墓碑 —— 记录一起删的话，那台设备
-// 下一轮同步就会作为新设备重新注册（等于又绑回来了）。
 function openWipeModal(id) {
   modal.open({
-    title: "删除该设备的数据",
-    body: `<p>删除 <code>${esc(id)}</code> 的全部词库快照？</p>
-           <p class="muted">同时断开这台设备：它下次同步会退出登录并停止自动同步。
-           设备记录会保留为「已断开」，要恢复仍是在那台设备上重新登录。</p>`,
+    title: "删除设备快照并断开",
+    body: `<p>确定删除 <code>${esc(id)}</code> 的全部云端词库快照？</p>
+           <p>同时会断开该设备连接，记录保留为「已断开」状态，防止客户端下轮同步自动重绑。</p>`,
     actions: [
       { label: "取消" },
-      { label: "删除", kind: "danger", onClick: async () => {
+      { label: "确认删除", kind: "danger", onClick: async () => {
         try {
           await api("/api/admin/devices/" + encodeURIComponent(id), { method: "DELETE" });
-          toast("已删除 " + id + " 的快照并断开", "success");
-          loadDevices(); loadStats();
+          toast("已清除 " + id + " 的快照并断开", "success");
+          loadDevices(false); loadStats();
         } catch (err) { toast("删除失败：" + err.message, "error"); }
       }},
     ],
   });
 }
 
-// 移除记录：连墓碑行一起删。删完之后那台设备若再同步会作为新设备重新注册，
-// 所以只用于确认不会再上线的旧记录。
 function openPurgeModal(id) {
   modal.open({
-    title: "移除设备记录",
-    body: `<p>把 <code>${esc(id)}</code> 从设备列表里彻底移除？</p>
-           <p class="muted">移除后这台设备不再受「已断开」限制：它下次同步会作为新设备重新注册，
-           重新出现在列表里。</p>`,
+    title: "彻底移除设备记录",
+    body: `<p>确定将 <code>${esc(id)}</code> 从设备列表彻底移除？</p>
+           <p>移除后不再受「已断开」拦截限制；若该旧设备日后再次同步，将作为新设备重新注册。</p>`,
     actions: [
       { label: "取消" },
-      { label: "移除", kind: "danger", onClick: async () => {
+      { label: "确认移除", kind: "danger", onClick: async () => {
         try {
           await api("/api/admin/devices/" + encodeURIComponent(id) + "?purge=1", { method: "DELETE" });
           toast("已移除记录 " + id, "success");
-          loadDevices(); loadStats();
+          loadDevices(false); loadStats();
         } catch (err) { toast("移除失败：" + err.message, "error"); }
       }},
     ],
   });
-};
+}
 
-// ---------- 用户 ----------
-async function loadUsers() {
+// ---------- 用户账号 ----------
+async function loadUsers(resetPage = false) {
+  if (resetPage) currentPage.users = 0;
   const body = $("usr-body");
-  body.innerHTML = '<div class="empty">加载中…</div>';
-  currentPage.users = 0;
+  if (!CACHED_USERS.length) body.innerHTML = '<div class="loading-state">正在加载用户列表…</div>';
   try {
     const { users } = await api("/api/admin/users");
-    if (!users.length) { body.innerHTML = renderEmpty("users"); return; }
-    const p = paginate(users, "users");
-    // 管理员与普通账号同表：管理员那行打标记，并收起改密/删除按钮 ——
-    // 口令只能在本页「改密码」里凭旧口令改，账号删了就再没有后台
-    body.innerHTML = `<div class="grid-cards">` + p.slice.map((u) => `
-      <div class="cell-card">
-        <div class="cell-head">
-          <span class="cell-title">${esc(u.username)}</span>
-          ${u.is_admin ? '<span class="tag">管理员</span>' : ""}
-          <span class="tag">${u.device_count} 台设备</span>
-        </div>
-        <div class="cell-meta">
-          <span class="k">创建时间</span><span class="v">${esc(fmtTime(u.created_at))}</span>
-        </div>
-        <div class="cell-acts">
-          ${u.is_admin ? '<span class="muted" style="font-size:12px">口令请在「改密码」页修改</span>'
-            : `<button class="act" data-chpass="${esc(u.username)}">改密码</button>
-          <button class="act danger" data-deluser="${esc(u.username)}">删除</button>`}
-        </div>
-      </div>`).join("") + `</div>` + renderPager(p, "users");
-    bindPager(body, "users", loadUsers);
-    body.addEventListener("click", onUsersClick);
+    CACHED_USERS = users || [];
+    $("nav-cnt-users").textContent = CACHED_USERS.length;
+    renderUsersView(false);
   } catch (e) {
-    body.innerHTML = renderEmpty("users");
-    toast("加载用户失败：" + e.message, "error");
+    if (e.message) toast("加载用户失败：" + e.message, "error");
+    body.innerHTML = renderEmpty("加载用户失败", e.message || "请稍后重试", `<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>`);
+    $("usr-pager").innerHTML = "";
   }
 }
-const onUsersClick = (e) => {
+
+function renderUsersView(resetPage = false) {
+  if (resetPage) currentPage.users = 0;
+  const body = $("usr-body");
+  const q = ($("usr-search")?.value || "").trim().toLowerCase();
+  const filtered = q ? CACHED_USERS.filter((u) => (u.username || "").toLowerCase().includes(q)) : CACHED_USERS;
+
+  if (!CACHED_USERS.length) {
+    body.innerHTML = renderEmpty(
+      "还没有任何用户",
+      "点击右上角「新增用户」创建第一个客户端同步账号。",
+      `<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>`
+    );
+    $("usr-pager").innerHTML = "";
+    return;
+  }
+  if (!filtered.length) {
+    body.innerHTML = renderEmpty("没有找到匹配的用户", "请尝试更换搜索词。", `<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>`);
+    $("usr-pager").innerHTML = "";
+    return;
+  }
+
+  const p = paginate(filtered, "users");
+  body.innerHTML = `<div class="table-wrap"><table class="data-table">
+    <thead>
+      <tr>
+        <th>用户</th>
+        <th>角色</th>
+        <th>绑定设备</th>
+        <th>创建时间</th>
+        <th style="text-align:right">操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${p.slice.map((u) => `
+        <tr>
+          <td>
+            <div class="user-cell">
+              <span class="avatar ${u.is_admin ? "" : "muted-av"}">${esc((u.username || "?").slice(0, 1).toUpperCase())}</span>
+              <span class="u-name">${esc(u.username)}</span>
+            </div>
+          </td>
+          <td>${u.is_admin
+            ? '<span class="badge badge-admin">系统管理员</span>'
+            : '<span class="badge badge-neutral">同步用户</span>'}</td>
+          <td class="td-num">${u.device_count} 台</td>
+          <td class="td-num" title="${esc(fmtTime(u.created_at))}">${esc(fmtTime(u.created_at))}</td>
+          <td class="td-acts">
+            ${u.is_admin
+              ? `<button class="btn btn-sm" onclick="showTab('pwd')">去改密码</button>`
+              : `<button class="btn btn-sm" data-chpass="${esc(u.username)}">重置密码</button>
+                 <button class="btn btn-sm btn-danger" data-deluser="${esc(u.username)}">删除</button>`}
+          </td>
+        </tr>`).join("")}
+    </tbody>
+  </table></div>`;
+
+  renderPagerInto("usr-pager", p, "users", () => renderUsersView(false));
+}
+
+$("usr-body").addEventListener("click", (e) => {
   const ch = e.target.closest("button[data-chpass]");
   if (ch) return openChpassModal(ch.dataset.chpass);
   const del = e.target.closest("button[data-deluser]");
   if (del) return openDeluserModal(del.dataset.deluser);
-};
-function openChpassModal(name) {
+});
+
+function openCreateUserModal() {
   modal.open({
-    title: "为「" + name + "」修改密码",
-    body: `<div class="field"><label>新密码（至少 4 位）</label>
-           <input type="password" id="modal-pw" autocomplete="new-password"></div>
-           <div class="muted" style="font-size:12px;margin-top:-4px">改完后该用户的所有登录令牌立即失效</div>`,
+    title: "新增同步用户",
+    body: `<div class="field">
+             <label for="m-nu">用户名（字母、数字、. - _，最多 32 字符）</label>
+             <input id="m-nu" class="input" type="text" autocomplete="off" placeholder="例如 alice">
+           </div>
+           <div class="field" style="margin-bottom:0">
+             <label for="m-np">初始密码（至少 4 位）</label>
+             <input id="m-np" class="input" type="password" autocomplete="new-password" placeholder="请输入初始密码">
+           </div>
+           <div id="m-nerr" class="alert err"></div>`,
     actions: [
       { label: "取消" },
-      { label: "保存", kind: "primary", onClick: async () => {
-        const pw = $("modal-pw").value;
-        if (!pw || pw.length < 4) { toast("密码至少 4 位", "warn"); return; }
+      { label: "创建用户", kind: "primary", close: false, onClick: async () => {
+        const err = $("m-nerr");
+        err.textContent = "";
+        const username = $("m-nu").value.trim();
+        const password = $("m-np").value;
+        if (!username) { err.textContent = "请输入用户名"; return false; }
+        if (password.length < 4) { err.textContent = "密码至少需要 4 位"; return false; }
         try {
-          await api("/api/admin/users/" + encodeURIComponent(name) + "/passwd", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ password: pw }),
+          await api("/api/admin/users", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, password }),
           });
-          toast("已修改「" + name + "」的密码（该用户全部会话已失效）", "success");
-        } catch (err) { toast("改密失败：" + err.message, "error"); }
+          modal.close();
+          toast("已创建用户 " + username, "success");
+          loadUsers(false);
+        } catch (e) {
+          err.textContent = e.message;
+          return false;
+        }
       }},
     ],
   });
 }
-function openDeluserModal(name) {
+
+function openChpassModal(name) {
   modal.open({
-    title: "删除用户「" + name + "」？",
-    body: `<p>其全部设备与快照都会被删除，且不可恢复。</p>`,
+    title: "重置「" + name + "」的密码",
+    body: `<div class="field" style="margin-bottom:6px">
+             <label for="modal-pw">新密码（至少 4 位）</label>
+             <input type="password" id="modal-pw" class="input" autocomplete="new-password" placeholder="请输入新密码">
+           </div>
+           <p style="font-size:12px;color:var(--muted);margin:0">修改后该用户所有已登录客户端的令牌将立即失效。</p>
+           <div id="m-perr" class="alert err"></div>`,
     actions: [
       { label: "取消" },
-      { label: "删除", kind: "danger", onClick: async () => {
+      { label: "保存密码", kind: "primary", close: false, onClick: async () => {
+        const pw = $("modal-pw").value;
+        if (!pw || pw.length < 4) { $("m-perr").textContent = "密码至少需要 4 位"; return false; }
+        try {
+          await api("/api/admin/users/" + encodeURIComponent(name) + "/passwd", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: pw }),
+          });
+          modal.close();
+          toast("已重置「" + name + "」的密码", "success");
+        } catch (err) {
+          $("m-perr").textContent = err.message;
+          return false;
+        }
+      }},
+    ],
+  });
+}
+
+function openDeluserModal(name) {
+  modal.open({
+    title: "删除用户「" + name + "」",
+    body: `<p>确定永久删除用户 <b>${esc(name)}</b>？</p>
+           <p>该用户名下的全部绑定设备、登录令牌与云端词库快照都会一并删除，且不可恢复。</p>`,
+    actions: [
+      { label: "取消" },
+      { label: "确认删除", kind: "danger", onClick: async () => {
         try {
           await api("/api/admin/users/" + encodeURIComponent(name), { method: "DELETE" });
-          toast("已删除 " + name, "success");
-          loadUsers(); loadStats();
+          toast("已删除用户 " + name, "success");
+          loadUsers(false); loadStats();
         } catch (err) { toast("删除失败：" + err.message, "error"); }
       }},
     ],
   });
 }
 
-async function createUser() {
-  $("nmsg").className = "msg"; $("nmsg").textContent = "";
+// ---------- 同步快照记录 ----------
+async function loadRecords(resetPage = false) {
+  if (resetPage) currentPage.records = 0;
+  const body = $("rec-body");
+  body.innerHTML = '<div class="loading-state">正在加载同步快照…</div>';
   try {
-    await api("/api/admin/users", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: $("nu").value.trim(), password: $("np").value }),
-    });
-    $("nmsg").className = "msg ok"; $("nmsg").textContent = "已创建";
-    $("nu").value = ""; $("np").value = "";
-    toast("已创建用户", "success");
-    loadUsers();
-  } catch (e) { $("nmsg").className = "msg err"; $("nmsg").textContent = e.message; }
+    const { devices } = await api("/api/admin/devices");
+    CACHED_DEVICES = devices || [];
+    renderRecordsView();
+  } catch (e) {
+    if (e.message) toast("加载同步快照失败：" + e.message, "error");
+    body.innerHTML = renderEmpty("加载失败", e.message || "请稍后重试", `<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>`);
+    $("rec-pager").innerHTML = "";
+  }
 }
 
-// ---------- 改管理员密码 ----------
+function renderRecordsView() {
+  const body = $("rec-body");
+  const rows = CACHED_DEVICES
+    .filter((d) => d.last_sync_at || d.file_count > 0)
+    .sort((a, b) => (b.last_sync_at || 0) - (a.last_sync_at || 0));
+
+  if (!rows.length) {
+    body.innerHTML = renderEmpty(
+      "暂无同步快照",
+      "任意客户端完成首次词库上传后，这里会展示它的最新同步时间与空间占用。",
+      `<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/>`
+    );
+    $("rec-pager").innerHTML = "";
+    return;
+  }
+
+  const maxSize = Math.max(1, ...rows.map((r) => Number(r.total_size) || 0));
+  const p = paginate(rows, "records");
+
+  body.innerHTML = `<div class="table-wrap"><table class="data-table">
+    <thead>
+      <tr>
+        <th>设备与平台</th>
+        <th>所属账号</th>
+        <th>设备 ID</th>
+        <th>快照数</th>
+        <th>磁盘占用</th>
+        <th>最近同步</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${p.slice.map((d) => {
+        const pct = Math.max(6, Math.round(((Number(d.total_size) || 0) / maxSize) * 100));
+        return `
+          <tr>
+            <td>
+              <div class="user-cell">
+                <span class="plat-badge" style="width:30px;height:30px;border-radius:8px">${platformIcon(d.platform)}</span>
+                <div>
+                  <div class="u-name">${esc(d.display_name)}</div>
+                  <div style="font-size:11.5px;color:var(--muted)">${esc(d.platform || "unknown")}</div>
+                </div>
+              </div>
+            </td>
+            <td>${esc(d.account)}</td>
+            <td><span class="id-chip" data-copy="${esc(d.installation_id)}" title="点击复制">${esc(d.installation_id)}</span></td>
+            <td class="td-num">${d.file_count} 份</td>
+            <td class="td-num">
+              <div class="size-bar">
+                <div class="size-track"><div class="size-fill" style="width:${pct}%"></div></div>
+                <span>${esc(fmtSize(d.total_size))}</span>
+              </div>
+            </td>
+            <td class="td-num" title="${esc(fmtTime(d.last_sync_at))}">${esc(fmtRelative(d.last_sync_at))}</td>
+          </tr>`;
+      }).join("")}
+    </tbody>
+  </table></div>`;
+
+  renderPagerInto("rec-pager", p, "records", renderRecordsView);
+}
+
+$("rec-body").addEventListener("click", (e) => {
+  const cp = e.target.closest("[data-copy]");
+  if (cp) copyText(cp.dataset.copy, "已复制设备 ID");
+});
+
+// ---------- 云剪贴板（端到端加密 + 实时长轮询） ----------
+function loadSavedClipPass() {
+  try {
+    const s = sessionStorage.getItem(CLIP_PASS_SESSION_KEY);
+    if (s) return { pass: s, remember: false };
+    const l = localStorage.getItem(CLIP_PASS_LOCAL_KEY);
+    if (l) return { pass: l, remember: true };
+  } catch {}
+  return null;
+}
+function saveClipPass(pass, remember) {
+  try {
+    sessionStorage.setItem(CLIP_PASS_SESSION_KEY, pass);
+    if (remember) localStorage.setItem(CLIP_PASS_LOCAL_KEY, pass);
+    else localStorage.removeItem(CLIP_PASS_LOCAL_KEY);
+  } catch {}
+}
+function clearSavedClipPass() {
+  try {
+    sessionStorage.removeItem(CLIP_PASS_SESSION_KEY);
+    localStorage.removeItem(CLIP_PASS_LOCAL_KEY);
+  } catch {}
+}
+
+function updateClipUnlockUi() {
+  const unlocked = !!CLIP_KEY;
+  $("clip-locked").hidden = unlocked;
+  $("clip-unlocked").hidden = !unlocked;
+  $("btn-clip-mask").hidden = !unlocked;
+  $("btn-clip-lock").hidden = !unlocked;
+  $("btn-clip-clear").hidden = !unlocked;
+  if (unlocked) {
+    $("clip-crypto-mode").textContent = CLIP_KEY.mode === "webcrypto"
+      ? "AES-256-GCM（WebCrypto 硬件加速）"
+      : "AES-256-GCM（局域网 HTTP 本地加密）";
+  }
+}
+
+async function enterClipTab() {
+  updateClipUnlockUi();
+  if (CLIP_KEY) {
+    await loadClipboard(true);
+    startClipPolling();
+    return;
+  }
+  const saved = loadSavedClipPass();
+  if (saved && saved.pass && CURRENT_USER) {
+    $("clip-pass").value = saved.pass;
+    $("clip-remember").checked = saved.remember;
+    await unlockClipboard(true);
+  }
+}
+
+async function unlockClipboard(silent = false) {
+  const msg = $("clip-unlock-msg");
+  msg.textContent = "";
+  const pass = $("clip-pass").value;
+  if (!pass) {
+    if (!silent) msg.textContent = "请输入加密口令";
+    return;
+  }
+  const btn = $("btn-clip-unlock");
+  btn.disabled = true;
+  btn.textContent = "正在本地派生密钥…";
+  try {
+    // 给浏览器一帧机会绘制加载态（纯 JS 100k 次迭代时界面不会假死）
+    await new Promise((r) => setTimeout(r, 20));
+    CLIP_KEY = await HengClipCrypto.deriveKey(pass, CURRENT_USER || "admin");
+    saveClipPass(pass, $("clip-remember").checked);
+    updateClipUnlockUi();
+    await loadClipboard(true);
+    startClipPolling();
+    if (!silent) toast("云剪贴板已在本地解锁", "success");
+  } catch (e) {
+    msg.textContent = "密钥派生失败：" + (e.message || e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "本地派生密钥并解锁";
+  }
+}
+
+function lockClipboard() {
+  stopClipPolling();
+  CLIP_KEY = null;
+  CLIP_ITEMS = [];
+  clearSavedClipPass();
+  $("clip-pass").value = "";
+  $("clip-remember").checked = false;
+  updateClipUnlockUi();
+  toast("已锁定云剪贴板并清除本地口令缓存", "info");
+}
+
+function toggleClipMask() {
+  CLIP_MASKED = !CLIP_MASKED;
+  $("btn-clip-mask").textContent = CLIP_MASKED ? "隐私遮罩：开" : "隐私遮罩：关";
+  renderClipboardView();
+}
+
+function setClipFilter(f) {
+  CLIP_FILTER = f;
+  $("clip-filter").querySelectorAll("button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.filter === f);
+  });
+  renderClipboardView();
+}
+
+function fmtTtlLeft(item) {
+  if (item.pinned || !item.expires_at) return "置顶 · 永不过期";
+  const left = item.expires_at - Math.floor(Date.now() / 1000);
+  if (left <= 0) return "即将过期";
+  if (left < 3600) return Math.max(1, Math.ceil(left / 60)) + " 分钟后过期";
+  return Math.ceil(left / 3600) + " 小时后过期";
+}
+
+async function loadClipboard(showLoading = false) {
+  if (!CLIP_KEY) return;
+  const body = $("clip-body");
+  if (showLoading && !CLIP_ITEMS.length) {
+    body.innerHTML = '<div class="loading-state">正在拉取并本地解密云剪贴板…</div>';
+  }
+  try {
+    const data = await api("/api/clipboard?limit=100");
+    CLIP_LATEST_ID = Math.max(CLIP_LATEST_ID, Number(data.latest_id) || 0);
+    const rawItems = data.items || [];
+    $("nav-cnt-clip").textContent = rawItems.length;
+    const decoded = await Promise.all(rawItems.map(async (it) => {
+      try {
+        const plain = await HengClipCrypto.decrypt(CLIP_KEY, it.content);
+        return { ...it, plain, decryptOk: true };
+      } catch {
+        return { ...it, plain: "", decryptOk: false };
+      }
+    }));
+    CLIP_ITEMS = decoded;
+    renderClipboardView();
+  } catch (e) {
+    if (e.message) toast("拉取剪贴板失败：" + e.message, "error");
+  }
+}
+
+function renderClipboardView() {
+  const body = $("clip-body");
+  const q = ($("clip-search")?.value || "").trim().toLowerCase();
+  const filtered = CLIP_ITEMS.filter((it) => {
+    if (CLIP_FILTER === "pinned" && !it.pinned) return false;
+    if (CLIP_FILTER === "temp" && it.pinned) return false;
+    if (!q) return true;
+    return (it.plain || "").toLowerCase().includes(q)
+      || (it.device_name || "").toLowerCase().includes(q)
+      || (it.platform || "").toLowerCase().includes(q);
+  });
+
+  if (!CLIP_ITEMS.length) {
+    body.innerHTML = renderEmpty(
+      "云剪贴板还是空的",
+      "在上方输入框发送文本，或在已登录的 Mac / Android 设备上复制任意文字，这里会实时解密出现。",
+      `<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/>`
+    );
+    return;
+  }
+  if (!filtered.length) {
+    body.innerHTML = renderEmpty("没有匹配的剪贴板条目", "尝试清空搜索词或切换筛选条件。", `<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>`);
+    return;
+  }
+
+  body.innerHTML = `<div class="clip-list">` + filtered.map((it) => {
+    const devLabel = it.device_name || it.installation_id || "未知设备";
+    const ttlBadge = it.pinned
+      ? `<span class="badge badge-normal">置顶 · 永不过期</span>`
+      : `<span class="badge badge-neutral">${esc(fmtTtlLeft(it))}</span>`;
+    return `
+      <article class="clip-card ${it.pinned ? "pinned" : ""} ${it.decryptOk ? "" : "locked-fail"}" data-clip-id="${it.id}">
+        <div class="clip-head">
+          <div class="clip-src">
+            <span class="plat-badge" title="${esc(it.platform)}">${platformIcon(it.platform)}</span>
+            <span class="clip-dev">${esc(devLabel)}</span>
+            <span>·</span>
+            <span title="${esc(fmtTime(it.created_at))}">${esc(fmtRelative(it.created_at))}</span>
+            ${ttlBadge}
+          </div>
+          <div class="clip-acts">
+            ${it.decryptOk ? `<button class="btn btn-sm" data-clip-copy="${it.id}">复制</button>` : ""}
+            <button class="btn btn-sm" data-clip-pin="${it.id}" data-pinned="${it.pinned ? "1" : "0"}">${it.pinned ? "取消置顶" : "置顶"}</button>
+            <button class="btn btn-sm btn-danger" data-clip-del="${it.id}">删除</button>
+          </div>
+        </div>
+        ${it.decryptOk
+          ? `<pre class="clip-content ${CLIP_MASKED ? "masked" : ""}">${esc(it.plain)}</pre>`
+          : `<div class="clip-fail-msg">
+               <span>🔒 口令不匹配，无法在本地解密此条密文（请核对各端加密口令是否一致）</span>
+               <button class="btn btn-sm" onclick="lockClipboard()">更换口令</button>
+             </div>`}
+      </article>`;
+  }).join("") + `</div>`;
+}
+
+$("clip-body").addEventListener("click", async (e) => {
+  const cp = e.target.closest("button[data-clip-copy]");
+  if (cp) {
+    const id = Number(cp.dataset.clipCopy);
+    const it = CLIP_ITEMS.find((x) => x.id === id);
+    if (it && it.decryptOk) copyText(it.plain, "已复制到本机剪贴板");
+    return;
+  }
+  const pin = e.target.closest("button[data-clip-pin]");
+  if (pin) {
+    const id = Number(pin.dataset.clipPin);
+    const nextPinned = pin.dataset.pinned !== "1";
+    try {
+      await api("/api/clipboard/" + id + "/pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned: nextPinned }),
+      });
+      toast(nextPinned ? "已置顶（永不过期）" : "已取消置顶（24h 后过期）", "success");
+      loadClipboard(false);
+    } catch (err) { toast("操作失败：" + err.message, "error"); }
+    return;
+  }
+  const del = e.target.closest("button[data-clip-del]");
+  if (del) {
+    const id = Number(del.dataset.clipDel);
+    try {
+      await api("/api/clipboard/" + id, { method: "DELETE" });
+      toast("已删除该条剪贴板记录", "success");
+      loadClipboard(false);
+    } catch (err) { toast("删除失败：" + err.message, "error"); }
+  }
+});
+
+async function sendClipText() {
+  if (!CLIP_KEY) return;
+  const ta = $("clip-compose");
+  const text = ta.value;
+  if (!text || !text.trim()) { toast("请先输入要发送的文本", "warn"); return; }
+  if (new Blob([text]).size > 256 * 1024) {
+    toast("文本超出 256 KB 上限，请分段发送", "error");
+    return;
+  }
+  const btn = $("btn-clip-send");
+  btn.disabled = true;
+  try {
+    const { content, content_hash } = await HengClipCrypto.encrypt(CLIP_KEY, text);
+    const res = await api("/api/clipboard", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        installation_id: "web-admin",
+        device_name: "Web 控制台",
+        platform: "web",
+        kind: "text",
+        content,
+        content_hash,
+      }),
+    });
+    ta.value = "";
+    $("clip-char-count").textContent = "0 字符";
+    if (res.item && res.item.id) CLIP_LATEST_ID = Math.max(CLIP_LATEST_ID, Number(res.item.id));
+    toast(res.deduped ? "与最新记录内容相同，已顺延保留时间" : "已加密发送至所有在线设备", "success");
+    loadClipboard(false);
+  } catch (e) {
+    toast("发送失败：" + e.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function pasteFromBrowserClipboard() {
+  if (!navigator.clipboard || !navigator.clipboard.readText) {
+    toast("当前浏览器环境不支持一键读取剪贴板，请直接 Cmd/Ctrl+V 粘贴到输入框", "warn");
+    $("clip-compose").focus();
+    return;
+  }
+  try {
+    const text = await navigator.clipboard.readText();
+    if (!text) { toast("系统剪贴板为空或非文本", "info"); return; }
+    $("clip-compose").value = text;
+    $("clip-char-count").textContent = text.length + " 字符";
+    toast("已读取剪贴板内容，点击「加密并发送」即可推送", "info");
+  } catch {
+    toast("浏览器拒绝读取剪贴板，请手动 Cmd/Ctrl+V 粘贴", "warn");
+    $("clip-compose").focus();
+  }
+}
+
+function openClearClipModal() {
+  modal.open({
+    title: "清空非置顶剪贴板记录",
+    body: `<p>确定清空所有 24 小时临时剪贴板记录？</p>
+           <p><b>已置顶的条目会安全保留</b>，不会被删除。</p>`,
+    actions: [
+      { label: "取消" },
+      { label: "确认清空", kind: "danger", onClick: async () => {
+        try {
+          const r = await api("/api/clipboard", { method: "DELETE" });
+          toast(`已清空 ${r.deleted || 0} 条非置顶记录`, "success");
+          loadClipboard(false);
+        } catch (err) { toast("清空失败：" + err.message, "error"); }
+      }},
+    ],
+  });
+}
+
+function stopClipPolling() {
+  if (CLIP_POLL_CTRL) {
+    CLIP_POLL_CTRL.abort();
+    CLIP_POLL_CTRL = null;
+  }
+}
+
+function startClipPolling() {
+  stopClipPolling();
+  if (!TOKEN || !CLIP_KEY || ACTIVE_TAB !== "clip") return;
+  const ctrl = new AbortController();
+  CLIP_POLL_CTRL = ctrl;
+
+  (async () => {
+    while (!ctrl.signal.aborted && TOKEN && CLIP_KEY && ACTIVE_TAB === "clip") {
+      try {
+        const res = await fetch(
+          `/api/clipboard/poll?since_id=${CLIP_LATEST_ID}&timeout=25&watch_mutations=1`,
+          { headers: { Authorization: "Bearer " + TOKEN }, signal: ctrl.signal }
+        );
+        if (ctrl.signal.aborted) break;
+        if (res.status === 401) { tokenClear(); boot(); break; }
+        if (!res.ok) {
+          await new Promise((r) => setTimeout(r, 3000));
+          continue;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (data.latest_id) CLIP_LATEST_ID = Math.max(CLIP_LATEST_ID, Number(data.latest_id));
+        if (data.changed) {
+          const remoteItems = (data.items || []).filter((x) => x.installation_id !== "web-admin");
+          await loadClipboard(false);
+          if (remoteItems.length > 0) {
+            const dev = remoteItems[remoteItems.length - 1].device_name || "其他设备";
+            toast(`收到来自 ${dev} 的新剪贴板内容`, "info", 2800);
+          }
+        }
+      } catch (err) {
+        if (ctrl.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+  })();
+}
+
+// ---------- 修改管理员密码 ----------
 async function changePass() {
-  $("pmsg").className = "msg"; $("pmsg").textContent = "";
+  const msg = $("pmsg");
+  msg.className = "alert"; msg.textContent = "";
+  const old_pass = $("op").value;
+  const new_pass = $("npw").value;
+  const confirm = $("npw2").value;
+  if (!old_pass) { msg.className = "alert err"; msg.textContent = "请输入当前密码"; return; }
+  if (new_pass.length < 8) { msg.className = "alert err"; msg.textContent = "新密码至少需要 8 位"; return; }
+  if (new_pass !== confirm) { msg.className = "alert err"; msg.textContent = "两次输入的新密码不一致"; return; }
   try {
     await api("/api/admin/password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ old_pass: $("op").value, new_pass: $("npw").value }),
+      body: JSON.stringify({ old_pass, new_pass }),
     });
-    $("pmsg").className = "msg ok";
-    $("pmsg").textContent = "已修改，该账号的全部令牌已失效，请重新登录";
-    $("op").value = ""; $("npw").value = "";
-    toast("管理员密码已修改，即将退出登录…", "success");
+    msg.className = "alert ok";
+    msg.textContent = "密码已修改，该账号全部令牌已失效，即将返回登录页…";
+    $("op").value = ""; $("npw").value = ""; $("npw2").value = "";
+    toast("管理员密码已修改，请重新登录", "success");
     setTimeout(logout, 1200);
-  } catch (e) { $("pmsg").className = "msg err"; $("pmsg").textContent = e.message; }
-}
-
-// ---------- 同步记录 ----------
-async function loadRecords() {
-  const body = $("rec-body");
-  body.innerHTML = '<div class="empty">加载中…</div>';
-  currentPage.records = 0;
-  try {
-    const { devices } = await api("/api/admin/devices");
-    const rows = devices.filter((d) => d.last_sync_at || d.file_count > 0);
-    if (!rows.length) { body.innerHTML = renderEmpty("records"); return; }
-    const p = paginate(rows, "records");
-    body.innerHTML = `<div class="grid-cards">` + p.slice.map((d) => `
-      <div class="cell-card">
-        <div class="cell-head">
-          <span class="cell-title">${esc(d.account)}</span>
-          <span class="tag">${d.file_count} 快照</span>
-        </div>
-        <div class="cell-sub"><code>${esc(d.installation_id)}</code></div>
-        <div class="cell-meta">
-          <span class="k">最近同步</span><span class="v">${esc(fmtTime(d.last_sync_at))}</span>
-          <span class="k">占用</span><span class="v">${esc(fmtSize(d.total_size))}</span>
-        </div>
-      </div>`).join("") + `</div>` + renderPager(p, "records");
-    bindPager(body, "records", loadRecords);
   } catch (e) {
-    body.innerHTML = renderEmpty("records");
-    toast("加载同步记录失败：" + e.message, "error");
+    msg.className = "alert err";
+    msg.textContent = e.message;
   }
 }
 
-// ---------- 三个 Enter 键提交（保留） ----------
-$("lp").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+// ---------- 键盘快捷键 ----------
 $("lu").addEventListener("keydown", (e) => { if (e.key === "Enter") $("lp").focus(); });
-$("ih").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doInit(); } });
+$("lp").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+$("ih").addEventListener("keydown", (e) => { if (e.key === "Enter") $("ih2").focus(); });
+$("ih2").addEventListener("keydown", (e) => { if (e.key === "Enter") doInit(); });
+$("npw2").addEventListener("keydown", (e) => { if (e.key === "Enter") changePass(); });
+$("clip-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") unlockClipboard(); });
+$("clip-compose").addEventListener("input", () => {
+  $("clip-char-count").textContent = $("clip-compose").value.length + " 字符";
+});
+$("clip-compose").addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); sendClipText(); }
+});
 
+initTheme();
+hydrateStaticSlots();
 boot();
 </script>
 </body>

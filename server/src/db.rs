@@ -58,6 +58,26 @@ pub struct Snapshot {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ClipboardItem {
+    pub id: i64,
+    pub account_id: i64,
+    pub installation_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub kind: String,
+    pub content: String,
+    pub content_hash: String,
+    pub pinned: bool,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+/// 剪贴板非置顶记录默认保留时长：24 小时（置顶项不过期）。
+pub const CLIPBOARD_DEFAULT_TTL_SECS: i64 = 86_400;
+/// 每账号最多保留的非置顶剪贴板条数（超限自动淘汰最旧的非置顶项）。
+pub const CLIPBOARD_MAX_NON_PINNED: i64 = 50;
+
 // ---- 建库 ----
 
 const SCHEMA: &str = r#"
@@ -95,6 +115,21 @@ CREATE TABLE IF NOT EXISTS token (
   account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS clipboard_item (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id      INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  installation_id TEXT    NOT NULL,
+  device_name     TEXT    NOT NULL DEFAULT '',
+  platform        TEXT    NOT NULL DEFAULT '',
+  kind            TEXT    NOT NULL DEFAULT 'text',
+  content         TEXT    NOT NULL,
+  content_hash    TEXT    NOT NULL,
+  pinned          INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  expires_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_clipboard_account_id
+  ON clipboard_item (account_id, id DESC);
 "#;
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -210,8 +245,9 @@ pub fn update_password(
     Ok(())
 }
 
-/// 删除账号及其全部从属数据（token/device/snapshot 行）。文件由调用方删。
+/// 删除账号及其全部从属数据（token/device/snapshot/clipboard 行）。文件由调用方删。
 pub fn delete_account(conn: &Connection, account_id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM clipboard_item WHERE account_id = :i", named_params! { ":i": account_id })?;
     conn.execute("DELETE FROM token WHERE account_id = :i", named_params! { ":i": account_id })?;
     conn.execute("DELETE FROM snapshot WHERE account_id = :i", named_params! { ":i": account_id })?;
     conn.execute("DELETE FROM device WHERE account_id = :i", named_params! { ":i": account_id })?;
@@ -527,6 +563,252 @@ pub fn admin_stats(conn: &Connection, now: i64) -> rusqlite::Result<AdminStats> 
     Ok(AdminStats { total_devices: total, online_devices: online, active_24h: active, total_size_bytes: bytes })
 }
 
+// ---- 跨设备剪贴板（零知识密文存储） ----
+
+const CLIPBOARD_COLS: &str =
+    "id, account_id, installation_id, device_name, platform, kind, content, content_hash, pinned, created_at, expires_at";
+
+fn row_to_clipboard(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardItem> {
+    Ok(ClipboardItem {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        installation_id: r.get(2)?,
+        device_name: r.get(3)?,
+        platform: r.get(4)?,
+        kind: r.get(5)?,
+        content: r.get(6)?,
+        content_hash: r.get(7)?,
+        pinned: r.get::<_, i64>(8)? != 0,
+        created_at: r.get(9)?,
+        expires_at: r.get(10)?,
+    })
+}
+
+/// 清理该账号已过期的非置顶剪贴板记录。
+pub fn prune_expired_clipboard(
+    conn: &Connection,
+    account_id: i64,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM clipboard_item
+         WHERE account_id = :a AND pinned = 0 AND expires_at IS NOT NULL AND expires_at <= :now",
+        named_params! { ":a": account_id, ":now": now },
+    )
+}
+
+/// 清理超出上限的最旧非置顶剪贴板记录（置顶记录不计入上限也不受影响）。
+pub fn prune_overflow_clipboard(
+    conn: &Connection,
+    account_id: i64,
+    max_non_pinned: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM clipboard_item
+         WHERE id IN (
+           SELECT id FROM clipboard_item
+           WHERE account_id = :a AND pinned = 0
+           ORDER BY id DESC
+           LIMIT -1 OFFSET :keep
+         )",
+        named_params! { ":a": account_id, ":keep": max_non_pinned.max(0) },
+    )
+}
+
+/// 写入一条剪贴板记录：
+/// - 先清理本账号已过期的非置顶记录
+/// - 若与最新一条非过期记录的 `content_hash` 相同，视为重复推送：
+///   不新增行、不递增 id（避免触发下游设备重复回环），仅顺延非置顶项过期时间，返回 `(latest, false)`
+/// - 否则插入新记录并按 `CLIPBOARD_MAX_NON_PINNED` 淘汰旧非置顶记录，返回 `(item, true)`
+#[allow(clippy::too_many_arguments)]
+pub fn insert_clipboard_item(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+    device_name: &str,
+    platform: &str,
+    kind: &str,
+    content: &str,
+    content_hash: &str,
+    ttl_secs: i64,
+) -> rusqlite::Result<(ClipboardItem, bool)> {
+    let now = now_unix();
+    prune_expired_clipboard(conn, account_id, now)?;
+
+    let latest = conn
+        .query_row(
+            &format!(
+                "SELECT {CLIPBOARD_COLS} FROM clipboard_item
+                 WHERE account_id = :a ORDER BY id DESC LIMIT 1"
+            ),
+            named_params! { ":a": account_id },
+            row_to_clipboard,
+        )
+        .optional()?;
+
+    let next_exp = if ttl_secs > 0 { Some(now + ttl_secs) } else { None };
+    if let Some(mut item) = latest {
+        if item.content_hash == content_hash && item.kind == kind {
+            if !item.pinned && next_exp.is_some() {
+                conn.execute(
+                    "UPDATE clipboard_item SET expires_at = :exp WHERE id = :id",
+                    named_params! { ":exp": next_exp, ":id": item.id },
+                )?;
+                item.expires_at = next_exp;
+            }
+            return Ok((item, false));
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO clipboard_item
+           (account_id, installation_id, device_name, platform, kind, content, content_hash, pinned, created_at, expires_at)
+         VALUES
+           (:a, :inst, :dev, :plat, :kind, :content, :hash, 0, :now, :exp)",
+        named_params! {
+            ":a": account_id,
+            ":inst": installation_id,
+            ":dev": device_name,
+            ":plat": platform,
+            ":kind": kind,
+            ":content": content,
+            ":hash": content_hash,
+            ":now": now,
+            ":exp": next_exp,
+        },
+    )?;
+    let id = conn.last_insert_rowid();
+    prune_overflow_clipboard(conn, account_id, CLIPBOARD_MAX_NON_PINNED)?;
+
+    Ok((
+        ClipboardItem {
+            id,
+            account_id,
+            installation_id: installation_id.to_string(),
+            device_name: device_name.to_string(),
+            platform: platform.to_string(),
+            kind: kind.to_string(),
+            content: content.to_string(),
+            content_hash: content_hash.to_string(),
+            pinned: false,
+            created_at: now,
+            expires_at: next_exp,
+        },
+        true,
+    ))
+}
+
+/// 查询某账号的剪贴板记录（自动跳过并清理已过期项）。
+/// - `since_id = Some(sid)`: 增量拉取 `id > sid`，按 `id ASC` 返回
+/// - `since_id = None`: 列表拉取，置顶优先、其余按 `id DESC` 返回
+pub fn list_clipboard_items(
+    conn: &Connection,
+    account_id: i64,
+    since_id: Option<i64>,
+    limit: usize,
+) -> rusqlite::Result<Vec<ClipboardItem>> {
+    prune_expired_clipboard(conn, account_id, now_unix())?;
+    let lim = limit.clamp(1, 200) as i64;
+    if let Some(sid) = since_id {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CLIPBOARD_COLS} FROM clipboard_item
+             WHERE account_id = :a AND id > :sid
+             ORDER BY id ASC LIMIT :lim"
+        ))?;
+        let rows = stmt.query_map(
+            named_params! { ":a": account_id, ":sid": sid, ":lim": lim },
+            row_to_clipboard,
+        )?;
+        rows.collect()
+    } else {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CLIPBOARD_COLS} FROM clipboard_item
+             WHERE account_id = :a
+             ORDER BY pinned DESC, id DESC LIMIT :lim"
+        ))?;
+        let rows = stmt.query_map(
+            named_params! { ":a": account_id, ":lim": lim },
+            row_to_clipboard,
+        )?;
+        rows.collect()
+    }
+}
+
+pub fn latest_clipboard_id(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM clipboard_item WHERE account_id = :a",
+        named_params! { ":a": account_id },
+        |r| r.get(0),
+    )
+}
+
+pub fn count_clipboard_items(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
+    prune_expired_clipboard(conn, account_id, now_unix())?;
+    conn.query_row(
+        "SELECT COUNT(*) FROM clipboard_item WHERE account_id = :a",
+        named_params! { ":a": account_id },
+        |r| r.get(0),
+    )
+}
+
+pub fn set_clipboard_pinned(
+    conn: &Connection,
+    account_id: i64,
+    item_id: i64,
+    pinned: bool,
+    ttl_secs: i64,
+) -> rusqlite::Result<bool> {
+    let n = if pinned {
+        conn.execute(
+            "UPDATE clipboard_item SET pinned = 1, expires_at = NULL
+             WHERE id = :id AND account_id = :a",
+            named_params! { ":id": item_id, ":a": account_id },
+        )?
+    } else {
+        let exp = if ttl_secs > 0 { Some(now_unix() + ttl_secs) } else { None };
+        let updated = conn.execute(
+            "UPDATE clipboard_item SET pinned = 0, expires_at = :exp
+             WHERE id = :id AND account_id = :a",
+            named_params! { ":id": item_id, ":a": account_id, ":exp": exp },
+        )?;
+        if updated > 0 {
+            let _ = prune_overflow_clipboard(conn, account_id, CLIPBOARD_MAX_NON_PINNED);
+        }
+        updated
+    };
+    Ok(n > 0)
+}
+
+pub fn delete_clipboard_item(
+    conn: &Connection,
+    account_id: i64,
+    item_id: i64,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "DELETE FROM clipboard_item WHERE id = :id AND account_id = :a",
+        named_params! { ":id": item_id, ":a": account_id },
+    )?;
+    Ok(n > 0)
+}
+
+pub fn clear_clipboard_items(
+    conn: &Connection,
+    account_id: i64,
+    include_pinned: bool,
+) -> rusqlite::Result<usize> {
+    if include_pinned {
+        conn.execute(
+            "DELETE FROM clipboard_item WHERE account_id = :a",
+            named_params! { ":a": account_id },
+        )
+    } else {
+        conn.execute(
+            "DELETE FROM clipboard_item WHERE account_id = :a AND pinned = 0",
+            named_params! { ":a": account_id },
+        )
+    }
+}
+
 // ---- 磁盘文件路径 ----
 
 /// 快照本体落点：`<data_dir>/<account_id>/<installation_id>/<file_name>`。
@@ -613,5 +895,62 @@ mod tests {
         assert!(account_for_token(&conn, "nope").unwrap().is_none());
         delete_tokens_of(&conn, acc).unwrap();
         assert!(account_for_token(&conn, "tok123").unwrap().is_none());
+    }
+
+    #[test]
+    fn clipboard_dedup_pin_ttl_and_cap() {
+        let conn = tmp_conn();
+        let acc = create_account(&conn, "alice", "h", false).unwrap();
+
+        // 插入 + 去重
+        let (a1, created1) = insert_clipboard_item(
+            &conn, acc, "mac-1", "MacBook", "macos", "text", "e2ee:v1:AAA", "11aa", 86400,
+        ).unwrap();
+        assert!(created1);
+        let (a2, created2) = insert_clipboard_item(
+            &conn, acc, "android-1", "Pixel", "android", "text", "e2ee:v1:BBB", "11aa", 86400,
+        ).unwrap();
+        assert!(!created2);
+        assert_eq!(a1.id, a2.id);
+
+        // 置顶后永不过期且不计入 50 条上限
+        assert!(set_clipboard_pinned(&conn, acc, a1.id, true, 86400).unwrap());
+        for i in 0..55 {
+            let (_, created) = insert_clipboard_item(
+                &conn,
+                acc,
+                "mac-1",
+                "MacBook",
+                "macos",
+                "text",
+                &format!("e2ee:v1:ITEM{i}"),
+                &format!("{i:064x}"),
+                86400,
+            ).unwrap();
+            assert!(created);
+        }
+        let all = list_clipboard_items(&conn, acc, None, 100).unwrap();
+        assert_eq!(all.len(), 51, "1 条置顶 + 50 条非置顶上限");
+        assert!(all[0].pinned);
+        assert_eq!(all[0].id, a1.id);
+
+        // 清空非置顶保留置顶
+        let removed = clear_clipboard_items(&conn, acc, false).unwrap();
+        assert_eq!(removed, 50);
+        let left = list_clipboard_items(&conn, acc, None, 100).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, a1.id);
+
+        // 过期淘汰
+        let (exp_item, _) = insert_clipboard_item(
+            &conn, acc, "mac-1", "MacBook", "macos", "text", "e2ee:v1:OLD", "deadbeef", 10,
+        ).unwrap();
+        conn.execute(
+            "UPDATE clipboard_item SET expires_at = ?1 WHERE id = ?2",
+            rusqlite::params![now_unix() - 5, exp_item.id],
+        ).unwrap();
+        let after_exp = list_clipboard_items(&conn, acc, None, 100).unwrap();
+        assert_eq!(after_exp.len(), 1);
+        assert_eq!(after_exp[0].id, a1.id);
     }
 }

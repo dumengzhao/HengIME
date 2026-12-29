@@ -334,9 +334,9 @@ pub async fn admin_stats(
     axum::Extension(acc): axum::Extension<Account>,
 ) -> Response {
     let now = crate::db::now_unix();
-    let stats = {
+    let (stats, clipboard_count) = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match crate::db::admin_stats(&conn, now) {
+        let s = match crate::db::admin_stats(&conn, now) {
             Ok(s) => s,
             Err(e) => {
                 return (
@@ -345,7 +345,9 @@ pub async fn admin_stats(
                 )
                     .into_response();
             }
-        }
+        };
+        let c = crate::db::count_clipboard_items(&conn, acc.id).unwrap_or(0);
+        (s, c)
     };
     (
         StatusCode::OK,
@@ -357,6 +359,7 @@ pub async fn admin_stats(
             "online_devices": stats.online_devices,
             "active_24h": stats.active_24h,
             "total_size_bytes": stats.total_size_bytes,
+            "clipboard_count": clipboard_count,
         })),
     )
         .into_response()
@@ -383,11 +386,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let conn = crate::db::open(&dir.join("test.db")).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(conn)),
-            data_dir: Arc::new(dir.clone()),
-            trusted_proxies: vec![],
-        };
+        let state = AppState::new(
+            Arc::new(Mutex::new(conn)),
+            Arc::new(dir.clone()),
+            vec![],
+        );
         (state, dir)
     }
 

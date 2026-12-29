@@ -31,11 +31,11 @@ async fn spawn_server() -> Server {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let conn = db::open(&dir.join("test.db")).unwrap();
-    let state = AppState {
-        db: Arc::new(Mutex::new(conn)),
-        data_dir: Arc::new(dir.clone()),
-        trusted_proxies: vec![],
-    };
+    let state = AppState::new(
+        Arc::new(Mutex::new(conn)),
+        Arc::new(dir.clone()),
+        vec![],
+    );
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -690,4 +690,162 @@ async fn admin_stats_endpoint() {
     assert_eq!(stats["online_devices"], 1, "只有 carol 5min 内活跃");
     assert_eq!(stats["active_24h"], 1, "只有 carol 24h 内同步过");
     assert_eq!(stats["total_size_bytes"], 0, "没造快照文件");
+}
+
+/// 跨设备剪贴板全流程：推送、去重、增量拉取、长轮询即时唤醒、置顶、清空非置顶、
+/// 跨账号隔离、被断开设备拒绝。
+#[tokio::test(flavor = "multi_thread")]
+async fn clipboard_sync_flow() {
+    let srv = spawn_server().await;
+    admin_init(&srv, "admin", "admin-root-pass");
+    let ta = admin_login(&srv, "admin", "admin-root-pass").unwrap();
+    seed_account(&srv, "alice", "pw-alice");
+    seed_account(&srv, "bob", "pw-bob");
+    let tok_a = login(&srv, "alice", "pw-alice").unwrap();
+    let tok_b = login(&srv, "bob", "pw-bob").unwrap();
+
+    // 未授权拒绝
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/clipboard", srv.base)).call()),
+        401
+    );
+
+    // 推送密文条目
+    let p1: serde_json::Value = ureq::post(&format!("{}/api/clipboard", srv.base))
+        .set("Authorization", &format!("Bearer {tok_a}"))
+        .send_json(serde_json::json!({
+            "installation_id": "macos-mbp-112233",
+            "device_name": "MacBook Pro",
+            "platform": "macos",
+            "kind": "text",
+            "content": "e2ee:v1:cipher-one",
+            "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(p1["deduped"], false);
+    let id1 = p1["item"]["id"].as_i64().unwrap();
+    assert!(p1["item"]["expires_at"].as_i64().is_some());
+
+    // 重复内容 hash 命中去重，不递增 id
+    let p1_dup: serde_json::Value = ureq::post(&format!("{}/api/clipboard", srv.base))
+        .set("Authorization", &format!("Bearer {tok_a}"))
+        .send_json(serde_json::json!({
+            "installation_id": "android-px-445566",
+            "device_name": "Pixel",
+            "platform": "android",
+            "kind": "text",
+            "content": "e2ee:v1:cipher-one-reencrypted",
+            "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(p1_dup["deduped"], true);
+    assert_eq!(p1_dup["item"]["id"].as_i64().unwrap(), id1);
+
+    // 跨账号隔离：bob 看不到 alice 的记录
+    let bob_list = api_json(&srv, &tok_b, "/api/clipboard");
+    assert_eq!(bob_list["items"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        code(ureq::delete(&format!("{}/api/clipboard/{id1}", srv.base))
+            .set("Authorization", &format!("Bearer {tok_b}"))
+            .call()),
+        404
+    );
+
+    // 长轮询实时唤醒：子线程等待 since_id=id1，主线程 120ms 后推送 id2，应瞬间唤醒
+    let poll_base = srv.base.clone();
+    let poll_tok = tok_a.clone();
+    let t0 = std::time::Instant::now();
+    let poller = std::thread::spawn(move || {
+        ureq::get(&format!(
+            "{poll_base}/api/clipboard/poll?since_id={id1}&timeout=10"
+        ))
+        .set("Authorization", &format!("Bearer {poll_tok}"))
+        .call()
+        .unwrap()
+        .into_json::<serde_json::Value>()
+        .unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let p2: serde_json::Value = ureq::post(&format!("{}/api/clipboard", srv.base))
+        .set("Authorization", &format!("Bearer {tok_a}"))
+        .send_json(serde_json::json!({
+            "installation_id": "android-px-445566",
+            "device_name": "Pixel",
+            "platform": "android",
+            "kind": "text",
+            "content": "e2ee:v1:cipher-two",
+            "content_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let id2 = p2["item"]["id"].as_i64().unwrap();
+    assert!(id2 > id1);
+
+    let poll_res = poller.join().unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(3),
+        "长轮询应由广播立即唤醒，而非等满 timeout"
+    );
+    assert_eq!(poll_res["changed"], true);
+    assert_eq!(poll_res["items"].as_array().unwrap().len(), 1);
+    assert_eq!(poll_res["items"][0]["id"].as_i64().unwrap(), id2);
+
+    // 置顶 id1 → 清空非置顶 → 仅剩 id1
+    ureq::post(&format!("{}/api/clipboard/{id1}/pin", srv.base))
+        .set("Authorization", &format!("Bearer {tok_a}"))
+        .send_json(serde_json::json!({ "pinned": true }))
+        .unwrap();
+    let cleared: serde_json::Value = ureq::delete(&format!("{}/api/clipboard", srv.base))
+        .set("Authorization", &format!("Bearer {tok_a}"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(cleared["deleted"], 1);
+    let list_after = api_json(&srv, &tok_a, "/api/clipboard");
+    assert_eq!(list_after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list_after["items"][0]["id"].as_i64().unwrap(), id1);
+    assert_eq!(list_after["items"][0]["pinned"], true);
+    assert!(list_after["items"][0]["expires_at"].is_null());
+
+    // 断开设备后禁止继续推送剪贴板（403 device_revoked）
+    assert_eq!(register_device(&srv, &tok_a, "macos-mbp-112233"), 200);
+    ureq::post(&format!("{}/api/admin/devices/macos-mbp-112233/revoke", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .call()
+        .unwrap();
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/clipboard", srv.base))
+            .set("Authorization", &format!("Bearer {tok_a}"))
+            .send_json(serde_json::json!({
+                "installation_id": "macos-mbp-112233",
+                "device_name": "MacBook Pro",
+                "platform": "macos",
+                "kind": "text",
+                "content": "e2ee:v1:blocked",
+                "content_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }))),
+        403
+    );
+
+    // 超限拒绝（413）
+    let huge = "A".repeat(400 * 1024);
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/clipboard", srv.base))
+            .set("Authorization", &format!("Bearer {tok_a}"))
+            .send_json(serde_json::json!({
+                "installation_id": "web-admin",
+                "device_name": "Web",
+                "platform": "web",
+                "kind": "text",
+                "content": huge,
+                "content_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            }))),
+        413
+    );
 }

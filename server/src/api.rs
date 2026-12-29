@@ -11,16 +11,18 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::broadcast;
 
 use crate::admin;
 use crate::auth;
@@ -28,6 +30,20 @@ use crate::db;
 
 /// 单次上传体积上限：用户词库快照通常是几十 KB～几 MB，64MB 留足余量。
 const MAX_BODY: usize = 64 * 1024 * 1024;
+/// 单条剪贴板密文上限：384 KB（可容纳约 256 KB UTF-8 明文 + AES-GCM 标签 + Base64 膨胀）。
+const MAX_CLIPBOARD_CONTENT_BYTES: usize = 384 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipEventKind {
+    Push,
+    Mutate,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClipEvent {
+    pub account_id: i64,
+    pub kind: ClipEventKind,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -36,6 +52,24 @@ pub struct AppState {
     /// 受信反向代理出口 IP（`HENG_SYNC_TRUSTED_PROXIES`，逗号分隔）：
     /// 登录退避的源 IP 判定用，见 `auth::client_throttle_key`。
     pub trusted_proxies: Vec<IpAddr>,
+    /// 剪贴板变更广播通道：支持各端实时长轮询（`GET /api/clipboard/poll`）。
+    pub clip_tx: broadcast::Sender<ClipEvent>,
+}
+
+impl AppState {
+    pub fn new(
+        db: Arc<Mutex<Connection>>,
+        data_dir: Arc<PathBuf>,
+        trusted_proxies: Vec<IpAddr>,
+    ) -> Self {
+        let (clip_tx, _) = broadcast::channel(256);
+        Self {
+            db,
+            data_dir,
+            trusted_proxies,
+            clip_tx,
+        }
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -67,7 +101,16 @@ pub fn router(state: AppState) -> Router {
             "/api/sync/file/{installation_id}/{name}",
             get(download_file).put(upload_file),
         )
+        // ---- 跨设备剪贴板（客户端 + Web 控制台共用同一套 Bearer 鉴权） ----
+        .route(
+            "/api/clipboard",
+            get(clipboard_list).post(clipboard_push).delete(clipboard_clear),
+        )
+        .route("/api/clipboard/poll", get(clipboard_poll))
+        .route("/api/clipboard/{id}/pin", post(clipboard_pin))
+        .route("/api/clipboard/{id}", delete(clipboard_delete))
         // ---- 管理：页面与认证面（公开） ----
+        .route("/", get(|| async { Redirect::temporary("/admin") }))
         .route("/admin", get(admin_page))
         .route("/api/admin/init-status", get(admin::admin_init_status))
         .route("/api/admin/init", post(admin::admin_init))
@@ -427,6 +470,322 @@ fn parse_tick(bytes: &[u8]) -> Option<i64> {
         }
     }
     None
+}
+
+// ---- 跨设备剪贴板接口（E2EE 密文透明中转） ----
+
+fn default_clip_kind() -> String {
+    "text".to_string()
+}
+
+#[derive(Deserialize)]
+struct ClipboardPushReq {
+    installation_id: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default = "default_clip_kind")]
+    kind: String,
+    content: String,
+    content_hash: String,
+}
+
+fn clipboard_item_json(item: &db::ClipboardItem) -> Value {
+    json!({
+        "id": item.id,
+        "installation_id": item.installation_id,
+        "device_name": item.device_name,
+        "platform": item.platform,
+        "kind": item.kind,
+        "content": item.content,
+        "content_hash": item.content_hash,
+        "pinned": item.pinned,
+        "created_at": item.created_at,
+        "expires_at": item.expires_at,
+    })
+}
+
+async fn clipboard_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ClipboardPushReq>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    if !valid_installation_id(&req.installation_id) {
+        return Err(err(StatusCode::BAD_REQUEST, "installation_id 含非法字符或超长"));
+    }
+    if req.kind != "text" {
+        return Err(err(StatusCode::BAD_REQUEST, "目前仅支持纯文本剪贴板同步"));
+    }
+    if req.content.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "剪贴板内容为空"));
+    }
+    if req.content.len() > MAX_CLIPBOARD_CONTENT_BYTES {
+        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "剪贴板内容超出上限（最大 256 KB）"));
+    }
+    if req.content_hash.is_empty()
+        || req.content_hash.len() > 128
+        || !req.content_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "content_hash 格式非法"));
+    }
+
+    let device_name: String = if req.device_name.trim().is_empty() {
+        req.installation_id.clone()
+    } else {
+        req.device_name.trim().chars().take(64).collect()
+    };
+    let platform: String = req.platform.trim().chars().take(16).collect();
+
+    let (item, created_new) = {
+        let conn = state.db.lock().unwrap();
+        if req.installation_id != "web-admin" {
+            if db::is_device_revoked(&conn, acc.id, &req.installation_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                return Err(err_device_revoked());
+            }
+            if let Ok(Some(dev)) = db::find_device(&conn, acc.id, &req.installation_id) {
+                let _ = db::touch_device_seen(&conn, dev.id);
+            }
+        }
+        db::insert_clipboard_item(
+            &conn,
+            acc.id,
+            &req.installation_id,
+            &device_name,
+            &platform,
+            &req.kind,
+            &req.content,
+            &req.content_hash,
+            db::CLIPBOARD_DEFAULT_TTL_SECS,
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+
+    if created_new {
+        let _ = state.clip_tx.send(ClipEvent {
+            account_id: acc.id,
+            kind: ClipEventKind::Push,
+        });
+    }
+    Ok(Json(json!({
+        "item": clipboard_item_json(&item),
+        "deduped": !created_new,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ClipboardListQuery {
+    #[serde(default)]
+    since_id: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn clipboard_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ClipboardListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let (items, latest_id) = {
+        let conn = state.db.lock().unwrap();
+        let items = db::list_clipboard_items(&conn, acc.id, q.since_id, limit)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let latest = db::latest_clipboard_id(&conn, acc.id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (items, latest)
+    };
+    Ok(Json(json!({
+        "items": items.iter().map(clipboard_item_json).collect::<Vec<_>>(),
+        "latest_id": latest_id,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ClipboardPollQuery {
+    #[serde(default)]
+    since_id: i64,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default)]
+    watch_mutations: Option<String>,
+}
+
+impl ClipboardPollQuery {
+    fn watch_mutations(&self) -> bool {
+        matches!(self.watch_mutations.as_deref(), Some("1") | Some("true"))
+    }
+}
+
+/// 长轮询新剪贴板条目：先订阅广播再查库（杜绝竞态漏唤醒）。
+async fn clipboard_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ClipboardPollQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    let timeout_secs = q.timeout.unwrap_or(25).clamp(1, 30);
+    let watch_mutations = q.watch_mutations();
+    let since_id = q.since_id.max(0);
+
+    // 关键顺序：先订阅 broadcast，再查 DB，避免「刚查完就有新推送」导致丢事件
+    let mut rx = state.clip_tx.subscribe();
+
+    let read_delta = |state: &AppState| -> Result<(Vec<db::ClipboardItem>, i64), ApiError> {
+        let conn = state.db.lock().unwrap();
+        let items = db::list_clipboard_items(&conn, acc.id, Some(since_id), 50)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let latest = db::latest_clipboard_id(&conn, acc.id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok((items, latest))
+    };
+
+    let (initial, latest_id) = read_delta(&state)?;
+    if !initial.is_empty() {
+        return Ok(Json(json!({
+            "items": initial.iter().map(clipboard_item_json).collect::<Vec<_>>(),
+            "latest_id": latest_id,
+            "changed": true,
+            "mutated": false,
+        })));
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                let (_, latest) = read_delta(&state)?;
+                return Ok(Json(json!({
+                    "items": [],
+                    "latest_id": latest,
+                    "changed": false,
+                    "mutated": false,
+                })));
+            }
+            ev = rx.recv() => {
+                match ev {
+                    Ok(e) if e.account_id == acc.id => {
+                        let (items, latest) = read_delta(&state)?;
+                        if !items.is_empty() {
+                            return Ok(Json(json!({
+                                "items": items.iter().map(clipboard_item_json).collect::<Vec<_>>(),
+                                "latest_id": latest,
+                                "changed": true,
+                                "mutated": e.kind == ClipEventKind::Mutate,
+                            })));
+                        }
+                        if watch_mutations && e.kind == ClipEventKind::Mutate {
+                            return Ok(Json(json!({
+                                "items": [],
+                                "latest_id": latest,
+                                "changed": true,
+                                "mutated": true,
+                            })));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let (items, latest) = read_delta(&state)?;
+                        if !items.is_empty() || watch_mutations {
+                            return Ok(Json(json!({
+                                "items": items.iter().map(clipboard_item_json).collect::<Vec<_>>(),
+                                "latest_id": latest,
+                                "changed": !items.is_empty() || watch_mutations,
+                                "mutated": watch_mutations,
+                            })));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Ok(Json(json!({
+                            "items": [],
+                            "latest_id": latest_id,
+                            "changed": false,
+                            "mutated": false,
+                        })));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ClipboardPinReq {
+    pinned: bool,
+}
+
+async fn clipboard_pin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<ClipboardPinReq>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    let updated = {
+        let conn = state.db.lock().unwrap();
+        db::set_clipboard_pinned(&conn, acc.id, id, req.pinned, db::CLIPBOARD_DEFAULT_TTL_SECS)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    if !updated {
+        return Err(err(StatusCode::NOT_FOUND, "剪贴板记录不存在"));
+    }
+    let _ = state.clip_tx.send(ClipEvent {
+        account_id: acc.id,
+        kind: ClipEventKind::Mutate,
+    });
+    Ok(Json(json!({ "ok": true, "id": id, "pinned": req.pinned })))
+}
+
+async fn clipboard_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    let removed = {
+        let conn = state.db.lock().unwrap();
+        db::delete_clipboard_item(&conn, acc.id, id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    if !removed {
+        return Err(err(StatusCode::NOT_FOUND, "剪贴板记录不存在"));
+    }
+    let _ = state.clip_tx.send(ClipEvent {
+        account_id: acc.id,
+        kind: ClipEventKind::Mutate,
+    });
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ClipboardClearQuery {
+    #[serde(default)]
+    all: Option<String>,
+}
+
+async fn clipboard_clear(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ClipboardClearQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    let include_pinned = matches!(q.all.as_deref(), Some("1") | Some("true"));
+    let deleted = {
+        let conn = state.db.lock().unwrap();
+        db::clear_clipboard_items(&conn, acc.id, include_pinned)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    if deleted > 0 {
+        let _ = state.clip_tx.send(ClipEvent {
+            account_id: acc.id,
+            kind: ClipEventKind::Mutate,
+        });
+    }
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
 
 // ---- 管理接口（数据面，令牌鉴权由 admin::admin_auth 中间件统一完成） ----

@@ -83,11 +83,11 @@ async fn main() {
     // 409 `not_initialized`（见 `admin::admin_auth`）。
     let initialized = db::has_any_account(&conn).unwrap_or(false);
 
-    let state = api::AppState {
-        db: Arc::new(Mutex::new(conn)),
-        data_dir: Arc::new(data_dir.clone()),
-        trusted_proxies: parse_trusted_proxies(),
-    };
+    let state = api::AppState::new(
+        Arc::new(Mutex::new(conn)),
+        Arc::new(data_dir.clone()),
+        parse_trusted_proxies(),
+    );
     let app = api::router(state);
 
     let listener = match tokio::net::TcpListener::bind(&bind).await {
