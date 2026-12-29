@@ -1,0 +1,4 @@
+module HengCore {
+    header "heng.h"
+    export *
+}

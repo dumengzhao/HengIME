@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">衡输入法</string>
+    <string name="ime_name">衡输入法</string>
+    <string name="subtype_zh_cn">中文（九键 / 26键全拼 / 双拼）</string>
+    <string name="subtype_en_us">English (QWERTY)</string>
+</resources>

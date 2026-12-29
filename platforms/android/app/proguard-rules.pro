@@ -1,0 +1,1 @@
+-keep class im.heng.ime.engine.HengNative { *; }

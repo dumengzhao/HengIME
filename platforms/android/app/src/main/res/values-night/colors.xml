@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- WeType dark palette -->
+    <color name="brand_primary">#19C37D</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+    <color name="brand_surface">#111214</color>
+    <color name="brand_card">#1E2024</color>
+    <color name="brand_text_primary">#F2F3F5</color>
+    <color name="brand_text_secondary">#8E939C</color>
+    <color name="brand_divider">#2E3138</color>
+
+    <color name="kb_bg">#191A1E</color>
+    <color name="kb_bar_bg">#191A1E</color>
+    <color name="kb_circle_bg">#2B2D33</color>
+    <color name="kb_circle_pressed">#383B43</color>
+    <color name="kb_key_bg">#32353C</color>
+    <color name="kb_key_shadow">#121316</color>
+    <color name="kb_key_pressed">#434750</color>
+    <color name="kb_key_func_bg">#24262C</color>
+    <color name="kb_key_func_shadow">#121316</color>
+    <color name="kb_key_func_pressed">#32353C</color>
+    <color name="kb_key_accent_bg">#19C37D</color>
+    <color name="kb_key_accent_pressed">#14A86A</color>
+    <color name="kb_key_text">#F2F3F5</color>
+    <color name="kb_key_hint">#8E939C</color>
+    <color name="kb_icon_tint">#D4D7DD</color>
+    <color name="kb_cand_hl_bg">#163928</color>
+    <color name="kb_cand_hl_text">#28D989</color>
+    <color name="kb_panel_card">#25282E</color>
+    <color name="kb_panel_sheet">#22242A</color>
+    <color name="kb_badge_minus">#5C606A</color>
+    <color name="kb_dot_active">#D4D7DD</color>
+    <color name="kb_dot_inactive">#454852</color>
+    <color name="kb_popup_bg">#3C4049</color>
+</resources>

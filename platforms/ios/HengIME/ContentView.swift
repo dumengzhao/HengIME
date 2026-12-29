@@ -1,0 +1,224 @@
+import SwiftUI
+import UIKit
+
+struct ContentView: View {
+    @State private var engineReady = false
+    @State private var engineVersion = ""
+    @State private var engineError: String?
+    @State private var session: UInt64 = 0
+
+    @State private var schemas: [HengSchemaItem] = []
+    @State private var selectedSchemaId = "rime_ice"
+    @State private var englishPriority = true
+    @State private var emojiCandidates = true
+    @State private var typoCorrection = false
+    @State private var traditionalMode = false
+    @State private var hapticEnabled = HengPaths.hapticEnabled
+
+    @State private var testText = ""
+
+    @State private var syncServer = ""
+    @State private var syncUser = ""
+    @State private var syncPassword = ""
+    @State private var syncMessage = "未配置"
+    @State private var syncBusy = false
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("衡输入法 · HengIME")
+                                .font(.title2.bold())
+                            Spacer()
+                            Text("Pure Rust")
+                                .font(.caption.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.15))
+                                .foregroundColor(.accentColor)
+                                .clipShape(Capsule())
+                        }
+                        if engineReady {
+                            Text("核心已就绪 · \(engineVersion)")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        } else if let err = engineError {
+                            Text("初始化失败：\(err)")
+                                .font(.footnote)
+                                .foregroundColor(.red)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section(header: Text("启用键盘")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("1. 打开系统「设置 → 通用 → 键盘 → 键盘 → 添加新键盘」")
+                        Text("2. 选择「衡输入法」")
+                        Text("3. 可选：进入「衡输入法」开启「允许完全访问」以启用云词库同步与跨进程共享词库")
+                    }
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+
+                    Button("打开系统设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                }
+
+                Section(header: Text("实时打字测试")) {
+                    TextField("点这里切换到「衡输入法」测试拼音、双拼、中英混输、lunar、计算器…", text: $testText)
+                        .frame(minHeight: 44)
+                }
+
+                Section(header: Text("输入方案与核心设置")) {
+                    Picker("当前输入方案", selection: $selectedSchemaId) {
+                        ForEach(schemas) { item in
+                            Text(item.name).tag(item.id)
+                        }
+                    }
+                    .onChange(of: selectedSchemaId) { newId in
+                        if newId != "t9" {
+                            HengPaths.last26KeySchema = newId
+                        }
+                        HengBridge.shared.selectSchema(session: 0, schemaId: newId)
+                        if session != 0 {
+                            HengBridge.shared.selectSchema(session: session, schemaId: newId)
+                        }
+                    }
+
+                    Toggle("英文词优先", isOn: $englishPriority)
+                        .onChange(of: englishPriority) { v in
+                            HengBridge.shared.setFeature(HengFeatures.englishPriority, value: v)
+                        }
+
+                    Toggle("表情候选", isOn: $emojiCandidates)
+                        .onChange(of: emojiCandidates) { v in
+                            HengBridge.shared.setFeature(HengFeatures.emojiCandidates, value: v)
+                        }
+
+                    Toggle("快打拼写纠错", isOn: $typoCorrection)
+                        .onChange(of: typoCorrection) { v in
+                            HengBridge.shared.setFeature(HengFeatures.typoCorrection, value: v)
+                        }
+
+                    Toggle("默认繁体输出", isOn: $traditionalMode)
+                        .onChange(of: traditionalMode) { v in
+                            if session != 0 {
+                                HengBridge.shared.setOption(session: session, option: HengOptions.traditionalization, value: v)
+                            }
+                        }
+
+                    Toggle("按键触觉反馈", isOn: $hapticEnabled)
+                        .onChange(of: hapticEnabled) { v in
+                            HengPaths.hapticEnabled = v
+                        }
+                }
+
+                Section(header: Text("云词库同步")) {
+                    TextField("中继服务器地址（如 http://192.168.1.10:8787）", text: $syncServer)
+                        .keyboardType(.URL)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    TextField("用户名", text: $syncUser)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    SecureField("密码", text: $syncPassword)
+
+                    HStack {
+                        Button(syncBusy ? "登录中…" : "登录并启用同步") {
+                            loginSync()
+                        }
+                        .disabled(syncBusy || syncServer.isEmpty || syncUser.isEmpty || syncPassword.isEmpty)
+
+                        Spacer()
+
+                        Button("立即同步") {
+                            triggerSyncNow()
+                        }
+                        .disabled(syncBusy)
+                    }
+
+                    Text("状态：\(syncMessage)")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("衡输入法")
+            .onAppear(perform: loadEngineState)
+            .onDisappear {
+                HengBridge.shared.flushUserData()
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private func loadEngineState() {
+        let ok = HengBridge.shared.ensureInitialized()
+        engineReady = ok
+        if ok {
+            engineVersion = HengBridge.shared.version()
+            engineError = nil
+            if session == 0 {
+                session = HengBridge.shared.startSession(appId: "im.heng.ime.host")
+            }
+            schemas = HengBridge.shared.getSchemas()
+            let status = HengBridge.shared.getStatus(session: session)
+            selectedSchemaId = status.schemaId
+            englishPriority = HengBridge.shared.getFeature(HengFeatures.englishPriority)
+            emojiCandidates = HengBridge.shared.getFeature(HengFeatures.emojiCandidates)
+            typoCorrection = HengBridge.shared.getFeature(HengFeatures.typoCorrection)
+            traditionalMode = HengBridge.shared.getOption(session: session, option: HengOptions.traditionalization)
+            refreshSyncState()
+        } else {
+            engineError = HengBridge.shared.lastError() ?? "未知错误"
+        }
+    }
+
+    private func refreshSyncState() {
+        let cfg = HengBridge.shared.syncConfig()
+        if syncServer.isEmpty { syncServer = cfg.serverUrl }
+        if syncUser.isEmpty { syncUser = cfg.username }
+        let st = HengBridge.shared.syncStatus()
+        if !st.configured {
+            syncMessage = "未配置"
+        } else if !st.lastError.isEmpty {
+            syncMessage = "\(st.state)（错误：\(st.lastError)）"
+        } else {
+            syncMessage = "\(st.enabled ? st.state : "已停用") · \(st.installationId)"
+        }
+    }
+
+    private func loginSync() {
+        let url = syncServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = syncUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pass = syncPassword
+        syncBusy = true
+        syncMessage = "正在登录…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = HengBridge.shared.syncConfigure(serverUrl: url, username: user, password: pass)
+            let err = ok ? nil : HengBridge.shared.lastError()
+            DispatchQueue.main.async {
+                syncBusy = false
+                if ok {
+                    refreshSyncState()
+                } else {
+                    syncMessage = "登录失败：\(err ?? "请检查地址与网络")"
+                }
+            }
+        }
+    }
+
+    private func triggerSyncNow() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = HengBridge.shared.syncNow()
+            DispatchQueue.main.async {
+                syncMessage = ok ? "已触发立即同步" : "请先登录并启用同步"
+                if ok { refreshSyncState() }
+            }
+        }
+    }
+}

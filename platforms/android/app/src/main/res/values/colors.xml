@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Exact WeType (微信输入法) light palette from screenshots -->
+    <color name="brand_primary">#19C37D</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+    <color name="brand_surface">#F3F4F6</color>
+    <color name="brand_card">#FFFFFF</color>
+    <color name="brand_text_primary">#191919</color>
+    <color name="brand_text_secondary">#7A7E85</color>
+    <color name="brand_divider">#D3D7DF</color>
+
+    <color name="kb_bg">#E5E7EC</color>
+    <color name="kb_bar_bg">#E5E7EC</color>
+    <color name="kb_circle_bg">#FFFFFF</color>
+    <color name="kb_circle_pressed">#EEF0F4</color>
+    <color name="kb_key_bg">#FFFFFF</color>
+    <color name="kb_key_shadow">#C4C8D0</color>
+    <color name="kb_key_pressed">#ECEEF2</color>
+    <color name="kb_key_func_bg">#BEC3CD</color>
+    <color name="kb_key_func_shadow">#A7ADB8</color>
+    <color name="kb_key_func_pressed">#AEB4BF</color>
+    <color name="kb_key_accent_bg">#36C682</color>
+    <color name="kb_key_accent_pressed">#26B270</color>
+    <color name="kb_key_text">#1A1A1A</color>
+    <color name="kb_key_hint">#7D828A</color>
+    <color name="kb_icon_tint">#4A4E55</color>
+    <color name="kb_cand_hl_bg">#D8F5E6</color>
+    <color name="kb_cand_hl_text">#12B86B</color>
+    <color name="kb_panel_card">#F8F9FA</color>
+    <color name="kb_panel_sheet">#FFFFFF</color>
+    <color name="kb_badge_minus">#B2B7C0</color>
+    <color name="kb_dot_active">#4A4E55</color>
+    <color name="kb_dot_inactive">#C2C6CE</color>
+    <color name="kb_popup_bg">#FFFFFF</color>
+</resources>
