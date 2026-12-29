@@ -33,6 +33,13 @@ EXPORTS
     WindowMoveAreaVTable
     heng_change_page
     heng_clear
+    heng_clipboard_clear
+    heng_clipboard_config
+    heng_clipboard_delete
+    heng_clipboard_list
+    heng_clipboard_pin
+    heng_clipboard_push
+    heng_clipboard_set_config
     heng_commit_composition
     heng_commit_text
     heng_config_begin_map
@@ -73,10 +80,20 @@ EXPORTS
     heng_push_pointer_event
     heng_select_candidate_on_current_page
     heng_set_caret_pos
+    heng_set_clipboard_handler
     heng_set_commit_handler
     heng_set_inline_preedit
     heng_set_key_handler
     heng_set_ocr_handler
+    heng_flush_user_data
+    heng_get_candidates
+    heng_get_feature
+    heng_get_schemas
+    heng_pin_t9_syllable
+    heng_redeploy
+    heng_select_candidate_global
+    heng_select_schema
+    heng_set_feature
     heng_set_option
     heng_set_propagation_policy
     heng_set_screen_info

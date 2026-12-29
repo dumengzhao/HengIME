@@ -484,6 +484,39 @@ fn screenshot_hotkey(session: HengSession, keysym: c_int, mask: c_int) -> bool {
     true
 }
 
+const KEY_TOGGLE_OPTIONS: [&str; 4] = [
+    "ascii_mode",
+    "traditionalization",
+    "ascii_punct",
+    "full_shape",
+];
+
+#[inline]
+fn snapshot_toggle_options(engine: &crate::Engine, rime_id: usize) -> [bool; 4] {
+    [
+        engine.get_option(rime_id, KEY_TOGGLE_OPTIONS[0]).unwrap_or(false),
+        engine.get_option(rime_id, KEY_TOGGLE_OPTIONS[1]).unwrap_or(false),
+        engine.get_option(rime_id, KEY_TOGGLE_OPTIONS[2]).unwrap_or(false),
+        engine.get_option(rime_id, KEY_TOGGLE_OPTIONS[3]).unwrap_or(false),
+    ]
+}
+
+#[inline]
+fn sync_toggled_options(engine: &crate::Engine, rime_id: usize, keysym: c_int, before: [bool; 4]) {
+    const XK_CAPS_LOCK: c_int = 0xffe5;
+    for (idx, opt) in KEY_TOGGLE_OPTIONS.iter().enumerate() {
+        let after = engine.get_option(rime_id, opt).unwrap_or(false);
+        if after != before[idx] {
+            if *opt == "ascii_mode" && keysym == XK_CAPS_LOCK {
+                // Caps Lock 引起的临时英文态不覆盖跨重启持久化配置
+                continue;
+            }
+            crate::global::propagate_option(engine, rime_id, opt, after);
+            crate::global::record_option_change(engine, opt, after);
+        }
+    }
+}
+
 /// 处理一个按键。返回 TRUE=已处理（组合串或上屏有变化），FALSE=未处理。
 #[no_mangle]
 pub extern "C" fn heng_process_key(session: HengSession, keysym: c_int, mask: c_int) -> c_int {
@@ -509,8 +542,12 @@ pub extern "C" fn heng_process_key(session: HengSession, keysym: c_int, mask: c_
             return HENG_TRUE;
         }
         let _guard = crate::global::OP_LOCK.lock_unpoisoned();
+        let opt_before = snapshot_toggle_options(engine, rime_id);
         match engine.process_key(rime_id, keysym, mask) {
-            Ok(handled) => handled as c_int,
+            Ok(handled) => {
+                sync_toggled_options(engine, rime_id, keysym, opt_before);
+                handled as c_int
+            }
             Err(e) => {
                 set_err(e);
                 HENG_FALSE
@@ -1051,11 +1088,15 @@ pub extern "C" fn heng_process_key_ex(
             false
         };
         // 2. 按键
+        let opt_before = snapshot_toggle_options(engine, rime_id);
         let handled = if ui_nav {
             true
         } else {
             match engine.process_key(rime_id, keysym, mask) {
-                Ok(h) => h,
+                Ok(h) => {
+                    sync_toggled_options(engine, rime_id, keysym, opt_before);
+                    h
+                }
                 Err(e) => {
                     set_err(e);
                     return HENG_FALSE;
@@ -1546,7 +1587,7 @@ pub extern "C" fn heng_set_window_handler(
 #[cfg(not(target_os = "macos"))]
 #[no_mangle]
 pub extern "C" fn heng_set_window_handler(
-    _cb: Option<core::ffi::c_void>,
+    _cb: *const core::ffi::c_void,
     _ctx: *mut core::ffi::c_void,
 ) -> c_int {
     HENG_FALSE
@@ -2124,14 +2165,14 @@ pub extern "C" fn heng_get_input(session: HengSession, out: *mut *mut c_char) ->
         };
         let _guard = crate::global::OP_LOCK.lock_unpoisoned();
         match engine.get_input(rime_id) {
-            Ok(input) => match CString::new(input) {
+            Ok(input) if !input.is_empty() => match CString::new(input) {
                 Ok(s) => {
                     unsafe { *out = s.into_raw() };
                     HENG_TRUE
                 }
                 Err(_) => HENG_FALSE,
             },
-            Err(_) => HENG_FALSE, // 无组合串属正常情形，不视为错误
+            _ => HENG_FALSE, // 无组合串属正常情形，不视为错误
         }
     })
 }
@@ -2523,6 +2564,434 @@ pub extern "C" fn heng_last_error() -> *const c_char {
         .lock_unpoisoned()
         .as_ref()
         .map_or(ptr::null(), |c| c.as_ptr())
+}
+
+// ---- 移动端增强接口（v18；纯增量追加，零破坏旧 ABI）----
+
+/// 返回可用输入方案列表 JSON：`[{"id":"rime_ice","name":"雾凇拼音"},...]`。
+/// 返回串由调用方用 `heng_free_string` 释放。
+#[no_mangle]
+pub extern "C" fn heng_get_schemas(out_json: *mut *mut c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if out_json.is_null() {
+            return HENG_FALSE;
+        }
+        unsafe { *out_json = ptr::null_mut() };
+        let engine = match engine() {
+            Ok(e) => e,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
+        let list: Vec<serde_json::Value> = engine
+            .schema_list()
+            .into_iter()
+            .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+            .collect();
+        let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+        if let Ok(c) = CString::new(json) {
+            unsafe { *out_json = c.into_raw() };
+            return HENG_TRUE;
+        }
+        HENG_FALSE
+    })
+}
+
+/// 切换方案（支持全拼 `rime_ice` 及全 7 种雾凇双拼方案）。
+/// `session == 0` 时更新默认方案并同步至全部已有会话；`session != 0` 时切换该会话并持久化为默认方案。
+#[no_mangle]
+pub extern "C" fn heng_select_schema(session: HengSession, schema_id: *const c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        let Some(id_str) = (unsafe { cstr_to_string(schema_id) }) else {
+            return HENG_FALSE;
+        };
+        let engine = match engine() {
+            Ok(e) => e,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
+        if session == 0 {
+            return engine.select_default_schema(&id_str) as c_int;
+        }
+        let Some(rime_id) = SESSIONS.rime_id(session) else {
+            set_err(format!("会话 {session} 不存在"));
+            return HENG_FALSE;
+        };
+        match engine.select_schema(rime_id, &id_str) {
+            Ok(ok) => ok as c_int,
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 一次性取当前会话的全部候选（移动端横条滚动 + 展开面板用）。
+/// 返回 JSON：`{"preedit":"...","input":"...","highlighted":0,"candidates":["你好",...]}`。
+/// 返回串由调用方用 `heng_free_string` 释放。
+#[no_mangle]
+pub extern "C" fn heng_get_candidates(
+    session: HengSession,
+    max_count: c_int,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if session == 0 || out_json.is_null() {
+            return HENG_FALSE;
+        }
+        unsafe { *out_json = ptr::null_mut() };
+        let engine = match engine() {
+            Ok(e) => e,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        let Some(rime_id) = SESSIONS.rime_id(session) else {
+            set_err(format!("会话 {session} 不存在"));
+            return HENG_FALSE;
+        };
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
+        let limit = if max_count > 0 {
+            (max_count as usize).min(120)
+        } else {
+            60
+        };
+        let (items, hl, _) = match engine.get_bar_candidates(rime_id, limit) {
+            Ok(v) => v,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        let snap = engine.get_context(rime_id).ok();
+        let preedit = snap
+            .as_ref()
+            .map(|s| s.preedit.as_str())
+            .unwrap_or("");
+        let raw_input = engine.get_input(rime_id).unwrap_or_default();
+        let t9_syllables = engine.get_t9_syllables(rime_id);
+        let payload = serde_json::json!({
+            "preedit": preedit,
+            "input": raw_input,
+            "highlighted": hl.max(0),
+            "candidates": items,
+            "t9_syllables": t9_syllables,
+        });
+        if let Ok(c) = CString::new(payload.to_string()) {
+            unsafe { *out_json = c.into_raw() };
+            return HENG_TRUE;
+        }
+        HENG_FALSE
+    })
+}
+
+/// 锁定 T9 九键左侧拼音栏选中的音节（如 `64426` 点 `mi` → `mi'426`）。
+#[no_mangle]
+pub extern "C" fn heng_pin_t9_syllable(session: HengSession, syllable: *const c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if session == 0 {
+            return HENG_FALSE;
+        }
+        let Some(syl) = (unsafe { cstr_to_string(syllable) }) else {
+            return HENG_FALSE;
+        };
+        let engine = match engine() {
+            Ok(e) => e,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        let Some(rime_id) = SESSIONS.rime_id(session) else {
+            set_err(format!("会话 {session} 不存在"));
+            return HENG_FALSE;
+        };
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
+        match engine.pin_t9_syllable(rime_id, &syl) {
+            Ok(ok) => ok as c_int,
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 按全局下标选词（与 `heng_get_candidates` 的列表索引一一对应），并一次取回待上屏文本。
+/// `out_commit` 可为 NULL；非 NULL 且写回非空指针时须用 `heng_free_string` 释放。
+#[no_mangle]
+pub extern "C" fn heng_select_candidate_global(
+    session: HengSession,
+    index: c_int,
+    out_commit: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if !out_commit.is_null() {
+            unsafe { *out_commit = ptr::null_mut() };
+        }
+        if session == 0 || index < 0 {
+            return HENG_FALSE;
+        }
+        let engine = match engine() {
+            Ok(e) => e,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        let Some(rime_id) = SESSIONS.rime_id(session) else {
+            set_err(format!("会话 {session} 不存在"));
+            return HENG_FALSE;
+        };
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
+        match engine.select_candidate_any(rime_id, index as usize, true) {
+            Ok(true) => {
+                if !out_commit.is_null() {
+                    if let Ok(text) = engine.get_commit(rime_id) {
+                        if !text.is_empty() {
+                            if let Ok(c) = CString::new(text) {
+                                unsafe { *out_commit = c.into_raw() };
+                            }
+                        }
+                    }
+                }
+                HENG_TRUE
+            }
+            Ok(false) => HENG_FALSE,
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 设置全局功能开关（如 `heng/english_priority`、`heng/emoji_candidates`、`heng/typo_correction`），
+/// 即时生效并持久化到 `<user_data_dir>/heng_options.yaml`。
+#[no_mangle]
+pub extern "C" fn heng_set_feature(key: *const c_char, value: c_int) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        let Some(k) = (unsafe { cstr_to_string(key) }) else {
+            return HENG_FALSE;
+        };
+        let engine = match engine() {
+            Ok(e) => e,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        crate::global::record_option_change(engine, &k, value != 0);
+        HENG_TRUE
+    })
+}
+
+/// 读取全局功能开关（返回 0/1）。
+#[no_mangle]
+pub extern "C" fn heng_get_feature(key: *const c_char) -> c_int {
+    ffi_guard!(0, {
+        let Some(k) = (unsafe { cstr_to_string(key) }) else {
+            return 0;
+        };
+        crate::global::feature_enabled(&k) as c_int
+    })
+}
+
+/// 热重载配置与持久化选项（供移动端宿主设置页改动后，键盘扩展进程重新读取共享目录）。
+#[no_mangle]
+pub extern "C" fn heng_redeploy() -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        let engine = match engine() {
+            Ok(e) => e,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
+        crate::global::init_behavior_layer(engine);
+        engine.redeploy();
+        HENG_TRUE
+    })
+}
+
+/// 将用户词库 WAL 立即刷盘（不销毁引擎；供移动端键盘隐藏/内存告警前调用）。
+#[no_mangle]
+pub extern "C" fn heng_flush_user_data() -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        let engine = match engine() {
+            Ok(e) => e,
+            Err(e) => {
+                set_err(e);
+                return HENG_FALSE;
+            }
+        };
+        let _guard = crate::global::OP_LOCK.lock_unpoisoned();
+        engine.flush();
+        HENG_TRUE
+    })
+}
+
+// ---- 跨设备端到端加密剪贴板同步（v19；纯增量追加，零破坏旧 ABI） ----
+
+/// 配置剪贴板同步开关与本地端到端加密口令。
+/// `passphrase` 传 NULL 表示保留现有口令、仅更新开关。返回 HENG_TRUE=成功。
+#[no_mangle]
+pub extern "C" fn heng_clipboard_set_config(
+    enabled: c_int,
+    passphrase: *const c_char,
+) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        clear_err();
+        let pass_opt = if passphrase.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(passphrase) }.to_string_lossy().into_owned())
+        };
+        match crate::sync::clipboard_set_config(enabled != 0, pass_opt.as_deref()) {
+            Ok(()) => HENG_TRUE,
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 读取剪贴板同步配置快照 JSON（不含口令明文）：
+/// `{"enabled":bool,"has_passphrase":bool,"sync_ready":bool,"username":"...","installation_id":"..."}`。
+/// 调用方用 `heng_free_string` 释放。
+#[no_mangle]
+pub extern "C" fn heng_clipboard_config(out_json: *mut *mut c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        if out_json.is_null() {
+            return HENG_FALSE;
+        }
+        unsafe { *out_json = ptr::null_mut() };
+        let snap = crate::sync::clipboard_config_snapshot();
+        match CString::new(serde_json::to_string(&snap).unwrap_or_default()) {
+            Ok(s) => {
+                unsafe { *out_json = s.into_raw() };
+                HENG_TRUE
+            }
+            Err(_) => HENG_FALSE,
+        }
+    })
+}
+
+/// 端到端加密并推送一条纯文本到云剪贴板（含防回环指纹去重）。
+/// 返回 HENG_TRUE=成功（含去重跳过），HENG_FALSE=失败（原因经 `heng_last_error` 读取）。
+#[no_mangle]
+pub extern "C" fn heng_clipboard_push(text: *const c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        clear_err();
+        let Some(s) = (unsafe { cstr_to_string(text) }) else {
+            set_err("text 为空指针");
+            return HENG_FALSE;
+        };
+        match crate::sync::clipboard_push(&s) {
+            Ok(_) => HENG_TRUE,
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 拉取并本地解密云剪贴板列表，返回 JSON 数组：
+/// `[{"id":1,"installation_id":"...","device_name":"...","platform":"...","text":"...","decrypt_ok":true,"pinned":false,"created_at":...,"expires_at":...,"is_self":false},...]`。
+/// 调用方用 `heng_free_string` 释放。
+#[no_mangle]
+pub extern "C" fn heng_clipboard_list(limit: c_int, out_json: *mut *mut c_char) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        clear_err();
+        if out_json.is_null() {
+            return HENG_FALSE;
+        }
+        unsafe { *out_json = ptr::null_mut() };
+        let lim = if limit > 0 { limit as usize } else { 50 };
+        match crate::sync::clipboard_list(lim) {
+            Ok(items) => {
+                let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+                match CString::new(json) {
+                    Ok(s) => {
+                        unsafe { *out_json = s.into_raw() };
+                        HENG_TRUE
+                    }
+                    Err(_) => HENG_FALSE,
+                }
+            }
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 置顶或取消置顶一条云剪贴板记录。
+#[no_mangle]
+pub extern "C" fn heng_clipboard_pin(id: i64, pinned: c_int) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        clear_err();
+        match crate::sync::clipboard_pin(id, pinned != 0) {
+            Ok(()) => HENG_TRUE,
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 删除一条云剪贴板记录。
+#[no_mangle]
+pub extern "C" fn heng_clipboard_delete(id: i64) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        clear_err();
+        match crate::sync::clipboard_delete(id) {
+            Ok(()) => HENG_TRUE,
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 清空所有非置顶的云剪贴板记录（保留置顶项）。
+#[no_mangle]
+pub extern "C" fn heng_clipboard_clear() -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        clear_err();
+        match crate::sync::clipboard_clear() {
+            Ok(_) => HENG_TRUE,
+            Err(e) => {
+                set_err(e);
+                HENG_FALSE
+            }
+        }
+    })
+}
+
+/// 注册远程剪贴板到达回调（v19；桌面端用于自动写入系统剪贴板）。传 NULL 注销。
+/// 回调在 core 后台长轮询线程触发，外壳须切回主线程操作 UI/系统剪贴板。
+#[no_mangle]
+pub extern "C" fn heng_set_clipboard_handler(
+    cb: Option<crate::sync::ClipboardHandler>,
+    ctx: *mut core::ffi::c_void,
+) {
+    ffi_guard!((), {
+        crate::sync::set_clipboard_handler(cb, ctx);
+    })
 }
 
 // ---- 内部辅助 ----

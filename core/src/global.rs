@@ -437,6 +437,7 @@ pub fn start_dict_watcher() {
                     let _ = std::fs::remove_file(dir.join("sync_login"));
                     // 上次没被设置助手取走的登录结果：留着只会在下次登录时误导
                     let _ = std::fs::remove_file(dir.join("sync_login_result"));
+                    let _ = std::fs::remove_file(dir.join("clip_config"));
                 }
                 // None = 还没建立基线。启动后第一次只记录当前状态、不部署：
                 // 上一次会话留下的标记不能算「刚变化」，否则每次启动都要白跑一次部署。
@@ -451,6 +452,7 @@ pub fn start_dict_watcher() {
                     // 命令文件每轮都消费：theme / option / service / sync 不依赖 reload 标记
                     run_cmds(eng);
                     handle_sync_login(eng);
+                    handle_clip_config(eng);
                     // 每秒回写一次运行时状态（内容不变不落盘），供设置助手展示
                     write_state(eng);
                     // 上次部署时有会话正在打字 → 空闲了再补重建（新键位才会生效）
@@ -626,6 +628,17 @@ fn handle_sync_login(eng: &Engine) {
     });
 }
 
+/// 消费设置助手投递的剪贴板端到端加密配置（.heng/clip_config），读完即删。
+fn handle_clip_config(eng: &Engine) {
+    let path = eng.user_data_dir().join(".heng/clip_config");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+    let passphrase = v.get("passphrase").and_then(|x| x.as_str());
+    let _ = crate::sync::clipboard_set_config(enabled, passphrase);
+}
+
 /// 消费 user/.heng/cmd：一行一条命令，读完即清空。
 ///
 /// 支持：
@@ -792,6 +805,7 @@ fn write_state(eng: &Engine) {
     };
 
     let sync = crate::sync::status_snapshot();
+    let clip = crate::sync::clipboard_config_snapshot();
     let payload = json!({
         "ascii_punct": ascii_punct,
         "simplification": simplification,
@@ -810,6 +824,8 @@ fn write_state(eng: &Engine) {
             "account": sync.username,
             "last_error": sync.last_error,
             "last_sync_at": sync.last_sync_at,
+            "clipboard_enabled": clip.enabled,
+            "clipboard_has_passphrase": clip.has_passphrase,
         }
     });
 

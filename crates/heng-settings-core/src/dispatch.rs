@@ -320,6 +320,21 @@ pub fn dispatch(
             let _ = std::fs::remove_file(user.join(".heng/sync_login_result"));
             Ok(json!({}))
         }
+        // 跨设备剪贴板同步配置（含端到端加密口令）：0600 落盘临时请求文件，
+        // core 读完即删并更新内存与 `.heng/sync.yaml`（口令绝不传服务端）。
+        "sync.clipboard" => {
+            let enabled = args.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            let passphrase = args.get("passphrase").and_then(|x| x.as_str());
+            let dir = user.join(".heng");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败：{e}"))?;
+            let req = match passphrase {
+                Some(p) => json!({ "enabled": enabled, "passphrase": p }),
+                None => json!({ "enabled": enabled }),
+            };
+            write_private(dir.join("clip_config"), req.to_string().as_bytes())
+                .map_err(|e| format!("写剪贴板配置失败：{e}"))?;
+            Ok(json!({}))
+        }
         "reload" => {
             touch_reload(user);
             Ok(json!({}))

@@ -497,7 +497,9 @@ impl Engine {
     ) -> Result<Engine, EngineError> {
         std::fs::create_dir_all(&config.user_data_dir).map_err(EngineError::Io)?;
         if let Some(dir) = &config.shared_data_dir {
-            std::fs::create_dir_all(dir).map_err(EngineError::Io)?;
+            if !dir.is_dir() {
+                std::fs::create_dir_all(dir).map_err(EngineError::Io)?;
+            }
         }
 
         #[cfg(feature = "librime")]
@@ -805,6 +807,37 @@ impl Engine {
             let _ = (id, schema_id);
             Ok(false)
         }
+    }
+
+    /// 设置默认方案并同步到全部已有会话（供移动端设置页切换全拼/双拼并持久化）。
+    pub fn select_default_schema(&self, schema_id: &str) -> bool {
+        if self.is_native() {
+            return self.native_ref().select_default_schema(schema_id);
+        }
+        false
+    }
+
+    /// 刷盘用户词库（不销毁引擎；供移动端后台/退出前落盘 WAL）。
+    pub fn flush(&self) {
+        if self.is_native() {
+            self.native_ref().flush();
+        }
+    }
+
+    /// T9 九键左侧拼音筛选栏的候选音节列表。
+    pub fn get_t9_syllables(&self, id: RimeSessionId) -> Vec<String> {
+        if self.is_native() {
+            return self.native_ref().get_t9_syllables(id);
+        }
+        Vec::new()
+    }
+
+    /// 锁定 T9 九键左侧栏选中的拼音音节。
+    pub fn pin_t9_syllable(&self, id: RimeSessionId, syl: &str) -> Result<bool, EngineError> {
+        if self.is_native() {
+            return self.native_ref().pin_t9_syllable(id, syl);
+        }
+        Ok(false)
     }
 
     /// 原位重建会话（同一个方案 id 重新 ApplySchema，会话 id 不变）。

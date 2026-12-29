@@ -19,12 +19,13 @@
 
 use crate::LockExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clip_crypto;
 use crate::global::SESSIONS;
 
 // ---- 常量 ----
@@ -93,6 +94,52 @@ pub fn hostname() -> String {
         }
     }
     "unknown".into()
+}
+
+/// 面向跨设备剪贴板展示的人类可读设备名：优先 `HENG_DEVICE_NAME`（移动端可传机型），
+/// 其次环境变量，再次 Unix `gethostname`（macOS IMK 进程不继承 `$HOSTNAME`），
+/// 最后回退友好平台名。不改变 `hostname()`，避免影响 `installation_id`。
+pub fn device_display_name() -> String {
+    if let Ok(v) = std::env::var("HENG_DEVICE_NAME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.chars().take(48).collect();
+        }
+    }
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(v) = std::env::var(var) {
+            let t = v.trim().trim_end_matches(".local");
+            if !t.is_empty() {
+                return t.chars().take(48).collect();
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn gethostname(name: *mut std::os::raw::c_char, len: usize) -> std::os::raw::c_int;
+        }
+        let mut buf = [0u8; 128];
+        if unsafe { gethostname(buf.as_mut_ptr() as *mut std::os::raw::c_char, buf.len() - 1) } == 0
+        {
+            if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(&buf) {
+                if let Ok(s) = cs.to_str() {
+                    let t = s.trim().trim_end_matches(".local");
+                    if !t.is_empty() && t != "localhost" {
+                        return t.chars().take(48).collect();
+                    }
+                }
+            }
+        }
+    }
+    match platform_tag() {
+        "macos" => "Mac".into(),
+        "android" => "Android 设备".into(),
+        "ios" => "iPhone / iPad".into(),
+        "windows" => "Windows PC".into(),
+        "linux" => "Linux 设备".into(),
+        _ => "衡输入法设备".into(),
+    }
 }
 
 fn sanitize_host(s: &str) -> String {
@@ -187,6 +234,12 @@ pub struct SyncConfig {
     pub enabled: bool,
     #[serde(default = "default_interval")]
     pub interval_secs: i64,
+    /// 跨设备剪贴板同步开关（需同时设置本地端到端加密口令才生效）。
+    #[serde(default)]
+    pub clipboard_enabled: bool,
+    /// 端到端加密口令（仅保存在本机 `.heng/sync.yaml`，绝不上传服务端）。
+    #[serde(default)]
+    pub clipboard_passphrase: String,
 }
 
 fn default_true() -> bool {
@@ -273,6 +326,15 @@ struct Shared {
     /// 上次网络往返（完整轮或轻拉取）时刻：事件触发间隔闸的基准。
     /// 0 = 从未往返（首次必过闸）。
     last_round_at: Mutex<i64>,
+    /// 剪贴板端到端加密派生密钥缓存 `(username, passphrase, key)`。
+    clip_key_cache: Mutex<Option<(String, String, [u8; 32])>>,
+    /// 最近一次已同步（发出或收到）的剪贴板带密钥指纹（防跨端回环）。
+    clip_last_hash: Mutex<String>,
+    /// 云剪贴板高水位 ID（长轮询 `since_id`）。
+    clip_latest_id: AtomicI64,
+    clip_poller_started: AtomicBool,
+    clip_ctl: Mutex<u64>,
+    clip_cv: Condvar,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -298,6 +360,12 @@ impl Shared {
             timer_started: AtomicBool::new(false),
             pending_chars: AtomicU32::new(0),
             last_round_at: Mutex::new(0),
+            clip_key_cache: Mutex::new(None),
+            clip_last_hash: Mutex::new(String::new()),
+            clip_latest_id: AtomicI64::new(0),
+            clip_poller_started: AtomicBool::new(false),
+            clip_ctl: Mutex::new(0),
+            clip_cv: Condvar::new(),
         }
     }
 
@@ -325,12 +393,14 @@ impl Shared {
         }
         // 手写平面 YAML：字段少且稳定，不必为一次落盘引 toml/JSON 双写。
         let text = format!(
-            "# HengIME 同步配置（core 自动维护，勿手改）\nserver_url: {}\nusername: {}\ntoken: {}\nenabled: {}\ninterval_secs: {}\n",
+            "# HengIME 同步配置（core 自动维护，勿手改）\nserver_url: {}\nusername: {}\ntoken: {}\nenabled: {}\ninterval_secs: {}\nclipboard_enabled: {}\nclipboard_passphrase: {}\n",
             yaml_quote(&cfg.server_url),
             yaml_quote(&cfg.username),
             yaml_quote(&cfg.token),
             cfg.enabled,
             cfg.interval_secs.max(60),
+            cfg.clipboard_enabled,
+            yaml_quote(&cfg.clipboard_passphrase),
         );
         std::fs::write(path, text)
     }
@@ -456,6 +526,7 @@ pub fn init(user_dir: &Path) {
     if ready && enabled {
         start_timer(shared);
     }
+    maybe_start_clip_poller(shared);
     // 上次因活动会话留下的未合并快照：启动即补
     if shared.pending_path().exists() {
         shared.request_run();
@@ -548,6 +619,7 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
     }
     start_timer(shared);
     shared.request_run();
+    wake_clip_poller(shared);
     Ok(())
 }
 
@@ -577,6 +649,7 @@ pub fn logout() -> Result<(), String> {
     }
     shared.save_config().map_err(|e| format!("配置保存失败: {e}"))?;
     shared.set_state("not_configured", None);
+    wake_clip_poller(shared);
     Ok(())
 }
 
@@ -1100,6 +1173,515 @@ fn http_agent() -> ureq::Agent {
         .timeout_read(HTTP_TIMEOUT)
         .timeout_write(HTTP_TIMEOUT)
         .build()
+}
+
+fn clip_poll_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(HTTP_TIMEOUT)
+        .timeout_read(Duration::from_secs(35))
+        .timeout_write(HTTP_TIMEOUT)
+        .build()
+}
+
+// ---- 跨设备端到端加密剪贴板同步 ----
+
+/// 远程剪贴板到达回调（桌面端注册：自动写入系统剪贴板，例如 macOS NSPasteboard）。
+pub type ClipboardHandler = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    text: *const std::os::raw::c_char,
+    device_name: *const std::os::raw::c_char,
+    platform: *const std::os::raw::c_char,
+);
+
+static CLIPBOARD_HANDLER: Mutex<Option<(ClipboardHandler, usize)>> = Mutex::new(None);
+
+/// 注册/注销远程剪贴板回调。桌面端注册后会自动按需拉起长轮询后台线程。
+pub fn set_clipboard_handler(cb: Option<ClipboardHandler>, ctx: *mut core::ffi::c_void) {
+    *CLIPBOARD_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
+    if let Some(s) = shared() {
+        maybe_start_clip_poller(s);
+        wake_clip_poller(s);
+    }
+}
+
+fn has_clipboard_handler() -> bool {
+    CLIPBOARD_HANDLER.lock_unpoisoned().is_some()
+}
+
+fn fire_clipboard_received(text: &str, device_name: &str, platform: &str) {
+    let cb = *CLIPBOARD_HANDLER.lock_unpoisoned();
+    if let Some((f, ctx)) = cb {
+        if let (Ok(c_text), Ok(c_dev), Ok(c_plat)) = (
+            std::ffi::CString::new(text),
+            std::ffi::CString::new(device_name),
+            std::ffi::CString::new(platform),
+        ) {
+            f(
+                ctx as *mut core::ffi::c_void,
+                c_text.as_ptr(),
+                c_dev.as_ptr(),
+                c_plat.as_ptr(),
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipboardConfigSnapshot {
+    pub enabled: bool,
+    pub has_passphrase: bool,
+    pub sync_ready: bool,
+    pub username: String,
+    pub installation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipboardEntry {
+    pub id: i64,
+    pub installation_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub text: String,
+    pub decrypt_ok: bool,
+    pub pinned: bool,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WireClipboardItem {
+    id: i64,
+    installation_id: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    content_hash: String,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WireClipboardListResp {
+    #[serde(default)]
+    items: Vec<WireClipboardItem>,
+    #[serde(default)]
+    latest_id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WireClipboardPollResp {
+    #[serde(default)]
+    items: Vec<WireClipboardItem>,
+    #[serde(default)]
+    latest_id: i64,
+    #[serde(default)]
+    changed: bool,
+}
+
+fn derived_clip_key(shared: &Shared, username: &str, passphrase: &str) -> Result<[u8; 32], String> {
+    if passphrase.is_empty() {
+        return Err("尚未设置剪贴板加密口令".into());
+    }
+    {
+        let cache = shared.clip_key_cache.lock_unpoisoned();
+        if let Some((u, p, k)) = cache.as_ref() {
+            if u == username && p == passphrase {
+                return Ok(*k);
+            }
+        }
+    }
+    let key = clip_crypto::derive_key(passphrase, username);
+    *shared.clip_key_cache.lock_unpoisoned() =
+        Some((username.to_string(), passphrase.to_string(), key));
+    Ok(key)
+}
+
+/// 更新剪贴板同步开关与本地端到端加密口令。
+/// `passphrase = None` 时保留已保存口令，仅更新开关。
+pub fn clipboard_set_config(enabled: bool, passphrase: Option<&str>) -> Result<(), String> {
+    let shared = shared().ok_or("引擎未初始化")?;
+    {
+        let mut cfg = shared.config.lock_unpoisoned();
+        if let Some(p) = passphrase {
+            cfg.clipboard_passphrase = p.to_string();
+        }
+        cfg.clipboard_enabled = enabled;
+    }
+    *shared.clip_key_cache.lock_unpoisoned() = None;
+    shared
+        .save_config()
+        .map_err(|e| format!("配置保存失败: {e}"))?;
+    maybe_start_clip_poller(shared);
+    wake_clip_poller(shared);
+    Ok(())
+}
+
+/// 读取剪贴板同步状态快照（不返回口令明文）。
+pub fn clipboard_config_snapshot() -> ClipboardConfigSnapshot {
+    let Some(shared) = shared() else {
+        return ClipboardConfigSnapshot {
+            enabled: false,
+            has_passphrase: false,
+            sync_ready: false,
+            username: String::new(),
+            installation_id: String::new(),
+        };
+    };
+    let cfg = shared.config.lock_unpoisoned().clone();
+    let id = shared.status.lock_unpoisoned().installation_id.clone();
+    ClipboardConfigSnapshot {
+        enabled: cfg.clipboard_enabled,
+        has_passphrase: !cfg.clipboard_passphrase.is_empty(),
+        sync_ready: cfg.is_ready(),
+        username: cfg.username,
+        installation_id: id,
+    }
+}
+
+/// 推送纯文本到云剪贴板（端到端加密 + 带密钥指纹防回环去重）。
+/// 返回 `Ok(true)` 表示实际上传了新条目，`Ok(false)` 表示命中防回环/去重无需重复上传。
+pub fn clipboard_push(text: &str) -> Result<bool, String> {
+    if text.is_empty() {
+        return Ok(false);
+    }
+    if text.len() > 256 * 1024 {
+        return Err("剪贴板文本超过 256 KB 上限".into());
+    }
+    let shared = shared().ok_or("引擎未初始化")?;
+    let cfg = shared.config.lock_unpoisoned().clone();
+    if !cfg.is_ready() {
+        return Err("请先登录云同步账号".into());
+    }
+    if !cfg.clipboard_enabled {
+        return Ok(false);
+    }
+    if cfg.clipboard_passphrase.is_empty() {
+        return Err("请先设置本地剪贴板加密口令".into());
+    }
+    let id = shared.status.lock_unpoisoned().installation_id.clone();
+    if id.is_empty() {
+        return Err("installation_id 未生成".into());
+    }
+
+    let key = derived_clip_key(shared, &cfg.username, &cfg.clipboard_passphrase)?;
+    let hash = clip_crypto::content_hash(&key, text);
+
+    // 防回环：若与最近一次写入/推送的内容完全一致，直接跳过网络请求
+    if *shared.clip_last_hash.lock_unpoisoned() == hash {
+        return Ok(false);
+    }
+
+    let (wire_content, content_hash) = clip_crypto::encrypt_text(&key, text)?;
+    let base = cfg.server_url.trim_end_matches('/');
+    let auth = format!("Bearer {}", cfg.token);
+    let body = serde_json::json!({
+        "installation_id": id,
+        "device_name": device_display_name(),
+        "platform": platform_tag(),
+        "kind": "text",
+        "content": wire_content,
+        "content_hash": content_hash,
+    });
+
+    let res: serde_json::Value = http_agent()
+        .post(&format!("{base}/api/clipboard"))
+        .set("Authorization", &auth)
+        .send_json(&body)
+        .map_err(|e| {
+            let se = classify_http(e, "剪贴板推送失败");
+            if let SyncError::AuthLost(ref msg) = se {
+                shared.drop_login(msg);
+            }
+            se.message()
+        })?
+        .into_json()
+        .map_err(|e| format!("剪贴板响应解析失败: {e}"))?;
+
+    *shared.clip_last_hash.lock_unpoisoned() = content_hash;
+    if let Some(new_id) = res
+        .get("item")
+        .and_then(|it| it.get("id"))
+        .and_then(|v| v.as_i64())
+    {
+        shared.clip_latest_id.fetch_max(new_id, Ordering::SeqCst);
+    }
+    let deduped = res.get("deduped").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(!deduped)
+}
+
+/// 拉取并本地解密云剪贴板列表。
+pub fn clipboard_list(limit: usize) -> Result<Vec<ClipboardEntry>, String> {
+    let shared = shared().ok_or("引擎未初始化")?;
+    let cfg = shared.config.lock_unpoisoned().clone();
+    if !cfg.is_ready() {
+        return Err("请先登录云同步账号".into());
+    }
+    if cfg.clipboard_passphrase.is_empty() {
+        return Err("请先设置本地剪贴板加密口令".into());
+    }
+    let self_id = shared.status.lock_unpoisoned().installation_id.clone();
+    let key = derived_clip_key(shared, &cfg.username, &cfg.clipboard_passphrase)?;
+    let base = cfg.server_url.trim_end_matches('/');
+    let auth = format!("Bearer {}", cfg.token);
+    let lim = limit.clamp(1, 100);
+
+    let resp: WireClipboardListResp = http_agent()
+        .get(&format!("{base}/api/clipboard?limit={lim}"))
+        .set("Authorization", &auth)
+        .call()
+        .map_err(|e| {
+            let se = classify_http(e, "剪贴板拉取失败");
+            if let SyncError::AuthLost(ref msg) = se {
+                shared.drop_login(msg);
+            }
+            se.message()
+        })?
+        .into_json()
+        .map_err(|e| format!("剪贴板列表解析失败: {e}"))?;
+
+    if resp.latest_id > 0 {
+        shared
+            .clip_latest_id
+            .fetch_max(resp.latest_id, Ordering::SeqCst);
+    }
+    let out = resp
+        .items
+        .into_iter()
+        .map(|it| {
+            let is_self = it.installation_id == self_id;
+            match clip_crypto::decrypt_text(&key, &it.content) {
+                Ok(plain) => ClipboardEntry {
+                    id: it.id,
+                    installation_id: it.installation_id,
+                    device_name: it.device_name,
+                    platform: it.platform,
+                    text: plain,
+                    decrypt_ok: true,
+                    pinned: it.pinned,
+                    created_at: it.created_at,
+                    expires_at: it.expires_at,
+                    is_self,
+                },
+                Err(_) => ClipboardEntry {
+                    id: it.id,
+                    installation_id: it.installation_id,
+                    device_name: it.device_name,
+                    platform: it.platform,
+                    text: String::new(),
+                    decrypt_ok: false,
+                    pinned: it.pinned,
+                    created_at: it.created_at,
+                    expires_at: it.expires_at,
+                    is_self,
+                },
+            }
+        })
+        .collect();
+    Ok(out)
+}
+
+pub fn clipboard_pin(id: i64, pinned: bool) -> Result<(), String> {
+    let shared = shared().ok_or("引擎未初始化")?;
+    let cfg = shared.config.lock_unpoisoned().clone();
+    if !cfg.is_ready() {
+        return Err("请先登录云同步账号".into());
+    }
+    let base = cfg.server_url.trim_end_matches('/');
+    let auth = format!("Bearer {}", cfg.token);
+    http_agent()
+        .post(&format!("{base}/api/clipboard/{id}/pin"))
+        .set("Authorization", &auth)
+        .send_json(serde_json::json!({ "pinned": pinned }))
+        .map_err(|e| {
+            let se = classify_http(e, "剪贴板置顶操作失败");
+            if let SyncError::AuthLost(ref msg) = se {
+                shared.drop_login(msg);
+            }
+            se.message()
+        })?;
+    Ok(())
+}
+
+pub fn clipboard_delete(id: i64) -> Result<(), String> {
+    let shared = shared().ok_or("引擎未初始化")?;
+    let cfg = shared.config.lock_unpoisoned().clone();
+    if !cfg.is_ready() {
+        return Err("请先登录云同步账号".into());
+    }
+    let base = cfg.server_url.trim_end_matches('/');
+    let auth = format!("Bearer {}", cfg.token);
+    http_agent()
+        .delete(&format!("{base}/api/clipboard/{id}"))
+        .set("Authorization", &auth)
+        .call()
+        .map_err(|e| {
+            let se = classify_http(e, "剪贴板删除失败");
+            if let SyncError::AuthLost(ref msg) = se {
+                shared.drop_login(msg);
+            }
+            se.message()
+        })?;
+    Ok(())
+}
+
+pub fn clipboard_clear() -> Result<usize, String> {
+    let shared = shared().ok_or("引擎未初始化")?;
+    let cfg = shared.config.lock_unpoisoned().clone();
+    if !cfg.is_ready() {
+        return Err("请先登录云同步账号".into());
+    }
+    let base = cfg.server_url.trim_end_matches('/');
+    let auth = format!("Bearer {}", cfg.token);
+    let res: serde_json::Value = http_agent()
+        .delete(&format!("{base}/api/clipboard"))
+        .set("Authorization", &auth)
+        .call()
+        .map_err(|e| {
+            let se = classify_http(e, "剪贴板清空失败");
+            if let SyncError::AuthLost(ref msg) = se {
+                shared.drop_login(msg);
+            }
+            se.message()
+        })?
+        .into_json()
+        .unwrap_or_default();
+    Ok(res.get("deleted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+}
+
+fn wake_clip_poller(shared: &'static Shared) {
+    let mut g = shared.clip_ctl.lock_unpoisoned();
+    *g = g.wrapping_add(1);
+    shared.clip_cv.notify_all();
+}
+
+fn maybe_start_clip_poller(shared: &'static Shared) {
+    // 仅在宿主注册了远程剪贴板回调（如 macOS 自动写入系统剪贴板）时启动后台长轮询；
+    // 移动端按需拉取，不常驻后台 socket。
+    if !has_clipboard_handler() {
+        return;
+    }
+    if shared.clip_poller_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("heng-clip-poll".into())
+        .spawn(move || clip_poller_loop(shared))
+        .ok();
+}
+
+fn clip_poller_loop(shared: &'static Shared) {
+    let agent = clip_poll_agent();
+    let mut bootstrapped = false;
+    loop {
+        let cfg = shared.config.lock_unpoisoned().clone();
+        let active = has_clipboard_handler()
+            && cfg.is_ready()
+            && cfg.clipboard_enabled
+            && !cfg.clipboard_passphrase.is_empty();
+        if !active {
+            bootstrapped = false;
+            let g = shared.clip_ctl.lock_unpoisoned();
+            let _ = shared.clip_cv.wait_timeout(g, Duration::from_secs(30));
+            continue;
+        }
+
+        let self_id = shared.status.lock_unpoisoned().installation_id.clone();
+        let base = cfg.server_url.trim_end_matches('/');
+        let auth = format!("Bearer {}", cfg.token);
+
+        // 首次接入先同步当前最新高水位，避免重启电脑时把很久以前的旧记录覆盖进剪贴板
+        if !bootstrapped {
+            match http_agent()
+                .get(&format!("{base}/api/clipboard?limit=1"))
+                .set("Authorization", &auth)
+                .call()
+            {
+                Ok(resp) => {
+                    if let Ok(list) = resp.into_json::<WireClipboardListResp>() {
+                        shared
+                            .clip_latest_id
+                            .fetch_max(list.latest_id, Ordering::SeqCst);
+                        bootstrapped = true;
+                    }
+                }
+                Err(e) => {
+                    if let SyncError::AuthLost(msg) = classify_http(e, "剪贴板初始化失败") {
+                        shared.drop_login(&msg);
+                        continue;
+                    }
+                    let g = shared.clip_ctl.lock_unpoisoned();
+                    let _ = shared.clip_cv.wait_timeout(g, Duration::from_secs(5));
+                    continue;
+                }
+            }
+        }
+
+        let since = shared.clip_latest_id.load(Ordering::SeqCst).max(0);
+        match agent
+            .get(&format!("{base}/api/clipboard/poll?since_id={since}&timeout=25"))
+            .set("Authorization", &auth)
+            .call()
+        {
+            Ok(resp) => {
+                let Ok(poll) = resp.into_json::<WireClipboardPollResp>() else {
+                    continue;
+                };
+                if poll.latest_id > 0 {
+                    shared
+                        .clip_latest_id
+                        .fetch_max(poll.latest_id, Ordering::SeqCst);
+                }
+                if !poll.changed || poll.items.is_empty() {
+                    continue;
+                }
+                // 重新读取最新配置与密钥（防止长轮询期间用户关闭了开关或改了口令）
+                let cur_cfg = shared.config.lock_unpoisoned().clone();
+                if !cur_cfg.clipboard_enabled || cur_cfg.clipboard_passphrase.is_empty() {
+                    continue;
+                }
+                let Ok(key) = derived_clip_key(shared, &cur_cfg.username, &cur_cfg.clipboard_passphrase)
+                else {
+                    continue;
+                };
+                // 若一次收到多条，只取最新的一条远端有效条目写入系统剪贴板
+                for item in poll.items.into_iter().rev() {
+                    if item.id > 0 {
+                        shared.clip_latest_id.fetch_max(item.id, Ordering::SeqCst);
+                    }
+                    if item.installation_id == self_id {
+                        continue;
+                    }
+                    if *shared.clip_last_hash.lock_unpoisoned() == item.content_hash {
+                        continue;
+                    }
+                    if let Ok(plain) = clip_crypto::decrypt_text(&key, &item.content) {
+                        if !plain.is_empty() {
+                            *shared.clip_last_hash.lock_unpoisoned() = item.content_hash;
+                            fire_clipboard_received(&plain, &item.device_name, &item.platform);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let SyncError::AuthLost(msg) = classify_http(e, "剪贴板长轮询失败") {
+                    shared.drop_login(&msg);
+                    continue;
+                }
+                let g = shared.clip_ctl.lock_unpoisoned();
+                let _ = shared.clip_cv.wait_timeout(g, Duration::from_secs(5));
+            }
+        }
+    }
 }
 
 // ---- 请求失败的分类 ----

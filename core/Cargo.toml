@@ -5,8 +5,9 @@ edition.workspace = true
 
 [lib]
 name = "heng_core"
-# rlib：供本 workspace 内 Rust 侧使用；cdylib：产出 heng_core.dll 供各端外壳经 C ABI 调用
-crate-type = ["rlib", "cdylib"]
+# rlib：供本 workspace 内 Rust 侧使用；cdylib：产出动态库（Windows/Linux/macOS/Android）；
+# staticlib：产出静态库 libheng_core.a 供 iOS XCFramework 静态链接
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
 # ui：Slint 自绘候选窗与设置窗，桌面三端需要。

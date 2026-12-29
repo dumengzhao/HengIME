@@ -15,6 +15,7 @@
 #ifndef HENG_H
 #define HENG_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -576,6 +577,59 @@ HENG_API int heng_installation_id(char** out);
 
 HENG_API void heng_free_string(char* s);
 HENG_API void heng_free_context(HengContext* out);
+
+/* ---- 移动端增强接口（v18；增量追加，兼容旧 ABI） ---- */
+
+/* 返回可用方案列表 JSON（[{"id":"rime_ice","name":"..."},...]）；用 heng_free_string 释放。 */
+HENG_API int heng_get_schemas(char** out_json);
+
+/* 切换输入方案（全拼 rime_ice 或 7 种双拼）。session==0 时更新默认方案并广播至已有会话。 */
+HENG_API int heng_select_schema(heng_session_t session, const char* schema_id);
+
+/* 一次性取当前会话的全部候选 JSON（横条滚动与展开面板共用）：
+ * {"preedit":"...","input":"...","highlighted":0,"candidates":["你好",...],"t9_syllables":["ni","mi",...]}。
+ * 用 heng_free_string 释放。 */
+HENG_API int heng_get_candidates(heng_session_t session, int max_count, char** out_json);
+
+/* 锁定 T9 九键左侧拼音栏选中的音节（如 "64426" 点 "mi" 变为 "mi'426"）。 */
+HENG_API int heng_pin_t9_syllable(heng_session_t session, const char* syllable);
+
+/* 按全局下标选词并取回待上屏文本（消费语义，out_commit 可为 NULL，非 NULL 时用 heng_free_string 释放）。 */
+HENG_API int heng_select_candidate_global(heng_session_t session, int index, char** out_commit);
+
+/* 设置/读取全局功能开关（如 "heng/english_priority"、"heng/emoji_candidates"、"heng/typo_correction"）。 */
+HENG_API int heng_set_feature(const char* key, int value);
+HENG_API int heng_get_feature(const char* key);
+
+/* 热重载共享/用户配置与持久化开关（跨进程设置同步）。 */
+HENG_API int heng_redeploy(void);
+
+/* 将用户词库 WAL 立即刷盘（不销毁引擎）。 */
+HENG_API int heng_flush_user_data(void);
+
+/* ---- 跨设备端到端加密剪贴板同步（v19；增量追加，兼容旧 ABI） ---- */
+
+/* 配置剪贴板同步开关与本地端到端加密口令（passphrase 传 NULL 保留现有口令）。 */
+HENG_API int heng_clipboard_set_config(int enabled, const char* passphrase);
+
+/* 读取剪贴板同步配置快照 JSON（不含口令明文），用 heng_free_string 释放。 */
+HENG_API int heng_clipboard_config(char** out_json);
+
+/* 端到端加密并推送纯文本到云剪贴板（含防回环指纹去重）。 */
+HENG_API int heng_clipboard_push(const char* text);
+
+/* 拉取并本地解密云剪贴板列表 JSON 数组，用 heng_free_string 释放。 */
+HENG_API int heng_clipboard_list(int limit, char** out_json);
+
+/* 置顶/取消置顶、删除单条、清空所有非置顶记录。 */
+HENG_API int heng_clipboard_pin(int64_t id, int pinned);
+HENG_API int heng_clipboard_delete(int64_t id);
+HENG_API int heng_clipboard_clear(void);
+
+/* 注册远程剪贴板到达回调（桌面端用于自动写入系统剪贴板）；传 NULL 注销。 */
+typedef void (*heng_clipboard_handler_fn)(void* ctx, const char* text,
+    const char* device_name, const char* platform);
+HENG_API void heng_set_clipboard_handler(heng_clipboard_handler_fn cb, void* ctx);
 
 /* ---- 错误 ---- */
 

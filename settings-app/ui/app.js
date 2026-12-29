@@ -662,12 +662,70 @@ function pageProfile() {
   if (s.last_error) rows.appendChild(row("上次错误", s.last_error, {}));
 
   // 管理后台：账号只有一套，这里登录拿到的令牌就是后台令牌，浏览器打开即已登录
-  if (logged) rows.appendChild(row("管理后台", "浏览器打开 · 免口令", {
+  if (logged) rows.appendChild(row("管理后台", "浏览器打开 · 免口令（含云剪贴板）", {
     click: async () => {
       const r = await ipc("sync.openAdmin");
       setToast(r.ok ? "已在浏览器里打开管理后台" : "打开失败：" + r.error, !r.ok);
     },
   }));
+
+  // 跨设备剪贴板同步（端到端加密 AES-256-GCM，口令仅存本机）
+  const clipOn = !!s.clipboard_enabled;
+  const clipHasPass = !!s.clipboard_has_passphrase;
+  rows.appendChild(row(
+    "跨设备剪贴板同步",
+    clipOn
+      ? (clipHasPass ? "已开启 · 端到端加密（手机/网页复制自动写入本机剪贴板）" : "已开启 · 请先在下方设置本地加密口令")
+      : "端到端加密纯文本同步 · 24h 自动过期 · 最多 50 条",
+    {
+      pill: clipOn,
+      onPill: async () => {
+        if (!logged) return openLogin();
+        if (!clipOn && !clipHasPass) {
+          return setToast("请先在下方设置本地加密口令并点击保存", true);
+        }
+        const next = !clipOn;
+        const r = await ipc("sync.clipboard", { enabled: next });
+        if (!r.ok) return setToast("切换失败：" + r.error, true);
+        if (S.runtime && S.runtime.sync) S.runtime.sync.clipboard_enabled = next;
+        render();
+        setToast(next ? "已开启跨设备剪贴板同步" : "已关闭跨设备剪贴板同步", false);
+      },
+    }
+  ));
+  {
+    const wrap = el("div", "apikey");
+    const inp = el("input");
+    inp.type = "password";
+    inp.placeholder = clipHasPass
+      ? "已保存本地口令（输入新口令可更换）"
+      : "与 Android / Web 一致的端到端加密口令";
+    inp.spellcheck = false;
+    const show = el("label", "apikey-show");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.onchange = () => { inp.type = cb.checked ? "text" : "password"; };
+    show.appendChild(cb);
+    show.appendChild(document.createTextNode("显示"));
+    const save = el("button", "", "保存并开启");
+    save.onclick = async () => {
+      const pass = inp.value;
+      if (!pass) return setToast("请输入剪贴板端到端加密口令", true);
+      const r = await ipc("sync.clipboard", { enabled: true, passphrase: pass });
+      if (!r.ok) return setToast("保存失败：" + r.error, true);
+      inp.value = "";
+      if (S.runtime && S.runtime.sync) {
+        S.runtime.sync.clipboard_enabled = true;
+        S.runtime.sync.clipboard_has_passphrase = true;
+      }
+      render();
+      setToast("剪贴板加密口令已保存在本机并开启同步", false);
+    };
+    wrap.appendChild(inp);
+    wrap.appendChild(show);
+    wrap.appendChild(save);
+    rows.appendChild(row("剪贴板加密口令", "", { extra: wrap }));
+  }
 
   // 斗图搜索 API Key：单独存 .heng/memecub.key，不进配置文件
   {

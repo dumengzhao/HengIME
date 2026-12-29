@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use heng_engine::{
-    InputScheme, KeyBinding, NativeEngine, NativeEngineConfig, Session as NativeSession,
+    AsciiComposerConfig, AsciiSwitchStyle, InputScheme, KeyBinding, NativeEngine,
+    NativeEngineConfig, Session as NativeSession,
 };
 
 use super::rime_ffi::{RimeConfig, RimeConfigIterator, RimeSessionId};
@@ -42,6 +43,7 @@ struct ParsedRuntimeConfig {
     active_scheme: InputScheme,
     page_size: usize,
     key_bindings: Vec<KeyBinding>,
+    ascii_composer: AsciiComposerConfig,
 }
 
 fn parse_runtime_config(shared_dir: Option<&Path>, user_dir: &Path) -> ParsedRuntimeConfig {
@@ -87,18 +89,58 @@ fn parse_runtime_config(shared_dir: Option<&Path>, user_dir: &Path) -> ParsedRun
         ));
     }
 
+    // 移动端持久化方案选择（<user_dir>/heng_schema.txt），跨重启与 iOS App Group 进程共享
+    if let Ok(saved) = std::fs::read_to_string(user_dir.join("heng_schema.txt")) {
+        if let Some(scheme) = InputScheme::from_schema_id(saved.trim()) {
+            active_scheme = scheme;
+        }
+    }
+
     // 解析 key_binder/bindings：若未配置则使用与设置页一致的默认预设
     let bindings_val = yaml_get_path(&default_yaml, "key_binder/bindings")
         .cloned()
         .unwrap_or_else(|| heng_dict::key_bindings::build_bindings(0, 0, 0));
     let key_bindings = parse_key_bindings(&bindings_val);
 
+    // 解析 ascii_composer（Shift / Control / Caps Lock 中英与大小写切换）
+    let ascii_composer = parse_ascii_composer(&default_yaml);
+
     ParsedRuntimeConfig {
         schemas,
         active_scheme,
         page_size,
         key_bindings,
+        ascii_composer,
     }
+}
+
+fn parse_ascii_composer(default_yaml: &serde_yaml::Value) -> AsciiComposerConfig {
+    let mut cfg = AsciiComposerConfig::default();
+    if let Some(b) = yaml_get_path(default_yaml, "ascii_composer/good_old_caps_lock")
+        .and_then(|v| v.as_bool())
+    {
+        cfg.good_old_caps_lock = b;
+    }
+    if let Some(serde_yaml::Value::Mapping(m)) =
+        yaml_get_path(default_yaml, "ascii_composer/switch_key")
+    {
+        for (k, v) in m {
+            let Some(ks) = k.as_str() else { continue };
+            let Some(vs) = v.as_str() else { continue };
+            let Some(kc) = AsciiComposerConfig::parse_key_name(ks) else {
+                continue;
+            };
+            let Some(style) = AsciiSwitchStyle::parse(vs) else {
+                continue;
+            };
+            if let Some(slot) = cfg.switch_key.iter_mut().find(|(existing, _)| *existing == kc) {
+                slot.1 = style;
+            } else {
+                cfg.switch_key.push((kc, style));
+            }
+        }
+    }
+    cfg
 }
 
 fn read_schema_display_name(
@@ -161,6 +203,7 @@ impl NativeBackend {
         ncfg.page_size = parsed.page_size;
         ncfg.scheme = parsed.active_scheme;
         ncfg.key_bindings = parsed.key_bindings;
+        ncfg.ascii_composer = parsed.ascii_composer;
 
         let engine = NativeEngine::open(ncfg).map_err(EngineError::Io)?;
         Ok(Self {
@@ -197,7 +240,22 @@ impl NativeBackend {
         let mut map = self.sessions.lock_unpoisoned();
         let sess = map.get_mut(&id).ok_or(EngineError::SessionNotFound(id))?;
         sess.set_scheme(scheme);
+        self.engine.set_scheme(scheme);
+        let _ = std::fs::write(self.user_dir.join("heng_schema.txt"), scheme.schema_id());
         Ok(true)
+    }
+
+    pub(super) fn select_default_schema(&self, schema_id: &str) -> bool {
+        let Some(scheme) = InputScheme::from_schema_id(schema_id) else {
+            return false;
+        };
+        self.engine.set_scheme(scheme);
+        let mut map = self.sessions.lock_unpoisoned();
+        for sess in map.values_mut() {
+            sess.set_scheme(scheme);
+        }
+        let _ = std::fs::write(self.user_dir.join("heng_schema.txt"), scheme.schema_id());
+        true
     }
 
     pub(super) fn create_session_id(&self) -> RimeSessionId {
@@ -240,14 +298,29 @@ impl NativeBackend {
 
     pub(super) fn redeploy(&self) {
         let parsed = parse_runtime_config(self.shared_dir.as_deref(), &self.user_dir);
+        let active_scheme = parsed.active_scheme;
         self.engine.update_runtime_config(
-            parsed.active_scheme,
+            active_scheme,
             parsed.page_size,
             parsed.key_bindings,
+            parsed.ascii_composer,
             None,
         );
         *self.schemas.write().unwrap_or_else(|e| e.into_inner()) = parsed.schemas;
         let _ = self.engine.redeploy();
+        let bindings = self.engine.key_bindings_arc();
+        let ascii_composer = self.engine.ascii_composer_arc();
+        let mut map = self.sessions.lock_unpoisoned();
+        for sess in map.values_mut() {
+            sess.set_scheme(active_scheme);
+            sess.set_key_bindings(bindings.clone());
+            sess.set_ascii_composer(ascii_composer.clone());
+            sync_feature_flags(sess);
+        }
+    }
+
+    pub(super) fn flush(&self) {
+        let _ = self.engine.flush();
     }
 
     pub(super) fn finalize(&self) {
@@ -356,6 +429,19 @@ impl NativeBackend {
             .map(|c| c.text.clone())
             .collect();
         Ok((items, hl_global, 0))
+    }
+
+    pub(super) fn get_t9_syllables(&self, id: RimeSessionId) -> Vec<String> {
+        let map = self.sessions.lock_unpoisoned();
+        map.get(&id)
+            .map(|s| s.t9_syllables().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn pin_t9_syllable(&self, id: RimeSessionId, syl: &str) -> Result<bool, EngineError> {
+        let mut map = self.sessions.lock_unpoisoned();
+        let sess = map.get_mut(&id).ok_or(EngineError::SessionNotFound(id))?;
+        Ok(sess.pin_t9_syllable(syl))
     }
 
     pub(super) fn get_commit(&self, id: RimeSessionId) -> Result<String, EngineError> {
@@ -733,7 +819,96 @@ fn load_merged_yaml(
 
 fn read_yaml_file(path: &Path) -> Option<serde_yaml::Value> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_yaml::from_str(&text).ok()
+    parse_yaml_tolerant(&text)
+}
+
+/// 兼容 `yaml-cpp` / Rime 的 YAML 解析：允许映射中出现重复键（例如 `squirrel.yaml`
+/// 底部追加第二段 `preset_color_schemes:` 时）并按后者合并覆盖前者，
+/// 避免 `serde_yaml::Value` 默认严格拒收重复键导致整份配置被静默丢弃。
+fn parse_yaml_tolerant(text: &str) -> Option<serde_yaml::Value> {
+    use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct MergingValue(serde_yaml::Value);
+
+    impl<'de> Deserialize<'de> for MergingValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct MergingVisitor;
+
+            impl<'de> Visitor<'de> for MergingVisitor {
+                type Value = MergingValue;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("any YAML value")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(MergingValue(serde_yaml::Value::Bool(v)))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(MergingValue(serde_yaml::Value::Number(v.into())))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(MergingValue(serde_yaml::Value::Number(v.into())))
+                }
+
+                fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                    Ok(MergingValue(serde_yaml::Value::Number(v.into())))
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(MergingValue(serde_yaml::Value::String(v.to_string())))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(MergingValue(serde_yaml::Value::String(v)))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(MergingValue(serde_yaml::Value::Null))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(MergingValue(serde_yaml::Value::Null))
+                }
+
+                fn visit_some<D: Deserializer<'de>>(
+                    self,
+                    deserializer: D,
+                ) -> Result<Self::Value, D::Error> {
+                    MergingValue::deserialize(deserializer)
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut vec = Vec::new();
+                    while let Some(elem) = seq.next_element::<MergingValue>()? {
+                        vec.push(elem.0);
+                    }
+                    Ok(MergingValue(serde_yaml::Value::Sequence(vec)))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut m = serde_yaml::Mapping::new();
+                    while let Some((k, v)) = map.next_entry::<MergingValue, MergingValue>()? {
+                        if let Some(existing) = m.get_mut(&k.0) {
+                            merge_yaml(existing, v.0);
+                        } else {
+                            m.insert(k.0, v.0);
+                        }
+                    }
+                    Ok(MergingValue(serde_yaml::Value::Mapping(m)))
+                }
+            }
+
+            deserializer.deserialize_any(MergingVisitor)
+        }
+    }
+
+    serde_yaml::from_str::<MergingValue>(text)
+        .ok()
+        .map(|mv| mv.0)
 }
 
 fn merge_yaml(dst: &mut serde_yaml::Value, src: serde_yaml::Value) {
@@ -799,5 +974,42 @@ fn yaml_set_path(root: &mut serde_yaml::Value, path: &str, val: serde_yaml::Valu
         } else {
             m.insert(key, val);
         }
+    }
+}
+
+#[cfg(test)]
+mod yaml_compat_tests {
+    use super::*;
+
+    #[test]
+    fn parse_yaml_tolerant_merges_duplicate_top_level_keys() {
+        let sample = r#"
+keyboard_layout: default
+style:
+  inline_preedit: true
+preset_color_schemes:
+  aqua:
+    name: Aqua
+preset_color_schemes:
+  heng_blue:
+    name: Heng Blue
+"#;
+        let val = parse_yaml_tolerant(sample).expect("duplicate YAML keys must parse");
+        assert_eq!(
+            yaml_get_path(&val, "keyboard_layout").and_then(|v| v.as_str()),
+            Some("default")
+        );
+        assert_eq!(
+            yaml_get_path(&val, "style/inline_preedit").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            yaml_get_path(&val, "preset_color_schemes/aqua/name").and_then(|v| v.as_str()),
+            Some("Aqua")
+        );
+        assert_eq!(
+            yaml_get_path(&val, "preset_color_schemes/heng_blue/name").and_then(|v| v.as_str()),
+            Some("Heng Blue")
+        );
     }
 }
