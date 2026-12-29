@@ -34,11 +34,12 @@ pub enum ShuangpinScheme {
     Ziguang,
 }
 
-/// 输入法拼音编码方案（全拼或双拼）。
+/// 输入法拼音编码方案（全拼、中文九键 T9 或双拼）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum InputScheme {
     #[default]
     Quanpin,
+    T9,
     Shuangpin(ShuangpinScheme),
 }
 
@@ -48,6 +49,7 @@ impl InputScheme {
         match id {
             "rime_ice" | "luna_pinyin" | "luna_pinyin_simp" | "luna_pinyin_tw"
             | "luna_quanpin" | "terra_pinyin" => Some(Self::Quanpin),
+            "t9" => Some(Self::T9),
             "double_pinyin" => Some(Self::Shuangpin(ShuangpinScheme::Natural)),
             "double_pinyin_flypy" => Some(Self::Shuangpin(ShuangpinScheme::Flypy)),
             "double_pinyin_mspy" => Some(Self::Shuangpin(ShuangpinScheme::Mspy)),
@@ -62,6 +64,7 @@ impl InputScheme {
     pub fn schema_id(self) -> &'static str {
         match self {
             Self::Quanpin => "rime_ice",
+            Self::T9 => "t9",
             Self::Shuangpin(s) => s.schema_id(),
         }
     }
@@ -69,6 +72,7 @@ impl InputScheme {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Quanpin => "雾凇拼音 (Native)",
+            Self::T9 => "中文九键 (Native)",
             Self::Shuangpin(s) => s.display_name(),
         }
     }

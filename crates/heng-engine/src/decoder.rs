@@ -324,7 +324,11 @@ pub fn decode_with_user(
 
     let best_end = (1..=n).rev().find(|&e| !dp[e].is_empty()).unwrap_or(0);
     let preedit = if best_end > 0 {
-        format_preedit(&graph.input, &dp[best_end][0].segs, best_end)
+        if graph.input.bytes().any(|b| b.is_ascii_digit()) {
+            format_t9_preedit(&graph.input, &dp[best_end][0].syls, &dp[best_end][0].segs, best_end)
+        } else {
+            format_preedit(&graph.input, &dp[best_end][0].segs, best_end)
+        }
     } else {
         graph.input.clone()
     };
@@ -607,6 +611,19 @@ fn has_non_abbrev_full_path(graph: &SyllableGraph) -> bool {
     reach[n]
 }
 
+#[inline]
+fn edge_penalty_for(graph: &SyllableGraph, kind: EdgeKind) -> f32 {
+    if graph.input.bytes().any(|b| b.is_ascii_digit()) {
+        match kind {
+            EdgeKind::Abbrev => -1.6,
+            EdgeKind::Prefix => -1.4,
+            other => other.penalty(),
+        }
+    } else {
+        kind.penalty()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_spans_from(
     dict: &Dict,
@@ -668,7 +685,7 @@ fn extract_spans_from(
                     continue;
                 }
 
-                let new_penalty = state.edge_penalty + edge.kind.penalty();
+                let new_penalty = state.edge_penalty + edge_penalty_for(graph, edge.kind);
                 let new_abbrev = state.abbrev_count + u8::from(is_non_exact_kind);
                 let new_fuzzy = state.fuzzy_count + u8::from(is_fuzzy_kind);
                 let mut new_segs = state.seg_ends;
@@ -857,7 +874,7 @@ fn extract_user_spans_from(
                 if is_fuzzy_kind && state.fuzzy_count >= MAX_FUZZY_PER_WORD {
                     continue;
                 }
-                let new_penalty = state.edge_penalty + edge.kind.penalty();
+                let new_penalty = state.edge_penalty + edge_penalty_for(graph, edge.kind);
                 let new_abbrev = state.abbrev_count + u8::from(is_non_exact_kind);
                 let new_fuzzy = state.fuzzy_count + u8::from(is_fuzzy_kind);
                 let mut new_segs = state.seg_ends;
@@ -1048,7 +1065,7 @@ fn match_compressed_tail(
         let ns = WalkState {
             pos: edge.to,
             node_idx: state.node_idx,
-            edge_penalty: state.edge_penalty + edge.kind.penalty(),
+            edge_penalty: state.edge_penalty + edge_penalty_for(graph, edge.kind),
             abbrev_count: state.abbrev_count + u8::from(is_non_exact_kind),
             fuzzy_count: state.fuzzy_count + u8::from(is_fuzzy_kind),
             syl_count: (syl_depth + 1) as u8,
@@ -1204,6 +1221,44 @@ fn format_preedit(input: &str, segs: &[(usize, usize)], interpreted_len: usize) 
             out.push(' ');
         }
         out.push_str(slice);
+    }
+    if interpreted_len < input.len() {
+        let tail = input[interpreted_len..].trim_start_matches('\'');
+        if !tail.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tail);
+        }
+    }
+    out
+}
+
+/// T9 九键预编辑格式化：按每个切分段实际键入的字符数精确截断音节（1 按键 = 1 字母），
+/// 避免 1 位声母简拼或半截前缀被展开成完整多字母音节导致输入/退格时字母跳变或变长。
+fn format_t9_preedit(
+    input: &str,
+    syls: &[SyllableId],
+    segs: &[(usize, usize)],
+    interpreted_len: usize,
+) -> String {
+    let mut out = String::with_capacity(input.len() + segs.len());
+    for (&id, &(from, to)) in syls.iter().zip(segs.iter()) {
+        let raw_seg = input[from..to].trim_matches('\'');
+        if raw_seg.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if raw_seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+            out.push_str(raw_seg);
+            continue;
+        }
+        let typed_len = raw_seg.bytes().filter(|&b| b != b'\'').count();
+        let syl = crate::syllable::syllable_str(id);
+        let take = typed_len.min(syl.len());
+        out.push_str(&syl[..take]);
     }
     if interpreted_len < input.len() {
         let tail = input[interpreted_len..].trim_start_matches('\'');

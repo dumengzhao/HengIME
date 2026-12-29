@@ -34,13 +34,90 @@ pub const XK_KP_DECIMAL: i32 = 0xffae;
 pub const XK_KP_DIVIDE: i32 = 0xffaf;
 pub const XK_KP_0: i32 = 0xffb0;
 pub const XK_KP_9: i32 = 0xffb9;
+pub const XK_SHIFT_L: i32 = 0xffe1;
+pub const XK_SHIFT_R: i32 = 0xffe2;
+pub const XK_CONTROL_L: i32 = 0xffe3;
+pub const XK_CONTROL_R: i32 = 0xffe4;
+pub const XK_CAPS_LOCK: i32 = 0xffe5;
 
 pub const MOD_SHIFT: i32 = 1 << 0;
+pub const MOD_LOCK: i32 = 1 << 1;
 pub const MOD_CONTROL: i32 = 1 << 2;
 pub const MOD_ALT: i32 = 1 << 3;
 pub const MOD_SUPER: i32 = 1 << 26;
 pub const MOD_RELEASE: i32 = 1 << 30;
 const MOD_MASK: i32 = MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_SUPER;
+
+/// `ascii_composer/switch_key` 切换行为（完全对齐 librime `AsciiComposer`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsciiSwitchStyle {
+    Noop,
+    Clear,
+    CommitCode,
+    CommitText,
+    InlineAscii,
+    SetAsciiMode,
+    UnsetAsciiMode,
+}
+
+impl AsciiSwitchStyle {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "noop" => Some(Self::Noop),
+            "clear" => Some(Self::Clear),
+            "commit_code" => Some(Self::CommitCode),
+            "commit_text" => Some(Self::CommitText),
+            "inline_ascii" => Some(Self::InlineAscii),
+            "set_ascii_mode" => Some(Self::SetAsciiMode),
+            "unset_ascii_mode" => Some(Self::UnsetAsciiMode),
+            _ => None,
+        }
+    }
+}
+
+/// 中西文切换与 Caps Lock 配置（对齐 `default.yaml` 的 `ascii_composer` 段）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsciiComposerConfig {
+    pub good_old_caps_lock: bool,
+    pub switch_key: Vec<(i32, AsciiSwitchStyle)>,
+}
+
+impl Default for AsciiComposerConfig {
+    fn default() -> Self {
+        Self {
+            good_old_caps_lock: true,
+            switch_key: vec![
+                (XK_CAPS_LOCK, AsciiSwitchStyle::Clear),
+                (XK_SHIFT_L, AsciiSwitchStyle::CommitCode),
+                (XK_SHIFT_R, AsciiSwitchStyle::Noop),
+                (XK_CONTROL_L, AsciiSwitchStyle::Noop),
+                (XK_CONTROL_R, AsciiSwitchStyle::Noop),
+            ],
+        }
+    }
+}
+
+impl AsciiComposerConfig {
+    pub fn style_for(&self, keycode: i32) -> AsciiSwitchStyle {
+        self.switch_key
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == keycode)
+            .map(|(_, s)| *s)
+            .unwrap_or(AsciiSwitchStyle::Noop)
+    }
+
+    pub fn parse_key_name(name: &str) -> Option<i32> {
+        match name.trim() {
+            "Shift_L" => Some(XK_SHIFT_L),
+            "Shift_R" => Some(XK_SHIFT_R),
+            "Control_L" => Some(XK_CONTROL_L),
+            "Control_R" => Some(XK_CONTROL_R),
+            "Caps_Lock" => Some(XK_CAPS_LOCK),
+            _ => None,
+        }
+    }
+}
 
 /// 快捷键生效时机（对齐 Rime `key_binder/bindings[].when`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +254,10 @@ pub struct Session {
     decode_opts: DecodeOptions,
     options: SessionOptions,
     key_bindings: Arc<Vec<KeyBinding>>,
+    ascii_composer: Arc<AsciiComposerConfig>,
+    pending_switch_key: Option<i32>,
+    caps_entered_ascii: bool,
+    inline_ascii: bool,
     punctuator: Punctuator,
     raw_input: String,
     /// 光标在 `raw_input` 中的字节偏移（始终在 `confirmed_bytes..=raw_input.len()`）。
@@ -188,6 +269,8 @@ pub struct Session {
     /// 当前全量候选列表与预编辑串
     preedit: String,
     candidates: Vec<Candidate>,
+    /// T9 九键左侧拼音筛选栏候选音节（非 T9 方案恒为空）
+    t9_syllables: Vec<String>,
     /// 当前页号（0-based）与页内高亮（0-based）
     page_no: usize,
     highlighted: usize,
@@ -250,6 +333,29 @@ impl Session {
         options: SessionOptions,
         key_bindings: Arc<Vec<KeyBinding>>,
     ) -> Self {
+        Self::full_with_config(
+            dict,
+            userdb,
+            aux,
+            syllabify_opts,
+            decode_opts,
+            options,
+            key_bindings,
+            Arc::new(AsciiComposerConfig::default()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn full_with_config(
+        dict: Arc<Dict>,
+        userdb: Option<Arc<RwLock<UserDb>>>,
+        aux: Arc<AuxAssets>,
+        syllabify_opts: SyllabifyOptions,
+        decode_opts: DecodeOptions,
+        options: SessionOptions,
+        key_bindings: Arc<Vec<KeyBinding>>,
+        ascii_composer: Arc<AsciiComposerConfig>,
+    ) -> Self {
         Self {
             dict,
             userdb,
@@ -258,6 +364,10 @@ impl Session {
             decode_opts,
             options,
             key_bindings,
+            ascii_composer,
+            pending_switch_key: None,
+            caps_entered_ascii: false,
+            inline_ascii: false,
             punctuator: Punctuator::default(),
             raw_input: String::new(),
             caret_pos: 0,
@@ -266,6 +376,7 @@ impl Session {
             typed_since_select: 0,
             preedit: String::new(),
             candidates: Vec::new(),
+            t9_syllables: Vec::new(),
             page_no: 0,
             highlighted: 0,
             pending_commit: String::new(),
@@ -283,6 +394,10 @@ impl Session {
 
     pub fn set_key_bindings(&mut self, bindings: Arc<Vec<KeyBinding>>) {
         self.key_bindings = bindings;
+    }
+
+    pub fn set_ascii_composer(&mut self, cfg: Arc<AsciiComposerConfig>) {
+        self.ascii_composer = cfg;
     }
 
     pub fn scheme(&self) -> InputScheme {
@@ -327,6 +442,10 @@ impl Session {
         match name {
             "ascii_mode" => {
                 self.options.ascii_mode = value;
+                if !value {
+                    self.caps_entered_ascii = false;
+                }
+                self.inline_ascii = false;
             }
             "ascii_punct" => self.options.ascii_punct = value,
             "full_shape" => self.options.full_shape = value,
@@ -406,9 +525,12 @@ impl Session {
         }
     }
 
-    /// 判断在当前组合前缀下是否接受输入字符（支持全拼/双拼/大写英文/计算器/金额/Unicode/V模式）。
+    /// 判断在当前组合前缀下是否接受输入字符（支持全拼/双拼/中文九键 T9/大写英文/计算器/金额/Unicode/V模式）。
     fn accepts_input_char(&self, ch: char) -> bool {
         if ch.is_ascii_alphabetic() || ch == '\'' {
+            return true;
+        }
+        if self.options.scheme == InputScheme::T9 && matches!(ch, '2'..='9') {
             return true;
         }
         // 微软/搜狗/紫光双拼用 `;` 作韵母 `ing`：仅当组合中且当前未分隔尾部段为奇数长度时吸收
@@ -443,6 +565,7 @@ impl Session {
         if !self.is_composing() {
             return false;
         }
+        let mut t9_prev_preedit: Option<(String, char)> = None;
         if !self.confirmed.is_empty()
             && (self.caret_pos <= self.confirmed_bytes
                 || (self.typed_since_select == 0 && self.caret_pos == self.raw_input.len()))
@@ -452,15 +575,193 @@ impl Session {
                 self.caret_pos = self.raw_input.len();
             }
         } else if self.caret_pos > 0 {
+            // T9 模式下若退格紧邻左侧栏锁定的 `<letters>'`，先解锁还原为对应 T9 数字串
+            if self.options.scheme == InputScheme::T9
+                && self.caret_pos > self.confirmed_bytes
+                && self.raw_input.as_bytes()[self.caret_pos - 1] == b'\''
+            {
+                let mut start = self.caret_pos - 1;
+                while start > self.confirmed_bytes
+                    && self.raw_input.as_bytes()[start - 1].is_ascii_alphabetic()
+                {
+                    start -= 1;
+                }
+                if start < self.caret_pos - 1 {
+                    let digits = crate::t9::syllable_to_t9(&self.raw_input[start..self.caret_pos - 1]);
+                    self.raw_input.replace_range(start..self.caret_pos, &digits);
+                    self.caret_pos = start + digits.len();
+                    self.page_no = 0;
+                    self.highlighted = 0;
+                    self.recompute();
+                    return true;
+                }
+            }
             let pos = self.caret_pos - 1;
-            self.raw_input.remove(pos);
+            let at_end = self.caret_pos == self.raw_input.len();
+            let removed = self.raw_input.remove(pos);
+            if self.options.scheme == InputScheme::T9 && at_end && !self.preedit.is_empty() {
+                t9_prev_preedit = Some((self.preedit.clone(), removed));
+            }
             self.caret_pos = pos;
             self.typed_since_select = self.typed_since_select.saturating_sub(1);
         }
         self.page_no = 0;
         self.highlighted = 0;
         self.recompute();
+
+        // T9 退格稳定性：删除末尾数字时，若将退格前的预编辑串精确删去末尾 1 个字母后
+        // 仍与剩余 T9 数字串逐位对应，则保留该逐字缩短的拼音展示，避免退格时前面的字母来回跳变。
+        if let Some((prev, removed)) = t9_prev_preedit {
+            if !self.raw_input.is_empty() && self.confirmed_bytes < self.raw_input.len() {
+                let candidate_preedit = if removed == '\'' {
+                    prev.trim_end().to_string()
+                } else {
+                    trim_last_non_space_char(&prev)
+                };
+                if !candidate_preedit.is_empty()
+                    && t9_preedit_matches_raw(&candidate_preedit, &self.raw_input[self.confirmed_bytes..])
+                {
+                    self.preedit = candidate_preedit;
+                }
+            }
+        }
         true
+    }
+
+    fn apply_composition_action(&mut self, style: AsciiSwitchStyle) {
+        if !self.is_composing() {
+            return;
+        }
+        match style {
+            AsciiSwitchStyle::Clear => self.clear(),
+            AsciiSwitchStyle::CommitCode => {
+                let raw = self.raw_input.clone();
+                self.clear();
+                self.pending_commit.push_str(&raw);
+            }
+            AsciiSwitchStyle::CommitText => {
+                let _ = self.commit_composition();
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_ascii_switch(&mut self, style: AsciiSwitchStyle) -> bool {
+        match style {
+            AsciiSwitchStyle::Noop => false,
+            AsciiSwitchStyle::SetAsciiMode => {
+                self.apply_composition_action(AsciiSwitchStyle::CommitCode);
+                self.options.ascii_mode = true;
+                self.caps_entered_ascii = false;
+                self.inline_ascii = false;
+                true
+            }
+            AsciiSwitchStyle::UnsetAsciiMode => {
+                self.options.ascii_mode = false;
+                self.caps_entered_ascii = false;
+                self.inline_ascii = false;
+                true
+            }
+            AsciiSwitchStyle::InlineAscii => {
+                if self.is_composing() && !self.options.ascii_mode {
+                    self.inline_ascii = !self.inline_ascii;
+                    self.recompute();
+                } else {
+                    self.options.ascii_mode = !self.options.ascii_mode;
+                    self.caps_entered_ascii = false;
+                    self.inline_ascii = false;
+                }
+                true
+            }
+            AsciiSwitchStyle::Clear
+            | AsciiSwitchStyle::CommitCode
+            | AsciiSwitchStyle::CommitText => {
+                self.apply_composition_action(style);
+                self.options.ascii_mode = !self.options.ascii_mode;
+                self.caps_entered_ascii = false;
+                self.inline_ascii = false;
+                true
+            }
+        }
+    }
+
+    /// 处理 `ascii_composer` 修饰键（Left/Right Shift、Control、Caps Lock），返回 `Some(handled)`
+    /// 表示该事件已由 `ascii_composer` 终结处理；`None` 表示继续走常规按键链路。
+    fn process_ascii_composer(&mut self, keycode: i32, modifier: i32) -> Option<bool> {
+        let is_release = (modifier & MOD_RELEASE) != 0;
+
+        // 1. Caps Lock 键（macOS Squirrel 在状态翻转前发送 XK_CAPS_LOCK）
+        if keycode == XK_CAPS_LOCK {
+            self.pending_switch_key = None;
+            if is_release {
+                return Some(false);
+            }
+            let style = self.ascii_composer.style_for(XK_CAPS_LOCK);
+            if self.ascii_composer.good_old_caps_lock {
+                let caps_was_on = (modifier & MOD_LOCK) != 0;
+                if !caps_was_on {
+                    // 刚开启 Caps Lock：清理/提交当前组词；若配置非 noop 则联动进入 ascii_mode
+                    if style != AsciiSwitchStyle::Noop {
+                        self.apply_composition_action(style);
+                        if !self.options.ascii_mode {
+                            self.options.ascii_mode = true;
+                            self.caps_entered_ascii = true;
+                        }
+                    } else if self.is_composing() {
+                        self.clear();
+                    }
+                } else {
+                    // 关闭 Caps Lock：仅当本轮是由 Caps Lock 自动切入英文时恢复中文
+                    if style != AsciiSwitchStyle::Noop && self.caps_entered_ascii {
+                        self.options.ascii_mode = false;
+                        self.caps_entered_ascii = false;
+                    }
+                }
+                // 返回 false 让系统正常翻转硬件 Caps Lock 指示灯
+                return Some(false);
+            } else if style != AsciiSwitchStyle::Noop {
+                return Some(self.apply_ascii_switch(style));
+            }
+            return Some(false);
+        }
+
+        // 2. Shift / Control 单键独按切换中英（按下记录，无其他键打断且松开时触发）
+        let self_mod_bit = match keycode {
+            XK_SHIFT_L | XK_SHIFT_R => Some(MOD_SHIFT),
+            XK_CONTROL_L | XK_CONTROL_R => Some(MOD_CONTROL),
+            _ => None,
+        };
+        if let Some(own_bit) = self_mod_bit {
+            if is_release {
+                let matched = self.pending_switch_key == Some(keycode);
+                self.pending_switch_key = None;
+                if matched {
+                    let style = self.ascii_composer.style_for(keycode);
+                    let _ = self.apply_ascii_switch(style);
+                }
+                // 与 librime AsciiComposer 对齐：修饰键松开一律返回 false（kNoop），
+                // 确保修饰键释放事件仍正常流向 macOS/Qt 宿主，外壳通过 rimeUpdate 感知 ascii_mode 变化。
+                return Some(false);
+            } else {
+                // 若同时按着 Caps Lock 或其他修饰键（如 Ctrl+Shift / Cmd+Shift / Shift_L+Shift_R），
+                // 视为组合键而非单键独按
+                let other_mods = (modifier & (MOD_MASK | MOD_LOCK)) & !own_bit;
+                let another_pending =
+                    self.pending_switch_key.is_some() && self.pending_switch_key != Some(keycode);
+                if other_mods != 0 || another_pending {
+                    self.pending_switch_key = None;
+                } else if self.ascii_composer.style_for(keycode) != AsciiSwitchStyle::Noop {
+                    self.pending_switch_key = Some(keycode);
+                }
+                return Some(false);
+            }
+        }
+
+        // 3. 任何非切换键按下都会取消已记录的修饰键独按状态（例如 Shift+A 不应误切中英）
+        if !is_release {
+            self.pending_switch_key = None;
+        }
+        None
     }
 
     /// 处理单个 X11 keysym 按键事件，返回 `true` 表示已消费（不透传给宿主应用）。
@@ -469,8 +770,35 @@ impl Session {
     }
 
     fn process_key_inner(&mut self, keycode: i32, modifier: i32, allow_bindings: bool) -> bool {
-        // 忽略松键事件
+        // 先经过 ascii_composer 处理修饰键按下/释放与 Caps Lock
+        if allow_bindings {
+            if let Some(res) = self.process_ascii_composer(keycode, modifier) {
+                return res;
+            }
+        }
+
+        // 忽略其余松键事件
         if (modifier & MOD_RELEASE) != 0 {
+            return false;
+        }
+
+        let has_ctrl = (modifier & MOD_CONTROL) != 0;
+        let has_alt = (modifier & MOD_ALT) != 0;
+        let has_super = (modifier & MOD_SUPER) != 0;
+        let has_caps = (modifier & MOD_LOCK) != 0;
+
+        // good_old_caps_lock 下，只要硬件 Caps Lock 处于开启状态（MOD_LOCK 置位），
+        // 可打印 ASCII 按键一律放行给宿主系统直接输出大写（或 Shift+Caps 的小写），不进入中文组词。
+        if has_caps
+            && self.ascii_composer.good_old_caps_lock
+            && !has_ctrl
+            && !has_alt
+            && !has_super
+            && (0x20..=0x7e).contains(&keycode)
+        {
+            if self.is_composing() {
+                self.clear();
+            }
             return false;
         }
 
@@ -510,13 +838,52 @@ impl Session {
             }
         }
 
-        let has_ctrl = (modifier & MOD_CONTROL) != 0;
-        let has_alt = (modifier & MOD_ALT) != 0;
-        let has_super = (modifier & MOD_SUPER) != 0;
-
         // Alt / Super 快捷键直接透传
         if has_alt || has_super {
             return false;
+        }
+
+        // inline_ascii 临时英文模式（Shift_L: inline_ascii 时）
+        if self.inline_ascii && !has_ctrl {
+            match keycode {
+                XK_RETURN => {
+                    let raw = self.raw_input.clone();
+                    self.clear();
+                    self.inline_ascii = false;
+                    self.pending_commit.push_str(&raw);
+                    return true;
+                }
+                XK_ESCAPE => {
+                    self.clear();
+                    self.inline_ascii = false;
+                    return true;
+                }
+                XK_BACKSPACE => {
+                    let ok = self.backspace();
+                    if !self.is_composing() {
+                        self.inline_ascii = false;
+                    }
+                    return ok;
+                }
+                0x20..=0x7e => {
+                    let ch = (keycode as u8) as char;
+                    let pos = self.caret_pos.min(self.raw_input.len());
+                    self.raw_input.insert(pos, ch);
+                    self.caret_pos = pos + 1;
+                    self.preedit = self.raw_input.clone();
+                    self.candidates = vec![Candidate {
+                        text: self.raw_input.clone(),
+                        canonical_text: self.raw_input.clone(),
+                        comment: None,
+                        consumed_bytes: self.raw_input.len(),
+                        syls: Vec::new(),
+                        score: 0.0,
+                        kind: CandidateKind::Auxiliary,
+                    }];
+                    return true;
+                }
+                _ => {}
+            }
         }
 
         // Ctrl 组合键：仅拦截组合中的 Ctrl+Return / Ctrl+Delete / Ctrl+BackSpace
@@ -664,6 +1031,16 @@ impl Session {
                 _ => {}
             }
 
+            // T9 中文九键模式：2..=9 为编码输入键，1 为分词符 `'`（对齐 t9.schema.yaml）
+            if self.options.scheme == InputScheme::T9 {
+                if (b'2' as i32..=b'9' as i32).contains(&keycode) {
+                    return self.push_char((keycode as u8) as char);
+                }
+                if keycode == b'1' as i32 {
+                    return self.push_char('\'');
+                }
+            }
+
             // 数字选词 1..=9
             if (b'1' as i32..=b'9' as i32).contains(&keycode) {
                 let page_idx = (keycode - b'1' as i32) as usize;
@@ -690,6 +1067,9 @@ impl Session {
 
         // --- 空闲非组合态 ---
         if let Some(ch) = char::from_u32(keycode as u32) {
+            if self.options.scheme == InputScheme::T9 && matches!(ch, '2'..='9') {
+                return self.push_char(ch);
+            }
             if ch.is_ascii_alphabetic() {
                 return self.push_char(ch);
             }
@@ -948,6 +1328,7 @@ impl Session {
         self.typed_since_select = 0;
         self.preedit.clear();
         self.candidates.clear();
+        self.t9_syllables.clear();
         self.page_no = 0;
         self.highlighted = 0;
     }
@@ -972,6 +1353,70 @@ impl Session {
     #[inline]
     pub fn all_candidates(&self) -> &[Candidate] {
         &self.candidates
+    }
+
+    /// T9 九键左侧拼音筛选栏的候选音节列表。
+    #[inline]
+    pub fn t9_syllables(&self) -> &[String] {
+        &self.t9_syllables
+    }
+
+    /// 锁定 T9 九键当前首个未锁定数字段的拼音音节（如 `64426` 点 `mi` → `mi'426`）。
+    pub fn pin_t9_syllable(&mut self, syl: &str) -> bool {
+        if self.options.scheme != InputScheme::T9 || !self.is_composing() {
+            return false;
+        }
+        let clean: String = syl
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        if clean.is_empty() || crate::syllable::lookup_syllable(&clean).is_none() {
+            return false;
+        }
+        let rem = &self.raw_input[self.confirmed_bytes..];
+        let bytes = rem.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                i += 1;
+                continue;
+            }
+            if bytes[i].is_ascii_alphabetic() {
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                continue;
+            }
+            if matches!(bytes[i], b'2'..=b'9') {
+                let d_start = i;
+                while i < bytes.len() && matches!(bytes[i], b'2'..=b'9') {
+                    i += 1;
+                }
+                let digits = &rem[d_start..i];
+                let code = crate::t9::syllable_to_t9(&clean);
+                let replace_len = if digits.starts_with(&code) {
+                    code.len()
+                } else if code.starts_with(digits) {
+                    digits.len()
+                } else {
+                    return false;
+                };
+                let abs_start = self.confirmed_bytes + d_start;
+                let abs_end = abs_start + replace_len;
+                let mut replacement = String::with_capacity(clean.len() + 1);
+                replacement.push_str(&clean);
+                replacement.push('\'');
+                self.raw_input.replace_range(abs_start..abs_end, &replacement);
+                self.caret_pos = self.raw_input.len();
+                self.page_no = 0;
+                self.highlighted = 0;
+                self.recompute();
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     #[inline]
@@ -1064,6 +1509,7 @@ impl Session {
     }
 
     fn recompute(&mut self) {
+        self.t9_syllables.clear();
         if self.raw_input.is_empty() || self.confirmed_bytes >= self.raw_input.len() {
             self.preedit.clear();
             self.candidates.clear();
@@ -1161,9 +1607,10 @@ impl Session {
             return;
         }
 
-        // 2. 拼音主解码（融合静态 .hdict + 动态 UserDb；自动适配全拼或 7 种双拼方案）
+        // 2. 拼音主解码（融合静态 .hdict + 动态 UserDb；自动适配全拼、中文九键 T9 或 7 种双拼方案）
         let graph = match self.options.scheme {
             InputScheme::Quanpin => SyllableGraph::build(rem, self.syllabify_opts),
+            InputScheme::T9 => SyllableGraph::build_t9(rem, self.syllabify_opts),
             InputScheme::Shuangpin(sp) => SyllableGraph::build_shuangpin(rem, sp, self.syllabify_opts),
         };
         let decoded = match &self.userdb {
@@ -1182,6 +1629,12 @@ impl Session {
         };
 
         let mut cands = decoded.candidates;
+
+        if self.options.scheme == InputScheme::T9 {
+            let pinned_cnt = crate::t9::count_pinned_prefix_syllables(rem);
+            let syl_refs: Vec<&[SyllableId]> = cands.iter().take(12).map(|c| c.syls.as_slice()).collect();
+            self.t9_syllables = crate::t9::sidebar_syllables(rem, pinned_cnt, &syl_refs, 12);
+        }
 
         // 3. 长词优先滤镜（对齐 rime_ice `long_word_filter`: count=2, idx=4）
         apply_long_word_filter(&mut cands, 2, 3);
@@ -1218,8 +1671,11 @@ impl Session {
             }
         }
 
-        // 6. 英文词库 + 中英混输（受设置页 `english_priority` 开关控制）
-        if rem.bytes().all(|b| b.is_ascii_alphanumeric()) && rem.len() >= 2 {
+        // 6. 英文词库 + 中英混输（受设置页 `english_priority` 开关控制；T9 纯数字不走英文查词）
+        if self.options.scheme != InputScheme::T9
+            && rem.bytes().all(|b| b.is_ascii_alphanumeric())
+            && rem.len() >= 2
+        {
             let en_hits = self.aux.english.query(rem, 6);
             if !en_hits.is_empty() {
                 let lower = rem.to_ascii_lowercase();
@@ -1825,4 +2281,169 @@ mod tests {
         assert!(sess.simulate_key_sequence("wozneme"));
         assert_eq!(sess.context().candidates[0].text, "我怎么");
     }
+
+    #[test]
+    fn t9_preedit_tracks_exact_length_and_backspaces_letter_by_letter() {
+        let mut b = DictBuilder::new();
+        let mut add = |py: &str, w: &str, wt: u32| {
+            let syls: Vec<_> = py
+                .split_whitespace()
+                .map(|s| lookup_syllable(s).unwrap())
+                .collect();
+            b.add_entry(&syls, w, wt, 0);
+        };
+        add("ni", "你", 10_000_000);
+        add("hao", "好", 8_000_000);
+        add("ni hao", "你好", 500_000);
+        add("mei", "没", 12_000_000);
+        add("men", "们", 15_000_000);
+        add("zhong", "中", 6_000_000);
+        add("guo", "国", 5_000_000);
+        add("zhong guo", "中国", 1_500_000);
+        add("xin", "新", 9_000_000);
+        add("yi", "一", 20_000_000);
+        add("wo", "我", 25_000_000);
+
+        let (bytes, _) = b.build_bytes();
+        let dict = Arc::new(Dict::from_bytes(bytes).unwrap());
+        let mut opts = SessionOptions::default();
+        opts.scheme = InputScheme::T9;
+        let mut sess = Session::full(
+            dict,
+            None,
+            Arc::new(AuxAssets::empty()),
+            SyllabifyOptions::default(),
+            DecodeOptions::default(),
+            opts,
+        );
+
+        // 1. 键入 64426 (ni hao)：每按一个键，非空格长度严格等于已输入位数，不再暴涨为 men/hao
+        for (idx, ch) in "64426".chars().enumerate() {
+            assert!(sess.push_char(ch));
+            let non_space = sess.context().preedit.chars().filter(|c| !c.is_whitespace()).count();
+            assert_eq!(non_space, idx + 1, "step {} preedit={}", idx + 1, sess.context().preedit);
+        }
+        assert_eq!(sess.context().preedit, "ni hao");
+        assert_eq!(sess.context().candidates[0].text, "你好");
+
+        // 逐个退格：必须严格逐字母递减 ni hao -> ni ha -> ni h -> ni -> n -> ""
+        for expected in ["ni ha", "ni h", "ni", "n", ""] {
+            assert!(sess.backspace());
+            assert_eq!(sess.context().preedit, expected);
+        }
+
+        // 2. 键入 94664486 (zhong guo) 并逐个退格，不得跳变为 xin/yi/w
+        sess.push_str("94664486");
+        assert_eq!(sess.context().preedit, "zhong guo");
+        for expected in ["zhong gu", "zhong g", "zhong", "zhon", "zho", "zh", "z", ""] {
+            assert!(sess.backspace());
+            assert_eq!(sess.context().preedit, expected);
+        }
+    }
+
+    #[test]
+    fn ascii_composer_handles_shift_toggle_chords_and_caps_lock() {
+        let mut b = DictBuilder::new();
+        let ni = lookup_syllable("ni").unwrap();
+        let hao = lookup_syllable("hao").unwrap();
+        b.add_entry(&[ni], "你", 10_000_000, 0);
+        b.add_entry(&[hao], "好", 8_000_000, 0);
+        b.add_entry(&[ni, hao], "你好", 500_000, 0);
+        let (bytes, _) = b.build_bytes();
+        let dict = Arc::new(Dict::from_bytes(bytes).unwrap());
+
+        let mut sess = Session::new(dict.clone());
+        assert!(!sess.get_option("ascii_mode"));
+
+        // 1. 独按 Left Shift 按下+松开：切换英文模式，再次独按切回中文（松键与 librime 对齐返回 false）
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_SHIFT));
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_RELEASE));
+        assert!(sess.get_option("ascii_mode"));
+        // 英文模式下按键放行给宿主系统
+        assert!(!sess.process_key('a' as i32, 0));
+
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_SHIFT));
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_RELEASE));
+        assert!(!sess.get_option("ascii_mode"));
+
+        // 2. Shift+A 组合键输入大写字母：松开 Shift 时绝不能误切英文模式
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_SHIFT));
+        assert!(sess.process_key('A' as i32, MOD_SHIFT));
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_RELEASE));
+        assert!(!sess.get_option("ascii_mode"));
+        sess.clear();
+
+        // 3. 组词中途独按 Left Shift（commit_code）：上屏原始拼音并切入英文模式
+        sess.push_str("nihao");
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_SHIFT));
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_RELEASE));
+        assert_eq!(sess.take_commit().as_deref(), Some("nihao"));
+        assert!(sess.get_option("ascii_mode"));
+        // 切回中文
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_SHIFT));
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_RELEASE));
+        assert!(!sess.get_option("ascii_mode"));
+
+        // 4. Caps Lock (good_old_caps_lock=true, Caps_Lock=clear)：
+        //    开启时清组词并切入英文，大写字母直接放行；关闭时自动恢复中文
+        sess.push_str("ni");
+        assert!(!sess.process_key(XK_CAPS_LOCK, 0)); // 开启前 MOD_LOCK == 0
+        assert!(!sess.is_composing());
+        assert!(sess.get_option("ascii_mode"));
+        assert!(!sess.process_key('A' as i32, MOD_LOCK)); // 放行输出 A
+        assert!(!sess.process_key(XK_CAPS_LOCK, MOD_LOCK)); // 关闭前 MOD_LOCK != 0
+        assert!(!sess.get_option("ascii_mode"));
+        assert!(sess.process_key('n' as i32, 0)); // 恢复中文组词
+        sess.clear();
+
+        // 5. Caps_Lock=noop + good_old_caps_lock=true：
+        //    即便不切 ascii_mode，只要 MOD_LOCK 置位，按键仍直接放行输出大写
+        let noop_caps = Arc::new(AsciiComposerConfig {
+            good_old_caps_lock: true,
+            switch_key: vec![
+                (XK_CAPS_LOCK, AsciiSwitchStyle::Noop),
+                (XK_SHIFT_L, AsciiSwitchStyle::CommitCode),
+            ],
+        });
+        sess.set_ascii_composer(noop_caps);
+        assert!(!sess.process_key(XK_CAPS_LOCK, 0));
+        assert!(!sess.get_option("ascii_mode"));
+        assert!(!sess.process_key('A' as i32, MOD_LOCK));
+        assert!(!sess.is_composing());
+    }
+}
+
+fn trim_last_non_space_char(s: &str) -> String {
+    let mut trimmed = s.trim_end().to_string();
+    trimmed.pop();
+    trimmed.trim_end().to_string()
+}
+
+fn t9_preedit_matches_raw(preedit: &str, rem_raw: &str) -> bool {
+    let mut raw_iter = rem_raw.bytes().filter(|&b| b != b'\'');
+    for b in preedit.bytes() {
+        if b.is_ascii_whitespace() || b == b'\'' {
+            continue;
+        }
+        let Some(rb) = raw_iter.next() else {
+            return false;
+        };
+        if rb.is_ascii_alphabetic() {
+            if !b.eq_ignore_ascii_case(&rb) {
+                return false;
+            }
+        } else if rb.is_ascii_digit() {
+            let mapped = if b.is_ascii_digit() {
+                Some(b)
+            } else {
+                crate::t9::char_to_t9_digit(b)
+            };
+            if mapped != Some(rb) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    raw_iter.next().is_none()
 }

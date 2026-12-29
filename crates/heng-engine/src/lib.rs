@@ -63,6 +63,7 @@ pub mod opencc;
 pub mod session;
 pub mod shuangpin;
 pub mod syllable;
+pub mod t9;
 pub mod userdb;
 
 pub use aux::{AuxAssets, AuxCandidate, Punctuator};
@@ -78,7 +79,10 @@ pub use engine::{NativeEngine, NativeEngineConfig, ENGINE_VERSION};
 pub use english::EnglishDict;
 pub use lunar::{gregorian_to_lunar, LunarDate};
 pub use opencc::OpenCc;
-pub use session::{KeyBinding, KeyBindingAction, Session, SessionContext, SessionOptions};
+pub use session::{
+    AsciiComposerConfig, AsciiSwitchStyle, KeyBinding, KeyBindingAction, Session, SessionContext,
+    SessionOptions, MOD_LOCK, XK_CAPS_LOCK, XK_CONTROL_L, XK_CONTROL_R, XK_SHIFT_L, XK_SHIFT_R,
+};
 pub use shuangpin::{InputScheme, ShuangpinScheme, ShuangpinTable};
 pub use syllable::{
     lookup_syllable, prefix_range, syllable_str, EdgeKind, FuzzyConfig, GraphEdge,

@@ -522,6 +522,11 @@ impl SyllableGraph {
         }
     }
 
+    /// 将 T9 九宫格数字串（可混合左侧栏锁定的小写拼音音节与 `'` 分词符）构造成音节 DAG。
+    pub fn build_t9(raw_input: &str, opts: SyllabifyOptions) -> Self {
+        crate::t9::build_t9_graph(raw_input, opts)
+    }
+
     /// 构造双拼输入串的音节 DAG（全 7 种雾凇双拼方案通用）。
     ///
     /// - 每组 2 字节双拼键生成 `EdgeKind::Full`（及模糊音 `EdgeKind::Fuzzy`）边；

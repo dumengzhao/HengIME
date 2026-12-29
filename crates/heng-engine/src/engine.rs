@@ -12,7 +12,7 @@ use crate::compiler::{
 };
 use crate::decoder::DecodeOptions;
 use crate::dict::Dict;
-use crate::session::{KeyBinding, Session, SessionOptions};
+use crate::session::{AsciiComposerConfig, KeyBinding, Session, SessionOptions};
 use crate::shuangpin::InputScheme;
 use crate::syllable::{FuzzyConfig, SyllabifyOptions};
 use crate::userdb::UserDb;
@@ -30,6 +30,7 @@ pub struct NativeEngineConfig {
     pub scheme: InputScheme,
     pub page_size: usize,
     pub key_bindings: Vec<KeyBinding>,
+    pub ascii_composer: AsciiComposerConfig,
 }
 
 impl NativeEngineConfig {
@@ -43,6 +44,7 @@ impl NativeEngineConfig {
             scheme: InputScheme::Quanpin,
             page_size: 5,
             key_bindings: Vec::new(),
+            ascii_composer: AsciiComposerConfig::default(),
         }
     }
 }
@@ -60,24 +62,51 @@ pub struct NativeEngine {
     scheme: RwLock<InputScheme>,
     page_size: RwLock<usize>,
     key_bindings: RwLock<Arc<Vec<KeyBinding>>>,
+    ascii_composer: RwLock<Arc<AsciiComposerConfig>>,
 }
 
 impl NativeEngine {
     /// 打开或自动编译 `.hdict`，同时加载 `UserDb` 与全套 `AuxAssets`。
-    /// - 首次启动：若 `<user_data_dir>/build/rime_ice.hdict` 不存在或源词典有更新，约 1.0 秒完成编译；
+    /// - 移动端预编译模式：若 `<shared_data_dir>/build/rime_ice.hdict` 已存在且无 `cn_dicts` 源表，
+    ///   直接零拷贝 `mmap` 共享只读 `.hdict`（零编译、零磁盘拷贝、< 0.1 ms 启动，iOS 扩展零脏页）；
+    /// - 桌面端首次启动：若 `<user_data_dir>/build/rime_ice.hdict` 不存在或源词典有更新，约 1.0 秒完成编译；
     /// - 后续启动：直接 `mmap` 加载，< 0.1 ms 完成词典就绪！
     pub fn open(config: NativeEngineConfig) -> io::Result<Self> {
         fs::create_dir_all(&config.user_data_dir)?;
         let build_dir = config.user_data_dir.join("build");
         fs::create_dir_all(&build_dir)?;
-        let hdict_path = build_dir.join("rime_ice.hdict");
+        let user_hdict = build_dir.join("rime_ice.hdict");
+        let shared_hdict = config
+            .shared_data_dir
+            .as_deref()
+            .map(|s| s.join("build").join("rime_ice.hdict"));
+        let has_cn_sources = config
+            .shared_data_dir
+            .as_deref()
+            .map(|s| s.join("cn_dicts").is_dir())
+            .unwrap_or(false);
 
-        let need_compile = should_recompile(
-            &hdict_path,
-            config.shared_data_dir.as_deref(),
-            &config.user_data_dir,
-            &config.compile_opts,
-        );
+        let (hdict_path, prebuilt_readonly) = if !user_hdict.exists()
+            && shared_hdict.as_ref().is_some_and(|p| p.is_file())
+            && !has_cn_sources
+        {
+            (shared_hdict.unwrap(), true)
+        } else {
+            (user_hdict, false)
+        };
+
+        let need_compile = if prebuilt_readonly {
+            false
+        } else if !has_cn_sources && hdict_path.is_file() {
+            false
+        } else {
+            should_recompile(
+                &hdict_path,
+                config.shared_data_dir.as_deref(),
+                &config.user_data_dir,
+                &config.compile_opts,
+            )
+        };
         if need_compile {
             let shared = config.shared_data_dir.as_deref().ok_or_else(|| {
                 io::Error::new(
@@ -96,7 +125,10 @@ impl NativeEngine {
 
         let dict = match Dict::open(&hdict_path) {
             Ok(d) => Arc::new(d),
-            Err(_) => {
+            Err(open_err) => {
+                if !has_cn_sources {
+                    return Err(open_err);
+                }
                 // 若磁盘缓存版本不兼容（如从 v1 升到 v2），自动重新编译一次
                 let shared = config.shared_data_dir.as_deref().ok_or_else(|| {
                     io::Error::new(
@@ -104,14 +136,15 @@ impl NativeEngine {
                         "corrupt hdict and no shared_data_dir to rebuild",
                     )
                 })?;
+                let target = build_dir.join("rime_ice.hdict");
                 compile_rime_ice_with_user(
                     shared,
                     Some(&config.user_data_dir),
-                    &hdict_path,
+                    &target,
                     &config.compile_opts,
                 )?;
-                write_hdict_manifest(&hdict_path, shared, &config.user_data_dir, &config.compile_opts);
-                Arc::new(Dict::open(&hdict_path)?)
+                write_hdict_manifest(&target, shared, &config.user_data_dir, &config.compile_opts);
+                Arc::new(Dict::open(&target)?)
             }
         };
 
@@ -139,6 +172,7 @@ impl NativeEngine {
             scheme: RwLock::new(config.scheme),
             page_size: RwLock::new(config.page_size.max(1)),
             key_bindings: RwLock::new(Arc::new(config.key_bindings)),
+            ascii_composer: RwLock::new(Arc::new(config.ascii_composer)),
         })
     }
 
@@ -166,20 +200,40 @@ impl NativeEngine {
         *self.scheme.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 热更新运行时参数（方案 / 页大小 / 快捷键 / 纠错开关），供设置页重部署时调用。
+    pub fn set_scheme(&self, scheme: InputScheme) {
+        *self.scheme.write().unwrap_or_else(|e| e.into_inner()) = scheme;
+    }
+
+    /// 热更新运行时参数（方案 / 页大小 / 快捷键 / 中英切换 / 纠错开关），供设置页重部署时调用。
     pub fn update_runtime_config(
         &self,
         scheme: InputScheme,
         page_size: usize,
         key_bindings: Vec<KeyBinding>,
+        ascii_composer: AsciiComposerConfig,
         enable_typo: Option<bool>,
     ) {
         *self.scheme.write().unwrap_or_else(|e| e.into_inner()) = scheme;
         *self.page_size.write().unwrap_or_else(|e| e.into_inner()) = page_size.max(1);
         *self.key_bindings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(key_bindings);
+        *self.ascii_composer.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(ascii_composer);
         if let Some(typo) = enable_typo {
             self.syllabify_opts.write().unwrap_or_else(|e| e.into_inner()).enable_typo = typo;
         }
+    }
+
+    pub fn key_bindings_arc(&self) -> Arc<Vec<KeyBinding>> {
+        self.key_bindings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn ascii_composer_arc(&self) -> Arc<AsciiComposerConfig> {
+        self.ascii_composer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 创建新输入会话（零磁盘 I/O，共享只读词典与用户词库）。
@@ -190,12 +244,9 @@ impl NativeEngine {
             ..Default::default()
         };
         let syl_opts = *self.syllabify_opts.read().unwrap_or_else(|e| e.into_inner());
-        let bindings = self
-            .key_bindings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        Session::full_with_bindings(
+        let bindings = self.key_bindings_arc();
+        let ascii_composer = self.ascii_composer_arc();
+        Session::full_with_config(
             self.dict(),
             Some(self.userdb.clone()),
             self.aux(),
@@ -203,22 +254,29 @@ impl NativeEngine {
             DecodeOptions::default(),
             opts,
             bindings,
+            ascii_composer,
         )
     }
 
     /// 重新编译 `.hdict` 并热替换内存中的词典与辅助资产（不中断现有进程）。
+    /// 若共享目录无 `cn_dicts` 源表（移动端预编译 `.hdict` 分发模式），仅刷新辅助资产与配置。
     pub fn redeploy(&self) -> io::Result<Option<CompileStats>> {
         let stats = if let Some(ref shared) = self.shared_data_dir {
-            let s = compile_rime_ice_with_user(
-                shared,
-                Some(&self.user_data_dir),
-                &self.hdict_path,
-                &self.compile_opts,
-            )?;
-            write_hdict_manifest(&self.hdict_path, shared, &self.user_data_dir, &self.compile_opts);
-            let new_dict = Arc::new(Dict::open(&self.hdict_path)?);
-            *self.dict.write().unwrap_or_else(|e| e.into_inner()) = new_dict;
-            Some(s)
+            if shared.join("cn_dicts").is_dir() {
+                let target = self.user_data_dir.join("build").join("rime_ice.hdict");
+                let s = compile_rime_ice_with_user(
+                    shared,
+                    Some(&self.user_data_dir),
+                    &target,
+                    &self.compile_opts,
+                )?;
+                write_hdict_manifest(&target, shared, &self.user_data_dir, &self.compile_opts);
+                let new_dict = Arc::new(Dict::open(&target)?);
+                *self.dict.write().unwrap_or_else(|e| e.into_inner()) = new_dict;
+                Some(s)
+            } else {
+                None
+            }
         } else {
             None
         };
