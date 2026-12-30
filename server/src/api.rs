@@ -386,11 +386,27 @@ async fn get_profile(
         .into_response())
 }
 
-/// PUT /api/account/profiles/{installation_id} —— 整份覆盖本设备的配置备份。
+#[derive(Deserialize)]
+struct PutProfileQuery {
+    /// `if_absent=1` / `if_absent=true`：仅在该设备尚无云端备份时写入；
+    /// 已有备份时直接跳过不覆盖（用于固定硬件 ID 设备重装后首次登录的基线备份，
+    /// 防止空白本地配置把云端已有备份盖掉）。
+    #[serde(default)]
+    if_absent: Option<String>,
+}
+
+impl PutProfileQuery {
+    fn if_absent(&self) -> bool {
+        matches!(self.if_absent.as_deref(), Some("1") | Some("true"))
+    }
+}
+
+/// PUT /api/account/profiles/{installation_id} —— 整份覆盖（或 `if_absent=1` 仅首次写入）本设备的配置备份。
 async fn put_profile(
     State(state): State<AppState>,
     Extension(acc): Extension<db::Account>,
     Path(installation_id): Path<String>,
+    Query(q): Query<PutProfileQuery>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     if !valid_installation_id(&installation_id) {
@@ -417,6 +433,18 @@ async fn put_profile(
     {
         return Err(err_device_revoked());
     }
+    if q.if_absent() {
+        if let Some((existing, updated_at)) = db::get_profile(&conn, acc.id, &installation_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Ok(Json(json!({
+                "ok": true,
+                "skipped": true,
+                "updated_at": updated_at,
+                "size": existing.len(),
+            })));
+        }
+    }
     let already_exists = db::has_profile(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if !already_exists {
@@ -433,6 +461,7 @@ async fn put_profile(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({
         "ok": true,
+        "skipped": false,
         "updated_at": updated_at,
         "size": payload.len(),
     })))

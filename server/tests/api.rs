@@ -840,6 +840,26 @@ async fn device_profiles_are_per_device_and_scoped_to_account() {
     assert_eq!(got["version"], 1);
     assert!(got["files"]["weasel.custom.yaml"].as_str().unwrap().contains("font_point_size: 18"));
 
+    // if_absent=1：已有备份时不覆盖（防固定硬件 ID 设备重装登录后被空白本地配置盖掉）
+    let skip_res: serde_json::Value = ureq::put(&format!(
+        "{}/api/account/profiles/{id}?if_absent=1",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {ta}"))
+    .send_string(r#"{"version":1,"files":{}}"#)
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(skip_res["skipped"], true);
+    let still = api_json(&srv, &ta, &format!("/api/account/profiles/{id}"));
+    assert!(
+        still["files"]["weasel.custom.yaml"]
+            .as_str()
+            .unwrap()
+            .contains("font_point_size: 18"),
+        "if_absent=1 不得覆盖已有备份"
+    );
+
     // 列表带设备名与大小
     let list = api_json(&srv, &ta, "/api/account/profiles");
     let arr = list["profiles"].as_array().unwrap();

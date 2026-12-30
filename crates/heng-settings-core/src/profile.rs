@@ -142,13 +142,20 @@ pub fn build(user: &Path) -> Doc {
     }
 }
 
-/// 上传本机配置（整份覆盖本设备的那一份）。
-pub fn save(user: &Path) -> Result<i64, String> {
+fn save_with_mode(user: &Path, if_absent: bool) -> Result<i64, String> {
     let (server, token) = sync_login(user).ok_or("还没登录同步账号")?;
     let id = installation_id(user).ok_or("读不到 installation_id")?;
     let body = serde_json::to_string(&build(user)).map_err(|e| e.to_string())?;
+    let url = if if_absent {
+        format!(
+            "{}/api/account/profiles/{id}?if_absent=1",
+            server.trim_end_matches('/')
+        )
+    } else {
+        format!("{}/api/account/profiles/{id}", server.trim_end_matches('/'))
+    };
     let resp: serde_json::Value = agent()
-        .put(&format!("{}/api/account/profiles/{id}", server.trim_end_matches('/')))
+        .put(&url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
         .send_string(&body)
@@ -158,6 +165,16 @@ pub fn save(user: &Path) -> Result<i64, String> {
     resp.get("updated_at")
         .and_then(|x| x.as_i64())
         .ok_or_else(|| "服务端没有返回更新时间".to_string())
+}
+
+/// 上传本机配置（整份覆盖本设备的那一份）。
+pub fn save(user: &Path) -> Result<i64, String> {
+    save_with_mode(user, false)
+}
+
+/// 仅在云端尚无本设备备份时上传基线配置（固定硬件 ID 设备重装登录后避免空白覆盖旧备份）。
+pub fn save_if_absent(user: &Path) -> Result<i64, String> {
+    save_with_mode(user, true)
 }
 
 /// 列出本账号下所有设备的配置备份。
@@ -236,7 +253,7 @@ pub fn apply(user: &Path, doc: &Doc) -> Result<usize, String> {
 /// 设置改动后延迟上传（合并连续改动：只让最后一次真正发请求）。
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub fn spawn_save(user: &Path) {
+fn spawn_save_inner(user: &Path, if_absent: bool) {
     let user = user.to_path_buf();
     let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
@@ -245,8 +262,17 @@ pub fn spawn_save(user: &Path) {
         if SAVE_SEQ.load(Ordering::SeqCst) != seq {
             return;
         }
-        let _ = save(&user);
+        let _ = save_with_mode(&user, if_absent);
     });
+}
+
+pub fn spawn_save(user: &Path) {
+    spawn_save_inner(user, false);
+}
+
+/// 登录后延迟上传基线配置：云端已有该设备备份时跳过不覆盖。
+pub fn spawn_save_if_absent(user: &Path) {
+    spawn_save_inner(user, true);
 }
 
 #[cfg(test)]

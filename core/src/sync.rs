@@ -83,22 +83,52 @@ pub fn platform_tag() -> &'static str {
     }
 }
 
-/// 主机名（小写、仅保留字母数字与 `-_`）。Windows 只有 COMPUTERNAME，
-/// Unix 惯例 HOSTNAME；都取不到时 "unknown"。
+#[cfg(unix)]
+fn unix_gethostname() -> Option<String> {
+    extern "C" {
+        fn gethostname(name: *mut std::os::raw::c_char, len: usize) -> std::os::raw::c_int;
+    }
+    let mut buf = [0u8; 128];
+    if unsafe { gethostname(buf.as_mut_ptr() as *mut std::os::raw::c_char, buf.len() - 1) } != 0 {
+        return None;
+    }
+    let cs = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+    let s = cs.to_str().ok()?;
+    let t = s.trim().trim_end_matches(".local");
+    if t.is_empty() || t.eq_ignore_ascii_case("localhost") || t.eq_ignore_ascii_case("localhost.localdomain") {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// 主机名（小写、仅保留字母数字与 `-_`），用于拼接 `installation_id`。
+/// Windows 读 COMPUTERNAME；Unix 先读 HOSTNAME 再走系统调用 `gethostname`
+/// （macOS IMK 与 Linux 桌面输入法进程默认不继承 `$HOSTNAME`）；移动端回退
+/// `HENG_DEVICE_NAME`；都取不到时 `"unknown"`。
 pub fn hostname() -> String {
     for var in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(v) = std::env::var(var) {
-            if !v.trim().is_empty() {
-                return sanitize_host(&v);
+            let t = v.trim().trim_end_matches(".local");
+            if !t.is_empty() && !t.eq_ignore_ascii_case("localhost") {
+                return sanitize_host(t);
             }
+        }
+    }
+    #[cfg(unix)]
+    if let Some(h) = unix_gethostname() {
+        return sanitize_host(&h);
+    }
+    if let Ok(v) = std::env::var("HENG_DEVICE_NAME") {
+        if !v.trim().is_empty() {
+            return sanitize_host(&v);
         }
     }
     "unknown".into()
 }
 
-/// 面向跨设备剪贴板展示的人类可读设备名：优先 `HENG_DEVICE_NAME`（移动端可传机型），
-/// 其次环境变量，再次 Unix `gethostname`（macOS IMK 进程不继承 `$HOSTNAME`），
-/// 最后回退友好平台名。不改变 `hostname()`，避免影响 `installation_id`。
+/// 面向设备列表与跨设备剪贴板展示的人类可读设备名：优先 `HENG_DEVICE_NAME`（移动端可传机型），
+/// 其次环境变量，再次 Unix `gethostname`（macOS IMK / Linux GUI 不继承 `$HOSTNAME`），
+/// 最后回退友好平台名。
 pub fn device_display_name() -> String {
     if let Ok(v) = std::env::var("HENG_DEVICE_NAME") {
         let t = v.trim();
@@ -109,28 +139,14 @@ pub fn device_display_name() -> String {
     for var in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(v) = std::env::var(var) {
             let t = v.trim().trim_end_matches(".local");
-            if !t.is_empty() {
+            if !t.is_empty() && !t.eq_ignore_ascii_case("localhost") {
                 return t.chars().take(48).collect();
             }
         }
     }
     #[cfg(unix)]
-    {
-        extern "C" {
-            fn gethostname(name: *mut std::os::raw::c_char, len: usize) -> std::os::raw::c_int;
-        }
-        let mut buf = [0u8; 128];
-        if unsafe { gethostname(buf.as_mut_ptr() as *mut std::os::raw::c_char, buf.len() - 1) } == 0
-        {
-            if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(&buf) {
-                if let Ok(s) = cs.to_str() {
-                    let t = s.trim().trim_end_matches(".local");
-                    if !t.is_empty() && t != "localhost" {
-                        return t.chars().take(48).collect();
-                    }
-                }
-            }
-        }
+    if let Some(h) = unix_gethostname() {
+        return h.chars().take(48).collect();
     }
     match platform_tag() {
         "macos" => "Mac".into(),
@@ -165,19 +181,38 @@ fn sanitize_host(s: &str) -> String {
     }
 }
 
-/// `<platform>-<hostname>-<6位大写十六进制>`。
-/// 取代 librime 自生成的 UUID：可读，且管理页面与本地同步目录都能直接看出
-/// 是哪台机器（SYNC-PLAN §3）。
+/// 生成设备 `installation_id`：
+/// - 优先基于本机硬件/系统唯一标识确定性派生 `<platform>-<12位大写十六进制>`
+///   （删 `installation.yaml` 或重装后保持完全一致，见 `device_id.rs`）；
+/// - 仅当极少数环境取不到硬件标识时，回退为随机 `<platform>-<hostname>-<6位大写十六进制>`。
 pub fn generate_installation_id() -> String {
+    if let Some(hw) = crate::device_id::hardware_installation_id(platform_tag()) {
+        return hw;
+    }
     let mut bytes = [0u8; 4];
     getrandom::fill(&mut bytes).expect("系统随机数源不可用");
     let n = u32::from_be_bytes(bytes) & 0x00ff_ffff;
     format!("{}-{}-{:06X}", platform_tag(), hostname(), n)
 }
 
-/// 是否已是 core 生成的格式（末段 6 位十六进制、至少三段）。
-/// 用于把 librime 遗留的 UUID 换成可读 id，且不反复重写。
+/// 是否为新版硬件派生格式（`<platform>-<12位十六进制>`）。
+fn is_hardware_installation_id(s: &str) -> bool {
+    let Some((prefix, tail)) = s.split_once('-') else {
+        return false;
+    };
+    matches!(
+        prefix,
+        "windows" | "macos" | "linux" | "android" | "ios" | "harmony" | "unknown"
+    ) && tail.len() == 12
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 是否已是 core 生成的格式（新版硬件 `<platform>-<12hex>` 或旧版 `<platform>-<host>-<6hex>`）。
+/// 用于在无硬件源兜底时判断 `installation.yaml` 里是否已有可用 ID，不反复重写。
 fn is_heng_installation_id(s: &str) -> bool {
+    if is_hardware_installation_id(s) {
+        return true;
+    }
     let parts: Vec<&str> = s.split('-').collect();
     parts.len() >= 3
         && parts
@@ -186,10 +221,9 @@ fn is_heng_installation_id(s: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// 读 installation.yaml 的 `installation_id`；是 librime UUID 或缺格式时
-/// 生成可读 id 并写回（保留文件其余键）。librime 的 InstallationUpdate 任务
-/// 每次 sync 都会重读该文件并用作 `user_id`，快照即落到
-/// `sync/<installation_id>/`。
+/// 确保 `installation.yaml` 持有本机 `installation_id`（保留文件其余键）：
+/// - 能取到硬件指纹时，始终以确定性硬件 ID 为准（删文件/重装/从旧随机 ID 升级均自动对齐）；
+/// - 取不到硬件指纹时，回退保留既有合法 ID 或生成随机 ID 落盘。
 pub fn ensure_installation_id(user_dir: &Path) -> String {
     let path = user_dir.join("installation.yaml");
     let mut map: serde_yaml::Mapping = std::fs::read_to_string(&path)
@@ -202,13 +236,21 @@ pub fn ensure_installation_id(user_dir: &Path) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if is_heng_installation_id(&existing) {
+
+    let desired = if let Some(hw) = crate::device_id::hardware_installation_id(platform_tag()) {
+        if existing == hw {
+            return hw;
+        }
+        hw
+    } else if is_heng_installation_id(&existing) {
         return existing;
-    }
-    let id = generate_installation_id();
+    } else {
+        generate_installation_id()
+    };
+
     map.insert(
         serde_yaml::Value::from("installation_id"),
-        serde_yaml::Value::from(id.clone()),
+        serde_yaml::Value::from(desired.clone()),
     );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -216,7 +258,7 @@ pub fn ensure_installation_id(user_dir: &Path) -> String {
     if let Ok(text) = serde_yaml::to_string(&serde_yaml::Value::Mapping(map)) {
         let _ = std::fs::write(&path, text);
     }
-    id
+    desired
 }
 
 // ---- 配置与状态 ----
@@ -622,8 +664,9 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
     start_timer(shared);
     shared.request_run();
     wake_clip_poller(shared);
-    // 登录成功先存一份基线配置：新设备/重装后不必等到改设置才有备份
-    heng_settings_core::profile::spawn_save(&user_dir);
+    // 登录成功尝试存一份基线配置（if_absent=1：云端已有本机旧备份时不覆盖，
+    // 防止固定硬件 ID 设备重装登录后把云端配置盖成空配置）
+    heng_settings_core::profile::spawn_save_if_absent(&user_dir);
     Ok(())
 }
 
@@ -967,6 +1010,8 @@ fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
         if let Err(outcome) = merge_locked(shared) {
             return outcome;
         }
+        // 重装恢复目录合并完毕立即清理，后续轮次不再重复导入
+        let _ = std::fs::remove_dir_all(restore_dir_for(&shared.sync_root(), &id));
         // 合并已完成：此时删 pending-merge 标记（趁门闩还在、尚无新会话，
         // 避免第 4 步上传期间 session_pull 新写的标记被第 5 步误删）
         let _ = std::fs::remove_file(shared.pending_path());
@@ -1036,7 +1081,7 @@ fn register_device(
 ) -> Result<(), SyncError> {
     let body = serde_json::json!({
         "installation_id": id,
-        "display_name": hostname(),
+        "display_name": device_display_name(),
         "platform": platform_tag(),
     });
     agent
@@ -1045,6 +1090,25 @@ fn register_device(
         .send_json(&body)
         .map_err(|e| classify_http(e, "设备注册失败"))?;
     Ok(())
+}
+
+/// 重装后恢复本机云端词库快照用的临时子目录（放在 `sync/` 下参与合并，合并后即删）。
+fn restore_dir_for(sync_root: &Path, self_id: &str) -> PathBuf {
+    sync_root.join(format!("_restore_{self_id}"))
+}
+
+/// 本机 `sync/<self_id>/` 是否已存在至少一份非空词库快照。
+/// 返回 `false` 说明刚重装或清过本地目录，首次同步必须先拉回云端 `self_id` 的旧快照，
+/// 防止随后导出空库把云端旧快照覆盖清空。
+fn has_local_self_snapshots(sync_root: &Path, self_id: &str) -> bool {
+    let dir = sync_root.join(self_id);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|ent| {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        is_sync_file(&name) && ent.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+    })
 }
 
 fn pull_snapshots(
@@ -1063,13 +1127,22 @@ fn pull_snapshots(
         .map_err(|e| SyncError::Other(format!("manifest 解析失败: {e}")))?;
 
     let sync_root = shared.sync_root();
+    let need_self_restore = !has_local_self_snapshots(&sync_root, self_id);
     let mut count = 0usize;
-    for dev in manifest.devices.iter().filter(|d| d.installation_id != self_id) {
+    for dev in &manifest.devices {
+        let target_dir = if dev.installation_id == self_id {
+            if !need_self_restore {
+                continue;
+            }
+            restore_dir_for(&sync_root, self_id)
+        } else {
+            sync_root.join(&dev.installation_id)
+        };
         for f in &dev.files {
             if !is_sync_file(&f.name) {
                 continue;
             }
-            let dest = sync_root.join(&dev.installation_id).join(&f.name);
+            let dest = target_dir.join(&f.name);
             // 本地已有且 sha 一致 → 不传输（§7 开销约束）
             if let Ok(local) = std::fs::read(&dest) {
                 if !f.sha256.is_empty() && sha256_hex(&local) == f.sha256 {
@@ -1793,11 +1866,19 @@ mod tests {
     fn installation_id_format() {
         let id = generate_installation_id();
         assert!(id.starts_with(&format!("{}-", platform_tag())));
-        assert!(id.contains(&format!("-{}-", hostname())));
-        let tail = id.rsplit('-').next().unwrap();
-        assert_eq!(tail.len(), 6);
-        assert!(tail.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(is_heng_installation_id(&id));
+        if is_hardware_installation_id(&id) {
+            let tail = id.split_once('-').unwrap().1;
+            assert_eq!(tail.len(), 12);
+            assert!(tail.bytes().all(|b| b.is_ascii_hexdigit()));
+            // 同一设备连续生成必须完全一致
+            assert_eq!(generate_installation_id(), id);
+        } else {
+            assert!(id.contains(&format!("-{}-", hostname())));
+            let tail = id.rsplit('-').next().unwrap();
+            assert_eq!(tail.len(), 6);
+            assert!(tail.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
     }
 
     #[test]
@@ -1807,6 +1888,9 @@ mod tests {
         assert!(!is_heng_installation_id(""));
         assert!(!is_heng_installation_id("win-a-1A2B3")); // 末段 5 位
         assert!(is_heng_installation_id("windows-dmz-pc-1A2B3C"));
+        assert!(is_heng_installation_id("macos-9F3A1C7B2E4D"));
+        assert!(is_hardware_installation_id("macos-9F3A1C7B2E4D"));
+        assert!(!is_hardware_installation_id("windows-dmz-pc-1A2B3C"));
     }
 
     #[test]
@@ -1827,6 +1911,32 @@ mod tests {
         assert!(text.contains("distribution_code_name: heng"));
         assert!(text.contains("rime_version"));
         assert!(text.contains(&id));
+        // 删除 installation.yaml 后重建：在可取到硬件 ID 的平台上必须算出同一个 ID
+        std::fs::remove_file(dir.join("installation.yaml")).unwrap();
+        let id_after_delete = ensure_installation_id(&dir);
+        if crate::device_id::hardware_installation_id(platform_tag()).is_some() {
+            assert_eq!(id_after_delete, id, "删除 installation.yaml 后硬件 ID 必须不变");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_fresh_install_missing_local_snapshots() {
+        let dir = std::env::temp_dir().join(format!("heng-sync-self-snap-{}", now_unix()));
+        let sync_root = dir.join("sync");
+        let self_id = "macos-9F3A1C7B2E4D";
+        assert!(!has_local_self_snapshots(&sync_root, self_id));
+        std::fs::create_dir_all(sync_root.join(self_id)).unwrap();
+        // 只有空目录或非快照文件仍视为刚重装
+        std::fs::write(sync_root.join(self_id).join("installation.yaml"), "x").unwrap();
+        assert!(!has_local_self_snapshots(&sync_root, self_id));
+        // 有非空 .userdb.txt 快照后视为已有本地基线
+        std::fs::write(
+            sync_root.join(self_id).join("rime_ice.userdb.txt"),
+            "# Rime user dictionary\n",
+        )
+        .unwrap();
+        assert!(has_local_self_snapshots(&sync_root, self_id));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

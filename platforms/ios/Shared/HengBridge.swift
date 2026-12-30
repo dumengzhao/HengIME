@@ -1,4 +1,8 @@
 import Foundation
+import Security
+#if canImport(UIKit)
+import UIKit
+#endif
 import HengCore
 
 public enum HengKeysym {
@@ -108,6 +112,9 @@ public enum HengPaths {
     private static let heightLevelKey = "heng_keyboard_height_level"
     private static let recentEmojisKey = "heng_recent_emojis_v1"
     private static let quickPhrasesKey = "heng_quick_phrases_v1"
+    private static let deviceHwIdKey = "heng_device_hw_id_v1"
+    private static let keychainService = "im.heng.ime.device-id"
+    private static let keychainAccount = "hardware-id"
 
     private static let defaultQuickPhrases: [String] = [
         "好的，收到！",
@@ -233,6 +240,80 @@ public enum HengPaths {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
+
+    private static func readKeychainDeviceId() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let id = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !id.isEmpty else {
+            return nil
+        }
+        return id
+    }
+
+    private static func saveKeychainDeviceId(_ id: String) {
+        guard let data = id.data(using: .utf8) else { return }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+        ]
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let status = SecItemUpdate(baseQuery as CFDictionary, attrs as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
+    /// 跨卸载重装稳定的 iOS 设备标识：
+    /// 优先共享 App Group 保持主 App 与键盘扩展一致；卸载重装后从 Keychain 恢复；
+    /// 首次安装采用 `identifierForVendor`（同厂商 App/扩展共享）并双写至 Keychain + App Group。
+    public static func stableHardwareDeviceId() -> String {
+        let defaults = sharedDefaults()
+        if let saved = defaults.string(forKey: deviceHwIdKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            if readKeychainDeviceId() == nil {
+                saveKeychainDeviceId(saved)
+            }
+            return saved
+        }
+        if let fromKeychain = readKeychainDeviceId() {
+            defaults.set(fromKeychain, forKey: deviceHwIdKey)
+            return fromKeychain
+        }
+        let fresh: String
+        #if canImport(UIKit)
+        fresh = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        #else
+        fresh = UUID().uuidString
+        #endif
+        saveKeychainDeviceId(fresh)
+        defaults.set(fresh, forKey: deviceHwIdKey)
+        return fresh
+    }
+
+    public static func deviceDisplayName() -> String {
+        #if canImport(UIKit)
+        let name = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        #endif
+        return "iPhone / iPad"
+    }
 }
 
 public final class HengBridge {
@@ -254,6 +335,12 @@ public final class HengBridge {
             initError = "未找到预编译词典 rime-shared/build/rime_ice.hdict"
             return false
         }
+        // 在 heng_create 之前注入稳定硬件 ID 与设备名，确保 installation_id 跨重装一致
+        let hwId = HengPaths.stableHardwareDeviceId()
+        setenv("HENG_DEVICE_ID", hwId, 1)
+        let devName = HengPaths.deviceDisplayName()
+        setenv("HENG_DEVICE_NAME", devName, 1)
+
         let userDir = HengPaths.userDataDir()
         let rc = sharedDir.path.withCString { sPtr in
             userDir.path.withCString { uPtr in

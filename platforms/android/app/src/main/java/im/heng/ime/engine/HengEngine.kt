@@ -2,6 +2,7 @@ package im.heng.ime.engine
 
 import android.content.Context
 import android.os.Build
+import android.provider.Settings
 import android.system.Os
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -52,6 +53,14 @@ object HengEngine {
                     val model = Build.MODEL?.trim().orEmpty()
                     if (model.isNotEmpty()) {
                         Os.setenv("HENG_DEVICE_NAME", model, true)
+                    }
+                    // API 26+ ANDROID_ID 绑定「设备 + 应用签名」，清数据与卸载重装后保持不变
+                    val androidId = Settings.Secure.getString(
+                        context.applicationContext.contentResolver,
+                        Settings.Secure.ANDROID_ID
+                    )?.trim().orEmpty()
+                    if (androidId.isNotEmpty()) {
+                        Os.setenv("HENG_DEVICE_ID", androidId, true)
                     }
                 }
                 val dirs = HengAssetManager.ensureExtracted(context.applicationContext)
