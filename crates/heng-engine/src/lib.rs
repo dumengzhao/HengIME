@@ -52,7 +52,7 @@ pub(crate) mod fxhash {
     pub type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 }
 
-pub mod aux;
+pub mod aux_assets;
 pub mod compiler;
 pub mod decoder;
 pub mod dict;
@@ -66,7 +66,7 @@ pub mod syllable;
 pub mod t9;
 pub mod userdb;
 
-pub use aux::{AuxAssets, AuxCandidate, Punctuator};
+pub use aux_assets::{AuxAssets, AuxCandidate, Punctuator};
 pub use compiler::{
     compile_rime_ice_dir, compile_rime_ice_with_user, resolve_dict_tables, CompileOptions,
     CompileStats, DictBuilder, DictTableSpec,

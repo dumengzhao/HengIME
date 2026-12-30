@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use crate::aux::{to_full_shape, AuxAssets, Punctuator};
+use crate::aux_assets::{to_full_shape, AuxAssets, Punctuator};
 use crate::decoder::{decode_with_user, Candidate, CandidateKind, DecodeOptions};
 use crate::dict::Dict;
 use crate::fxhash::FxHashSet;

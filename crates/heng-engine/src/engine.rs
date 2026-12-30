@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
-use crate::aux::AuxAssets;
+use crate::aux_assets::AuxAssets;
 use crate::compiler::{
     compile_rime_ice_with_user, resolve_dict_tables, CompileOptions, CompileStats,
 };
