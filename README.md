@@ -75,7 +75,7 @@ HengIME/
 │   ├── src/                   engine · capi · ui · settings · sync · server · global
 │   └── include/heng.h         C ABI 头文件（供各端外壳 include）
 │
-├── server/                   heng-sync-server：词库同步服务端（axum + SQLite）
+├── server/                   heng-server：账号 / 同步 / 配置备份服务端（axum + SQLite）
 │
 ├── shells/                  自研外壳
 │   └── linux/fcitx5/          fcitx5 addon
@@ -112,7 +112,7 @@ HengIME/
 | M7 | Linux 外壳：fcitx5 addon | 可用 |
 | M2 | 设置界面：HTML 设置页优先（`settings-app` / 进程内 `settings_http`）+ core 内置九页 Slint 回落 | 已上线 |
 | M6 | macOS 外壳：Squirrel 改造，NSPanel 贴帧 + 自绘候选窗 | 可用 |
-| M3 | 词库与数据同步（账号 + 服务端方案）：core sync + heng-sync-server + CLI + 设置页 | core/服务端/测试已完成，移动端接入待各端外壳 |
+| M3 | 词库与数据同步（账号 + 服务端方案）：core sync + heng-server + CLI + 设置页 | core/服务端/测试已完成，移动端接入待各端外壳 |
 | M-P3 | Android 外壳：aarch64 交叉编译 + JNI + IMS 骨架 + 原生键盘 | 未开始 |
 | M-P3.5 | iOS 外壳：Custom Keyboard Extension（UIKit 键盘 + 候选栏） | 未开始，需 Apple Developer 账号 |
 | M4 | 鸿蒙外壳 | 未开始 |

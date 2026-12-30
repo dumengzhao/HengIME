@@ -650,6 +650,9 @@ fn run_cmds(eng: &Engine) {
     let Ok(text) = std::fs::read_to_string(&path) else { return };
     let _ = std::fs::remove_file(&path);
 
+    // 设置页通过 cmd 改的运行时选项（标点/功能位）：改完顺手备份配置。
+    // 键盘路径的 heng_set_option 不写 cmd，不会触发这里的备份。
+    let mut touched_option = false;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut it = line.split_whitespace();
         let Some(kind) = it.next() else { continue };
@@ -671,6 +674,7 @@ fn run_cmds(eng: &Engine) {
                 // 记进 heng_options.yaml：设置页改的选项要和快捷键路径（heng_set_option）
                 // 一样跨重启保留；没有活跃会话时也要记，新会话建起来才会按它初始化。
                 record_option_change(eng, name, on);
+                touched_option = true;
             }
             // 助手改完 weasel.custom.yaml 的配色/粗细 → 让 UI 重读
             "theme" => crate::ui::ui_theme_reload(),
@@ -727,6 +731,10 @@ fn run_cmds(eng: &Engine) {
             },
             _ => {}
         }
+    }
+    if touched_option {
+        // 这里落了盘，再异步上传（没登录 / 网络失败都静默）
+        heng_settings_core::profile::spawn_save(&eng.user_data_dir());
     }
 }
 
@@ -822,6 +830,7 @@ fn write_state(eng: &Engine) {
             "state": sync.state,
             "server": sync.server_url,
             "account": sync.username,
+            "installation_id": sync.installation_id,
             "last_error": sync.last_error,
             "last_sync_at": sync.last_sync_at,
             "clipboard_enabled": clip.enabled,

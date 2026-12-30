@@ -1,14 +1,16 @@
-//! 管理端接口（docs/SYNC-PLAN.md §5.2）。
+//! 账号/管理端接口（docs/SYNC-PLAN.md §5.2）。
 //!
-//! **账号只有一套**：`account` 表。`is_admin = 1` 的账号既能同步词库，也能进
-//! `/admin`，用的是**同一个**令牌（`token` 表里的不透明随机串）。启发是：输入法
-//! 里登录过的管理员，把令牌拼进 `/admin#t=<token>` 就能直接进后台，不必再输一遍
-//! 口令；管理页本身也走同一套登录。
+//! **账号只有一套**，分两档角色：
+//! - 普通账号：能进 `/admin` 管理**自己的**设备、口令、令牌（断开/解绑自己的设备）
+//! - root（`is_root = 1`）：额外管理所有账号、全系统设备与统计
 //!
-//! - 库为空 → 管理页显示「创建管理员账号」卡片 → `POST /api/admin/init`
-//!   （公开，但**仅当库里没有任何账号时**可用），建出来的账号自动是管理员
-//! - `POST /api/admin/login` 与客户端登录同一套校验，额外要求 `is_admin`
-//! - `POST /api/admin/password` 改密（须验旧口令），改完删掉该账号全部令牌
+//! 两档用的是**同一个**令牌（`token` 表里的不透明随机串）：输入法里登录过的账号，
+//! 把令牌拼进 `/admin#t=<token>` 就能直接进后台，不必再输口令。
+//!
+//! - 库为空 → 管理页显示「创建 root 账号」卡片 → `POST /api/admin/init`
+//!   （公开，但**仅当库里没有任何账号时**可用），建出来的账号自动是 root
+//! - `POST /api/account/login` 与客户端登录同一套校验；谁都能登录，角色由服务端返回
+//! - `POST /api/account/password` 改密（须验旧口令），改完删掉该账号全部令牌
 //!
 //! 登录退避按源 IP 计数（5 次锁 30s、倍增封顶 900s），锁定期内不做口令校验
 //! （不耗 Argon2）。
@@ -32,7 +34,7 @@ use crate::db::Account;
 /// 500 而不是 `Infallible`，`Option<T>` 只兜 `OptionalFromRequestParts` 实现的
 /// 类型）。单测的 oneshot 请求没有对端地址，此时退避退化为全局键；正常 serve
 /// （`into_make_service_with_connect_info`）下扩展里一定有值。
-pub struct PeerAddr(Option<SocketAddr>);
+pub struct PeerAddr(pub Option<SocketAddr>);
 
 impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
     type Rejection = std::convert::Infallible;
@@ -51,12 +53,12 @@ impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
 }
 
 /// 语料库为空（还没建过任何账号）的统一响应：409 + `code`，前端据此切到
-/// 「创建管理员账号」卡片。与「令牌不对」的 401 明确区分 —— 否则前端只会看到
+/// 「创建 root 账号」卡片。与「令牌不对」的 401 明确区分 —— 否则前端只会看到
 /// 未授权然后反复弹登录框。
 fn not_initialized() -> Response {
     (
         StatusCode::CONFLICT,
-        Json(json!({"error": "还没有任何账号，请先创建管理员", "code": "not_initialized"})),
+        Json(json!({"error": "还没有任何账号，请先创建 root 账号", "code": "not_initialized"})),
     )
         .into_response()
 }
@@ -69,9 +71,38 @@ fn unauthorized(msg: &str) -> Response {
         .into_response()
 }
 
-/// 管理 API 鉴权：`Bearer <token>` 必须是 `token` 表里的令牌，且对应账号
-/// `is_admin = 1`。通过后把账号放进 request extensions，处理器用
-/// `Extension<Account>` 取 —— 改密码、显示当前登录人都要用。
+/// 账号 API 鉴权：`Bearer <token>` 必须是 `token` 表里的令牌；任何账号都放行。
+/// 通过后把账号放进 request extensions，处理器用 `Extension<Account>` 取。
+///
+/// 普通账号靠它管理自己的设备、口令与后台会话令牌（`/api/account/*`、自己的
+/// `/api/devices/*`）。
+pub async fn account_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    let Some(token) = token else {
+        return unauthorized("缺少令牌");
+    };
+    let acc = {
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::db::account_for_token(&conn, &token)
+            .ok()
+            .flatten()
+    };
+    match acc {
+        Some(a) => {
+            req.extensions_mut().insert(a);
+            next.run(req).await
+        }
+        None => unauthorized("令牌无效或已失效，请重新登录"),
+    }
+}
+
+/// 管理 API 鉴权：在有效令牌之上还要求账号是 root（`is_root = 1`）。
+/// 通过后把账号放进 request extensions，处理器用 `Extension<Account>` 取。
 pub async fn admin_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let has_any = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -96,15 +127,15 @@ pub async fn admin_auth(State(state): State<AppState>, mut req: Request, next: N
             .flatten()
     };
     match acc {
-        Some(a) if a.is_admin => {
+        Some(a) if a.is_root => {
             req.extensions_mut().insert(a);
             next.run(req).await
         }
-        // 令牌有效但不是管理员：说清楚原因（本人知道自己的口令，不存在信息泄露），
-        // 否则他只会看到「未授权」而不知道换个管理员账号就行
+        // 令牌有效但不是 root：管理数据面只属于系统管理员。
+        // 普通账号的入口是 /api/account/*，这里明确告诉他权限不够。
         Some(_) => (
             StatusCode::FORBIDDEN,
-            Json(json!({"error": "该账号不是管理员，不能进入后台", "code": "not_admin"})),
+            Json(json!({"error": "该账号不是系统管理员（root）", "code": "not_root"})),
         )
             .into_response(),
         None => unauthorized("令牌无效或已失效，请重新登录"),
@@ -117,12 +148,12 @@ pub struct LoginBody {
     pub pass: String,
 }
 
-/// 登录：与客户端登录同一张 `account` 表、同一套 Argon2id，额外要求管理员标记。
+/// 账号登录（后台页面用）：与客户端登录同一张 `account` 表、同一套 Argon2id。
+/// 任何账号都能登录，返回角色（`is_root`）由页面决定展示哪些管理功能。
 ///
-/// 状态码约定：成功 200 + `{token, username}`；口令或用户名不对 **401**；口令对
-/// 但不是管理员 **403**；退避锁定期 **429**。失败一律带非 2xx —— 前端按
-/// `res.ok` 判断成败，200 + body.error 会被当成功放行。
-pub async fn admin_login(
+/// 状态码约定：成功 200 + `{token, username, is_root}`；口令或用户名不对 **401**；
+/// 退避锁定期 **429**。失败一律带非 2xx —— 前端按 `res.ok` 判断成败。
+pub async fn account_login(
     State(state): State<AppState>,
     // 对端地址可选：单测的 oneshot 请求没有，此时退避退化为全局键
     PeerAddr(peer): PeerAddr,
@@ -131,7 +162,7 @@ pub async fn admin_login(
 ) -> Response {
     let throttle_key = auth::client_throttle_key(peer, &headers, &state.trusted_proxies);
     // 1) 退避检查（按源 IP）：锁定期内直接拒绝，且**不做口令校验**（不耗 Argon2）
-    if let Some(left) = auth::throttle_locked_secs(throttle_key) {
+    if let Some(left) = state.throttles.locked_secs(throttle_key) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -152,24 +183,16 @@ pub async fn admin_login(
         .unwrap_or(false);
     if !pass_ok {
         // 2) 失败计数与递增锁定
-        auth::record_login_fail(throttle_key);
+        state.throttles.record_fail(throttle_key);
         return unauthorized("用户名或密码错误");
     }
     let acc = acc.expect("pass_ok 蕴含账号存在");
-    if !acc.is_admin {
-        // 口令是对的：这不是攻击，别计数，直接告诉他原因
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "该账号不是管理员，不能进入后台", "code": "not_admin"})),
-        )
-            .into_response();
-    }
     // 3) 成功：清零退避状态
-    auth::record_login_success(throttle_key);
+    state.throttles.record_success(throttle_key);
     let token = auth::random_token();
     {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = crate::db::issue_token(&conn, acc.id, &token) {
+        if let Err(e) = crate::db::issue_token(&conn, acc.id, &token, None) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": format!("签发令牌失败：{e}")})),
@@ -177,18 +200,23 @@ pub async fn admin_login(
                 .into_response();
         }
     }
-    Json(json!({ "token": token, "username": acc.username })).into_response()
+    Json(json!({
+        "token": token,
+        "username": acc.username,
+        "is_root": acc.is_root,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
 pub struct InitBody {
-    /// 管理员用户名
+    /// root 用户名
     pub user: String,
     /// 口令**明文**：与建普通账号走同一条路，服务端自己算 Argon2id 哈希
     pub pass: String,
 }
 
-/// 管理员用户名长度上限。
+/// 用户名长度上限。
 ///
 /// 初始化端点是**公开**的（库为空时谁都能调），所以每个入参都要有上限 ——
 /// 否则可以在窗口期塞一个几 MB 的用户名进库，之后每次查询都难受。
@@ -226,9 +254,9 @@ pub async fn admin_init_status(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "initialized": has_any }))
 }
 
-/// POST /api/admin/init —— **仅在库为空时**可用：创建第一个账号（自动为管理员）。
+/// POST /api/admin/init —— **仅在库为空时**可用：创建第一个账号（自动为 root）。
 ///
-/// 为什么不是「谁都能建号」：账号仍由管理页创建，但空库时没有管理员可登录，
+/// 为什么不是「谁都能建号」：账号仍由管理页创建，但空库时没有 root 可登录，
 /// 所以这一个口子必须开。窗口期只有「部署完还没建号」这一小段，而且判据是库里
 /// 有没有账号 —— 建完之后任何再调用都是 409。
 pub async fn admin_init(State(state): State<AppState>, Json(body): Json<InitBody>) -> Response {
@@ -254,7 +282,7 @@ pub async fn admin_init(State(state): State<AppState>, Json(body): Json<InitBody
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
-                    "error": "已有账号，不能再初始化（请用管理员账号登录）"
+                    "error": "已有账号，不能再初始化（请用 root 账号登录）"
                 })),
             )
                 .into_response()
@@ -285,12 +313,12 @@ pub struct ChangePassBody {
     pub new_pass: String,
 }
 
-/// POST /api/admin/password —— 修改自己的密码。
+/// POST /api/account/password —— 修改自己的密码（任何账号都能用）。
 ///
 /// 要点：① 必须验旧口令；② 长度校验沿用初始化规则；③ 只把 Argon2id 哈希写库，
 /// 明文不落盘；④ 改完**删掉该账号全部令牌**（含当前这个）→ 所有设备与应用都得
 /// 重新登录，前端收到 401 会自动回到登录页。
-pub async fn change_password(
+pub async fn account_password(
     State(state): State<AppState>,
     axum::Extension(acc): axum::Extension<Account>,
     Json(body): Json<ChangePassBody>,
@@ -323,6 +351,27 @@ pub async fn change_password(
     }
     let _ = crate::db::delete_tokens_of(&conn, acc.id);
     Json(json!({"ok": true})).into_response()
+}
+
+/// POST /api/account/session —— 用当前令牌换一枚**不绑定设备**的后台会话令牌。
+///
+/// 客户端打开后台时先走这一步：后台里「断开 / 删除」本机会把本机同步令牌删掉，
+/// 如果后台直接拿同步令牌开会话，这个动作会把当前页面一起踢下线。换一枚独立
+/// 令牌后，后台只踢被操作的设备。
+pub async fn new_session(
+    State(state): State<AppState>,
+    axum::Extension(acc): axum::Extension<Account>,
+) -> Response {
+    let token = auth::random_token();
+    let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match crate::db::issue_token(&conn, acc.id, &token, None) {
+        Ok(()) => Json(json!({ "token": token })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("签发后台会话令牌失败：{e}") })),
+        )
+            .into_response(),
+    }
 }
 
 /// GET /api/admin/stats —— 管理页顶栏实时状态聚合。
@@ -399,7 +448,7 @@ mod tests {
         crate::db::has_any_account(&conn).unwrap()
     }
 
-    /// 空库 → 第一次建号成功且是管理员，第二次一律 409。
+    /// 空库 → 第一次建号成功且是 root，第二次一律 409。
     #[tokio::test]
     async fn creates_first_admin_once() {
         let (state, _dir) = tmp_state();
@@ -420,7 +469,7 @@ mod tests {
             let conn = state.db.lock().unwrap();
             crate::db::find_account_by_name(&conn, "admin").unwrap().unwrap()
         };
-        assert!(acc.is_admin, "第一个账号必须是管理员");
+        assert!(acc.is_root, "第一个账号必须是 root");
         assert!(
             auth::verify_pass(&acc.password_hash, "my-real-password"),
             "口令应已按 Argon2id 落库"
@@ -465,9 +514,9 @@ mod tests {
         assert!(!has_any(&state), "全部失败后库里不能有账号");
     }
 
-    /// 普通账号能登录客户端，但进不了后台：401 vs 403 要分得开。
+    /// 任何账号都能登录后台页面：角色由服务端返回，页面据此收窄功能。
     #[tokio::test]
-    async fn non_admin_login_is_forbidden_not_unauthorized() {
+    async fn any_account_can_login_for_console() {
         let (state, _dir) = tmp_state();
         {
             let conn = state.db.lock().unwrap();
@@ -481,33 +530,33 @@ mod tests {
             })
         };
         // 口令错 → 401
-        let r = admin_login(State(state.clone()), PeerAddr(None), Default::default(), body("admin", "wrong-pw-9")).await;
+        let r = account_login(State(state.clone()), PeerAddr(None), Default::default(), body("admin", "wrong-pw-9")).await;
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-        // 口令对但不是管理员 → 403
-        let r = admin_login(State(state.clone()), PeerAddr(None), Default::default(), body("dmz", "dmz-pw-1234")).await;
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
-        // 管理员 → 200 + token
-        let r = admin_login(State(state.clone()), PeerAddr(None), Default::default(), body("admin", "admin-pw-123")).await;
+        // 普通账号也能登录（后台展示「我的设备 / 改密码」）
+        let r = account_login(State(state.clone()), PeerAddr(None), Default::default(), body("dmz", "dmz-pw-1234")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        // root → 200 + token
+        let r = account_login(State(state.clone()), PeerAddr(None), Default::default(), body("admin", "admin-pw-123")).await;
         assert_eq!(r.status(), StatusCode::OK);
     }
 
-    /// 同步令牌就是后台令牌：拿它当 Bearer 能过 admin_auth 的前提是 is_admin。
+    /// 令牌带着账号的角色：root 走管理数据面，普通账号只能走账号数据面。
     #[tokio::test]
-    async fn token_from_sync_login_grants_admin_when_flagged() {
+    async fn token_carries_root_role() {
         let (state, _dir) = tmp_state();
         let (admin_token, user_token) = {
             let conn = state.db.lock().unwrap();
             let a = crate::db::create_account(&conn, "admin", &auth::hash_pass("admin-pw-123"), true).unwrap();
             let u = crate::db::create_account(&conn, "dmz", &auth::hash_pass("dmz-pw-1234"), false).unwrap();
-            crate::db::issue_token(&conn, a, "tok-admin").unwrap();
-            crate::db::issue_token(&conn, u, "tok-user").unwrap();
+            crate::db::issue_token(&conn, a, "tok-admin", None).unwrap();
+            crate::db::issue_token(&conn, u, "tok-user", None).unwrap();
             ("tok-admin".to_string(), "tok-user".to_string())
         };
         let check = |tok: &str| {
             let conn = state.db.lock().unwrap();
             crate::db::account_for_token(&conn, tok)
                 .unwrap()
-                .map(|a| a.is_admin)
+                .map(|a| a.is_root)
         };
         assert_eq!(check(&admin_token), Some(true));
         assert_eq!(check(&user_token), Some(false));

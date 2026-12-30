@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -45,6 +46,12 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 设置改动后把本机配置备份到账号（异步；没登录时什么也不做）。
+/// 连续改动由 profile 内部的序号合并，只让最后一次真正上传。
+fn backup(user: &Path) {
+    crate::profile::spawn_save(user);
+}
+
 pub fn dispatch(
     cmd: &str,
     args: &Value,
@@ -59,6 +66,7 @@ pub fn dispatch(
         "shell.setOpenMode" => {
             let mode = args.get("mode").and_then(|x| x.as_str()).unwrap_or("window");
             write_open_mode(user, mode)?;
+            backup(user);
             Ok(json!({ "mode": mode }))
         }
         "dict.toggle" => {
@@ -169,18 +177,21 @@ pub fn dispatch(
             }
             cfg.set_schema_order(&ids)?;
             touch_reload(user);
+            backup(user);
             Ok(json!({}))
         }
         "appearance.inline" => {
             let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(true);
             cfg.set_inline(on)?;
             cfg.push_cmd("theme")?;
+            backup(user);
             Ok(json!({}))
         }
         "appearance.font" => {
             let n = args.get("n").and_then(|x| x.as_i64()).unwrap_or(16).clamp(14, 20);
             cfg.set_font(n)?;
             cfg.push_cmd("theme")?;
+            backup(user);
             Ok(json!({}))
         }
         "appearance.weight" => {
@@ -188,6 +199,7 @@ pub fn dispatch(
             let value = args.get("value").and_then(|x| x.as_i64()).unwrap_or(400);
             cfg.set_weight(which, value)?;
             cfg.push_cmd("theme")?;
+            backup(user);
             Ok(json!({}))
         }
         "appearance.color" => {
@@ -200,12 +212,14 @@ pub fn dispatch(
             }
             cfg.set_color(key, hex)?;
             cfg.push_cmd("theme")?;
+            backup(user);
             Ok(json!({}))
         }
         "keys.set" => {
             let g = |k: &str| args.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
             cfg.set_keys(g("simp"), g("punct"), g("full"))?;
             touch_reload(user);
+            backup(user);
             Ok(json!({}))
         }
         "punct.set" => {
@@ -290,13 +304,16 @@ pub fn dispatch(
             }
             Ok(json!({}))
         }
-        // 带令牌打开管理后台：账号只有一套，这里登录拿到的令牌就是后台令牌，
-        // 拼进 `/admin#t=<token>` 即可免口令进主界面（管理页读到后立刻落
-        // localStorage 并从地址栏抹掉）。未登录时没有令牌，直接拒绝。
+        // 带令牌打开管理后台：先用同步令牌换一枚不绑设备的后台令牌（断开本机时
+        // 不会把当前会话一起踢掉），拼进 `/admin#t=<token>` 免口令进主界面
+        // （管理页读到后立刻落 localStorage 并从地址栏抹掉）。未登录直接拒绝。
         "sync.openAdmin" => {
             let (server, token) = sync_login(user)
                 .ok_or("还没登录同步账号：先点上面的「登录」，登录过的账号本身就能进后台")?;
-            open_url(&admin_url(&server, &token))?;
+            // 先换一枚后台专用令牌：后台「断开本机」会删掉同步令牌，直接拿同步
+            // 令牌进后台会把当前会话一起踢掉。旧服务端不支持就退回同步令牌。
+            let console = new_admin_token(&server, &token).unwrap_or(token);
+            open_url(&admin_url(&server, &console))?;
             Ok(json!({}))
         }
         // 登录由输入法进程发请求（它有 sync 的状态与定时器），这里只投递请求：
@@ -333,6 +350,51 @@ pub fn dispatch(
             };
             write_private(dir.join("clip_config"), req.to_string().as_bytes())
                 .map_err(|e| format!("写剪贴板配置失败：{e}"))?;
+            Ok(json!({}))
+        }
+        // ---- 设备配置备份（每设备一份） ----
+        "profile.save" => {
+            let updated_at = crate::profile::save(user)?;
+            Ok(json!({ "updated_at": updated_at }))
+        }
+        "profile.list" => {
+            let list = crate::profile::list(user)?;
+            Ok(json!({ "profiles": list }))
+        }
+        "profile.restore" => {
+            let id = args.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return Err("没选要恢复的配置".into());
+            }
+            let doc = crate::profile::fetch(user, id)?;
+            let files = crate::profile::apply(user, &doc)?;
+            // 选项不能只写文件：输入法进程内存里还有一份持久化表，必须逐条走
+            // option 命令再灌一遍，否则下一次选项变化会把恢复的值覆盖回去
+            if let Ok(text) = std::fs::read_to_string(user.join("heng_options.yaml")) {
+                if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
+                    if let Some(opts) = v.get("options").and_then(|x| x.as_mapping()) {
+                        for (k, val) in opts {
+                            if let (Some(k), Some(on)) = (k.as_str(), val.as_bool()) {
+                                let _ = cfg.push_cmd(&format!(
+                                    "option {k} {}",
+                                    if on { 1 } else { 0 }
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // 外观立即重读；方案/快捷键/标点靠 watcher 重新部署
+            let _ = cfg.push_cmd("theme");
+            touch_reload(user);
+            Ok(json!({ "files": files }))
+        }
+        "profile.delete" => {
+            let id = args.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return Err("没选要删除的备份".into());
+            }
+            crate::profile::delete(user, id)?;
             Ok(json!({}))
         }
         "reload" => {
@@ -499,7 +561,7 @@ fn read_open_mode(user: &Path) -> String {
         .unwrap_or_else(|| "window".into())
 }
 
-fn write_open_mode(user: &Path, mode: &str) -> Result<(), String> {
+pub(crate) fn write_open_mode(user: &Path, mode: &str) -> Result<(), String> {
     if mode != "window" && mode != "browser" {
         return Err("未知打开方式".into());
     }
@@ -551,11 +613,34 @@ fn admin_url(server: &str, token: &str) -> String {
     format!("{}/admin#t={}", server.trim_end_matches('/'), token)
 }
 
+/// 用同步令牌换一枚**不绑定设备**的后台会话令牌（服务端 `/api/account/session`）。
+///
+/// 后台「断开 / 解绑本机」会删掉同步令牌；直接拿同步令牌打开后台，这个动作会
+/// 把当前后台会话一起踢掉。换一枚独立令牌后只影响被操作的设备。
+/// 旧服务端没有这个接口、或网络不通时返回 None，调用方退回原令牌。
+fn new_admin_token(server: &str, token: &str) -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(5))
+        .build();
+    let resp: Value = agent
+        .post(&format!("{}/api/account/session", server.trim_end_matches('/')))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .ok()?
+        .into_json()
+        .ok()?;
+    resp.get("token")
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
 /// 同步登录信息：`.heng/sync.yaml` 里的 `server_url` 与 `token`（core 维护）。
 ///
 /// 令牌只在 core 的 SyncConfig 里，不写进 `.heng/state.json`（那是给界面看的
 /// 运行时状态，没必要把凭据也放进去）。没登录过就没有这个文件。
-fn sync_login(user: &Path) -> Option<(String, String)> {
+pub(crate) fn sync_login(user: &Path) -> Option<(String, String)> {
     let text = std::fs::read_to_string(user.join(".heng/sync.yaml")).ok()?;
     let v: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
     let get = |k: &str| {
@@ -604,6 +689,51 @@ mod dispatch_tests {
         // 没登录过（没有 .heng/sync.yaml）→ None，前端据此报「还没登录」
         assert!(sync_login(&dir.join("nothing-here")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_admin_token_exchanges_sync_token() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let req = String::from_utf8_lossy(&buf).to_string();
+            assert!(req.starts_with("POST /api/account/session"), "{req}");
+            assert!(
+                req.to_ascii_lowercase().contains("authorization: bearer t0k"),
+                "{req}"
+            );
+            let body = r#"{"token":"console-1"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+        assert_eq!(
+            new_admin_token(&format!("http://{addr}/"), "t0k").as_deref(),
+            Some("console-1")
+        );
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn new_admin_token_returns_none_on_unreachable_server() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        assert!(new_admin_token(&format!("http://{addr}"), "t0k").is_none());
     }
 
     fn upload_dir(tag: &str) -> PathBuf {

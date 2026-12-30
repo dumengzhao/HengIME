@@ -11,8 +11,8 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use heng_sync_server::api::{self, AppState};
-use heng_sync_server::{auth, db};
+use heng_server::api::{self, AppState};
+use heng_server::{auth, db};
 
 // ---- 测试夹具 ----
 
@@ -26,7 +26,7 @@ async fn spawn_server() -> Server {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
-        "heng-sync-it-{}-{n}",
+        "heng-server-it-{}-{n}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -89,8 +89,8 @@ fn login(srv: &Server, user: &str, pass: &str) -> Result<String, u16> {
 /// 失败返回服务端的错误说明。
 /// 失败时 HTTP 是 **401**（退避锁定期是 429）——前端按状态码判断成败，
 /// 200 + body.error 会被当成功放行，`admin_flow` 里有断言锁住这一点。
-fn admin_login(srv: &Server, user: &str, pass: &str) -> Result<String, String> {
-    let res = ureq::post(&format!("{}/api/admin/login", srv.base)).send_json(
+fn account_login(srv: &Server, user: &str, pass: &str) -> Result<String, String> {
+    let res = ureq::post(&format!("{}/api/account/login", srv.base)).send_json(
         serde_json::json!({ "user": user, "pass": pass }),
     );
     match res {
@@ -301,7 +301,7 @@ async fn full_client_flow() {
     .call()
     .unwrap();
     let un: serde_json::Value = un.into_json().unwrap();
-    assert_eq!(un["already_revoked"], false);
+    assert_eq!(un["purged"], false);
     let devs = api_json(&srv, &ta, "/api/devices");
     assert_eq!(devs["devices"].as_array().unwrap().len(), 1);
     assert!(devs["devices"][0]["revoked_at"].as_i64().is_some());
@@ -352,7 +352,7 @@ async fn admin_flow() {
     // 客户端账号照常建、照常登录——但非管理员令牌进不了管理数据面（403）
     seed_account(&srv, "carol", "user-pass");
     let tu = login(&srv, "carol", "user-pass").unwrap();
-    // 非管理员账号的令牌（就是同步用的那个）访问管理数据面 → 403 not_admin
+    // 普通账号的令牌（就是同步用的那个）访问管理数据面 → 403 not_root
     assert_eq!(
         code(ureq::get(&format!("{}/api/admin/users", srv.base))
             .set("Authorization", &format!("Bearer {tu}"))
@@ -362,31 +362,31 @@ async fn admin_flow() {
 
     // 管理员登录：错口令必须 401（不能 200 + body.error，否则前端放行）
     assert_eq!(
-        code(ureq::post(&format!("{}/api/admin/login", srv.base)).send_json(
+        code(ureq::post(&format!("{}/api/account/login", srv.base)).send_json(
             serde_json::json!({ "user": "admin", "pass": "wrong-pass" })
         )),
         401
     );
-    assert!(admin_login(&srv, "admin", "wrong-pass").is_err());
+    assert!(account_login(&srv, "admin", "wrong-pass").is_err());
     // 空 user/空口令同样 401
     assert_eq!(
-        code(ureq::post(&format!("{}/api/admin/login", srv.base)).send_json(
+        code(ureq::post(&format!("{}/api/account/login", srv.base)).send_json(
             serde_json::json!({ "user": "", "pass": "" })
         )),
         401
     );
-    assert!(admin_login(&srv, "admin", "admin-root-pass").is_ok());
-    let ta = admin_login(&srv, "admin", "admin-root-pass").unwrap();
+    assert!(account_login(&srv, "admin", "admin-root-pass").is_ok());
+    let ta = account_login(&srv, "admin", "admin-root-pass").unwrap();
     assert!(!ta.is_empty());
 
-    // 用户列表：管理员与普通账号同在这张表里，靠 is_admin 区分
+    // 用户列表：root 与普通账号同在这张表里，靠 is_root 区分
     let users = api_json(&srv, &ta, "/api/admin/users");
     let arr = users["users"].as_array().unwrap();
     assert_eq!(arr.len(), 2);
     let admin_row = arr.iter().find(|u| u["username"] == "admin").unwrap();
-    assert_eq!(admin_row["is_admin"], true);
+    assert_eq!(admin_row["is_root"], true);
     let carol_row = arr.iter().find(|u| u["username"] == "carol").unwrap();
-    assert_eq!(carol_row["is_admin"], false);
+    assert_eq!(carol_row["is_root"], false);
 
     // 新增用户 + 登录 + 同名冲突 + 过短密码
     ureq::post(&format!("{}/api/admin/users", srv.base))
@@ -445,20 +445,20 @@ async fn admin_flow() {
     assert!(row["revoked_at"].as_i64().is_some(), "删数据要同时断开");
     assert_eq!(row["file_count"], 0);
 
-    // 改管理员自己的密码：验旧口令、新口令强度、旧 JWT 立即失效
+    // 改 root 自己的密码：验旧口令、新口令强度、旧 JWT 立即失效
     assert_eq!(
-        code(ureq::post(&format!("{}/api/admin/password", srv.base))
+        code(ureq::post(&format!("{}/api/account/password", srv.base))
             .set("Authorization", &format!("Bearer {ta}"))
             .send_json(serde_json::json!({ "old_pass": "wrong", "new_pass": "new-root-pass" }))),
         400
     );
     assert_eq!(
-        code(ureq::post(&format!("{}/api/admin/password", srv.base))
+        code(ureq::post(&format!("{}/api/account/password", srv.base))
             .set("Authorization", &format!("Bearer {ta}"))
             .send_json(serde_json::json!({ "old_pass": "admin-root-pass", "new_pass": "short" }))),
         400
     );
-    ureq::post(&format!("{}/api/admin/password", srv.base))
+    ureq::post(&format!("{}/api/account/password", srv.base))
         .set("Authorization", &format!("Bearer {ta}"))
         .send_json(serde_json::json!({ "old_pass": "admin-root-pass", "new_pass": "new-root-pass" }))
         .unwrap();
@@ -469,7 +469,7 @@ async fn admin_flow() {
             .call()),
         401
     );
-    let ta2 = admin_login(&srv, "admin", "new-root-pass").unwrap();
+    let ta2 = account_login(&srv, "admin", "new-root-pass").unwrap();
     assert!(!ta2.is_empty());
 
     // 管理员账号不能被这两个入口改口令/删除（否则后台会永久锁死或绕过旧口令）
@@ -494,6 +494,30 @@ async fn admin_flow() {
     assert_eq!(login(&srv, "dave", "pw-dave2").unwrap_err(), 401);
 }
 
+/// 客户端登录与管理端同一套按源 IP 退避：4 次失败后成功登录会清零；
+/// 连续 5 次失败上锁，锁定期内正确口令也回 429（不再做 Argon2）。
+/// 退避表在 AppState 里，每个测试独立一份，不会互相锁死。
+#[tokio::test(flavor = "multi_thread")]
+async fn client_login_throttles_repeated_failures() {
+    let srv = spawn_server().await;
+    seed_account(&srv, "alice", "pass-alice");
+    for _ in 0..4 {
+        assert_eq!(login(&srv, "alice", "wrong").unwrap_err(), 401);
+    }
+    assert!(
+        login(&srv, "alice", "pass-alice").is_ok(),
+        "成功登录要把失败计数清零"
+    );
+    for _ in 0..5 {
+        assert_eq!(login(&srv, "alice", "wrong").unwrap_err(), 401);
+    }
+    assert_eq!(
+        login(&srv, "alice", "pass-alice").unwrap_err(),
+        429,
+        "满 5 次失败后进入锁定期"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_page_served_without_auth() {
     let srv = spawn_server().await;
@@ -504,8 +528,8 @@ async fn admin_page_served_without_auth() {
     // 三态页面：初始化卡片 + 登录卡片 + 数据面
     assert!(html.contains("/api/admin/init-status"));
     assert!(html.contains("/api/admin/init"));
-    assert!(html.contains("/api/admin/login"));
-    assert!(html.contains("管理员登录"));
+    assert!(html.contains("/api/account/login"));
+    assert!(html.contains("账号登录"));
 }
 
 /// 登录时带上 installation_id（core `configure()` 就是这么发的）。
@@ -523,20 +547,51 @@ fn register_device(srv: &Server, token: &str, id: &str) -> u16 {
         })))
 }
 
+/// 带 installation_id 登录并拿回令牌（令牌会绑定到这台设备）。
+fn login_token_with_device(srv: &Server, user: &str, pass: &str, id: &str) -> Result<String, u16> {
+    let res = ureq::post(&format!("{}/api/auth/login", srv.base)).send_json(
+        serde_json::json!({ "username": user, "password": pass, "installation_id": id }),
+    );
+    match res {
+        Ok(r) => {
+            let body: serde_json::Value = r.into_json().unwrap();
+            Ok(body["token"].as_str().unwrap().to_string())
+        }
+        Err(ureq::Error::Status(c, _)) => Err(c),
+        Err(e) => panic!("传输层错误: {e}"),
+    }
+}
+
+/// 模拟输入法打开后台：用同步令牌换一枚不绑定设备的后台会话令牌。
+fn admin_session_token(srv: &Server, token: &str) -> Result<String, u16> {
+    let res = ureq::post(&format!("{}/api/account/session", srv.base))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call();
+    match res {
+        Ok(r) => {
+            let body: serde_json::Value = r.into_json().unwrap();
+            Ok(body["token"].as_str().unwrap().to_string())
+        }
+        Err(ureq::Error::Status(c, _)) => Err(c),
+        Err(e) => panic!("传输层错误: {e}"),
+    }
+}
+
 /// 断开设备：它自己回不来（注册 / 上传都 403 `device_revoked`），只有在这台
 /// 设备上重新登录（带 installation_id）才恢复绑定；槽位与快照在断开期间保留。
 #[tokio::test(flavor = "multi_thread")]
 async fn revoke_kicks_device_and_only_relogin_rebinds() {
     let srv = spawn_server().await;
     admin_init(&srv, "admin", "admin-root-pass");
-    let ta = admin_login(&srv, "admin", "admin-root-pass").unwrap();
+    let ta = account_login(&srv, "admin", "admin-root-pass").unwrap();
 
     ureq::post(&format!("{}/api/admin/users", srv.base))
         .set("Authorization", &format!("Bearer {ta}"))
         .send_json(serde_json::json!({ "username": "dora", "password": "pw-dora" }))
         .unwrap();
-    let tok = login(&srv, "dora", "pw-dora").unwrap();
     let did = "win-dora-AB12CD";
+    // 真实客户端登录都带 installation_id —— 令牌会绑到这台设备，断开时一并作废
+    let tok = login_token_with_device(&srv, "dora", "pw-dora", did).unwrap();
     assert_eq!(register_device(&srv, &tok, did), 200);
 
     // 写一份快照进槽位（材料够验证「断开不影响已有快照」）
@@ -557,9 +612,25 @@ async fn revoke_kicks_device_and_only_relogin_rebinds() {
         .find(|d| d["installation_id"] == did).unwrap();
     assert!(row["revoked_at"].as_i64().is_some(), "断开后列表要带 revoked_at");
 
-    // 自动同步那条路：注册 403 + code，上传也 403（槽位写不进去）
+    // 断开 = 这台设备的同步令牌一并作废：旧令牌直接 401（客户端据此清本地令牌）
+    assert_eq!(put(&tok), 401, "断开后旧令牌不能再写槽位");
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/devices", srv.base))
+            .set("Authorization", &format!("Bearer {tok}"))
+            .call()),
+        401,
+        "同步令牌随设备一起作废"
+    );
+
+    // 断开期间快照还在（只踢下线，不删数据）——用一枚新的账号令牌看清单
+    let reader = login(&srv, "dora", "pw-dora").unwrap();
+    let manifest = api_json(&srv, &reader, "/api/sync/manifest");
+    assert_eq!(manifest["devices"].as_array().unwrap().len(), 1);
+
+    // 只登录（不带 installation_id）不解绑；注册仍收到 403 device_revoked
+    let tok2 = login(&srv, "dora", "pw-dora").unwrap();
     match ureq::post(&format!("{}/api/devices", srv.base))
-        .set("Authorization", &format!("Bearer {tok}"))
+        .set("Authorization", &format!("Bearer {tok2}"))
         .send_json(serde_json::json!({
             "installation_id": did, "display_name": "测试机", "platform": "windows"
         }))
@@ -571,15 +642,6 @@ async fn revoke_kicks_device_and_only_relogin_rebinds() {
         }
         other => panic!("注册应当被拒，实际 {other:?}"),
     }
-    assert_eq!(put(&tok), 403);
-
-    // 断开期间快照还在（只踢下线，不删数据）
-    let manifest = api_json(&srv, &tok, "/api/sync/manifest");
-    assert_eq!(manifest["devices"].as_array().unwrap().len(), 1);
-
-    // 只登录（不带 installation_id）不解绑
-    let tok2 = login(&srv, "dora", "pw-dora").unwrap();
-    assert_eq!(register_device(&srv, &tok2, did), 403, "自动同步不能自己解除断开");
 
     // 带 installation_id 登录 → 恢复绑定
     assert_eq!(login_with_device(&srv, "dora", "pw-dora", did), 200);
@@ -610,12 +672,237 @@ async fn revoke_kicks_device_and_only_relogin_rebinds() {
     assert!(devs["devices"].as_array().unwrap().is_empty());
     assert_eq!(register_device(&srv, &tok3, did), 200, "移除记录后可以重新绑");
 }
+/// 后台会话令牌与同步令牌分离：用后台令牌断开本机时，同步令牌被删（401），
+/// 后台会话仍能继续管理 —— 设置页「管理后台」先换令牌正是为了这个。
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_session_token_survives_revoking_its_own_device() {
+    let srv = spawn_server().await;
+    admin_init(&srv, "admin", "admin-root-pass");
+    let did = "linux-me-0A1B2C";
+    let sync = login_token_with_device(&srv, "admin", "admin-root-pass", did).unwrap();
+    assert_eq!(register_device(&srv, &sync, did), 200);
+    // 后台用另一枚令牌（不绑定设备）
+    let console = admin_session_token(&srv, &sync).unwrap();
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/admin/users", srv.base))
+            .set("Authorization", &format!("Bearer {console}"))
+            .call()),
+        200
+    );
+    // 用后台令牌断开本机
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/admin/devices/{did}/revoke", srv.base))
+            .set("Authorization", &format!("Bearer {console}"))
+            .call()),
+        200
+    );
+    // 同步令牌立刻失效，后台会话不受影响
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/devices", srv.base))
+            .set("Authorization", &format!("Bearer {sync}"))
+            .call()),
+        401,
+        "同步令牌要随设备一起作废"
+    );
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/admin/users", srv.base))
+            .set("Authorization", &format!("Bearer {console}"))
+            .call()),
+        200,
+        "后台会话不能被自己踢掉"
+    );
+    let devs = api_json(&srv, &console, "/api/admin/devices");
+    let row = devs["devices"].as_array().unwrap().iter()
+        .find(|d| d["installation_id"] == did).unwrap();
+    assert!(row["revoked_at"].as_i64().is_some());
+}
+
+/// 普通账号的后台：只看自己的设备、能踢自己的设备/改自己的口令；
+/// root 专属接口一律 403。
+#[tokio::test(flavor = "multi_thread")]
+async fn user_console_is_limited_to_own_account() {
+    let srv = spawn_server().await;
+    admin_init(&srv, "admin", "admin-root-pass");
+    seed_account(&srv, "alice", "pw-alice");
+    seed_account(&srv, "bob", "pw-bob");
+
+    // 普通账号登录后台，角色由服务端返回
+    let ta = account_login(&srv, "alice", "pw-alice").unwrap();
+    let me = api_json(&srv, &ta, "/api/account/me");
+    assert_eq!(me["username"], "alice");
+    assert_eq!(me["is_root"], false);
+
+    // root 专属数据面：令牌有效但没权限 → 403 not_root
+    for path in ["/api/admin/users", "/api/admin/devices", "/api/admin/stats"] {
+        assert_eq!(
+            code(ureq::get(&format!("{}{}", srv.base, path))
+                .set("Authorization", &format!("Bearer {ta}"))
+                .call()),
+            403,
+            "{path}"
+        );
+    }
+
+    // 设备列表只包含自己的（bob 那台看不到）
+    let alice_sync = login_token_with_device(&srv, "alice", "pw-alice", "linux-a-AA11").unwrap();
+    let bob_sync = login_token_with_device(&srv, "bob", "pw-bob", "linux-b-BB22").unwrap();
+    assert_eq!(register_device(&srv, &alice_sync, "linux-a-AA11"), 200);
+    assert_eq!(register_device(&srv, &bob_sync, "linux-b-BB22"), 200);
+    let devs = api_json(&srv, &ta, "/api/devices");
+    let ids: Vec<&str> = devs["devices"].as_array().unwrap().iter()
+        .map(|d| d["installation_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["linux-a-AA11"]);
+
+    // 自己的 console 令牌踢自己的设备：同步令牌作废，console 还活着
+    let console = admin_session_token(&srv, &ta).unwrap();
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/devices/linux-a-AA11/revoke", srv.base))
+            .set("Authorization", &format!("Bearer {console}"))
+            .call()),
+        200
+    );
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/devices", srv.base))
+            .set("Authorization", &format!("Bearer {alice_sync}"))
+            .call()),
+        401
+    );
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/account/me", srv.base))
+            .set("Authorization", &format!("Bearer {console}"))
+            .call()),
+        200
+    );
+
+    // 动别人的设备：找不到（按本账号作用域查）
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/devices/linux-b-BB22/revoke", srv.base))
+            .set("Authorization", &format!("Bearer {console}"))
+            .call()),
+        404
+    );
+
+    // 改自己的口令：全部令牌失效，新口令可登录
+    ureq::post(&format!("{}/api/account/password", srv.base))
+        .set("Authorization", &format!("Bearer {console}"))
+        .send_json(serde_json::json!({ "old_pass": "pw-alice", "new_pass": "pw-alice-2" }))
+        .unwrap();
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/account/me", srv.base))
+            .set("Authorization", &format!("Bearer {console}"))
+            .call()),
+        401
+    );
+    assert!(account_login(&srv, "alice", "pw-alice-2").is_ok());
+
+    // root 能看到全站
+    let tr = account_login(&srv, "admin", "admin-root-pass").unwrap();
+    let me = api_json(&srv, &tr, "/api/account/me");
+    assert_eq!(me["is_root"], true);
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/admin/users", srv.base))
+            .set("Authorization", &format!("Bearer {tr}"))
+            .call()),
+        200
+    );
+}
+
+
+/// 设备配置备份：每设备一份、账号内隔离、可覆盖/删除；彻底移除设备记录时一并删。
+#[tokio::test(flavor = "multi_thread")]
+async fn device_profiles_are_per_device_and_scoped_to_account() {
+    let srv = spawn_server().await;
+    admin_init(&srv, "admin", "admin-root-pass");
+    seed_account(&srv, "alice", "pw-alice");
+    seed_account(&srv, "bob", "pw-bob");
+    let ta = account_login(&srv, "alice", "pw-alice").unwrap();
+    let tb = account_login(&srv, "bob", "pw-bob").unwrap();
+    let id = "linux-a-AA11";
+    let sync = login_token_with_device(&srv, "alice", "pw-alice", id).unwrap();
+    assert_eq!(register_device(&srv, &sync, id), 200);
+
+    let body = serde_json::json!({
+        "version": 1,
+        "files": { "weasel.custom.yaml": "patch:\n  style:\n    font_point_size: 18\n" },
+        "open_mode": "window"
+    })
+    .to_string();
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/{id}", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_string(&body)),
+        200
+    );
+
+    // 取回内容原样（服务端只存 JSON 文本）
+    let got = api_json(&srv, &ta, &format!("/api/account/profiles/{id}"));
+    assert_eq!(got["version"], 1);
+    assert!(got["files"]["weasel.custom.yaml"].as_str().unwrap().contains("font_point_size: 18"));
+
+    // 列表带设备名与大小
+    let list = api_json(&srv, &ta, "/api/account/profiles");
+    let arr = list["profiles"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["installation_id"], id);
+    assert_eq!(arr[0]["display_name"], "测试机");
+    assert!(arr[0]["size"].as_i64().unwrap() > 0);
+
+    // 账号隔离：bob 看不到 alice 的备份
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/account/profiles/{id}", srv.base))
+            .set("Authorization", &format!("Bearer {tb}"))
+            .call()),
+        404
+    );
+
+    // 非法 JSON 拒收
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/{id}", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_string("not json")),
+        400
+    );
+
+    // 删除备份
+    assert_eq!(
+        code(ureq::delete(&format!("{}/api/account/profiles/{id}", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .call()),
+        200
+    );
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/account/profiles/{id}", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .call()),
+        404
+    );
+
+    // 彻底移除设备记录（purge）时连备份一起删
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/{id}", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_string(&body)),
+        200
+    );
+    let tr = account_login(&srv, "admin", "admin-root-pass").unwrap();
+    ureq::delete(&format!("{}/api/admin/devices/{id}?purge=1", srv.base))
+        .set("Authorization", &format!("Bearer {tr}"))
+        .call()
+        .unwrap();
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/account/profiles/{id}", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .call()),
+        404
+    );
+}
 
 /// `GET /api/admin/stats` —— 顶栏实时状态聚合。
 ///
 /// 验证点：
 /// - 未初始化时 409（被 admin_auth 中间件拦下，与其他数据面同行为）
-/// - 客户端 token 访问 → 403（管理端要求 is_admin）
+/// - 普通账号 token 访问 → 403（系统面要求 is_root）
 /// - 管理员 token 访问 → 4 个数 schema 正确；online / active_24h 阈值生效
 /// - 空库 → 4 个数全为 0
 #[tokio::test(flavor = "multi_thread")]
@@ -634,7 +921,7 @@ async fn admin_stats_endpoint() {
     );
 
     admin_init(&srv, "admin", "admin-root-pass");
-    let ta = admin_login(&srv, "admin", "admin-root-pass").unwrap();
+    let ta = account_login(&srv, "admin", "admin-root-pass").unwrap();
 
     // 客户端账号：建、登
     seed_account(&srv, "carol", "user-pass");
@@ -698,7 +985,7 @@ async fn admin_stats_endpoint() {
 async fn clipboard_sync_flow() {
     let srv = spawn_server().await;
     admin_init(&srv, "admin", "admin-root-pass");
-    let ta = admin_login(&srv, "admin", "admin-root-pass").unwrap();
+    let ta = account_login(&srv, "admin", "admin-root-pass").unwrap();
     seed_account(&srv, "alice", "pw-alice");
     seed_account(&srv, "bob", "pw-bob");
     let tok_a = login(&srv, "alice", "pw-alice").unwrap();

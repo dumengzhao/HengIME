@@ -4,5 +4,6 @@
 
 pub mod config;
 pub mod dispatch;
+pub mod profile;
 
 pub use dispatch::{dispatch, ipc_reply};

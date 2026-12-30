@@ -82,16 +82,6 @@ int maskFromStates(const KeyEvent &event) {
     return mask;
 }
 
-// ICUUID（16 字节数组）→ 会话表键
-uint64_t icKey(const ICUUID &uuid) {
-    uint64_t h = 1469598103934665603ull;
-    for (auto b : uuid) {
-        h ^= b;
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
 Text preeditText(const HengContext &ctx) {
     Text text(ctx.preedit ? ctx.preedit : "");
     if (ctx.preedit) {
@@ -1380,6 +1370,11 @@ public:
 private:
     heng_session_t sessionFor(InputContext *ic);
     void endSession(InputContext *ic);
+    // 按 session 解析当前仍存活（仍注册在 InputContextManager 里）的上下文；
+    // 已销毁返回 nullptr。绝不直接使用 map 里保存的旧指针调用方法。
+    InputContext *liveInputContext(heng_session_t session);
+    // 结束并清掉一个已无对应上下文的 session（不解引用任何 InputContext）。
+    void dropSession(heng_session_t session);
     // 取走 core 自绘候选窗点击产生的待上屏文本
     void drainUiCommit(InputContext *ic, heng_session_t session);
     // 更新组合串（内联）+ 同步自绘候选窗到光标位置
@@ -1391,10 +1386,15 @@ private:
     // UI 点击/键盘选词的提交靠这个周期 timer 从 core 取出——必须持有引用，
     // 否则 addTimeEvent 返回的 unique_ptr 被丢弃、定时器即刻析构（历史 bug）
     std::unique_ptr<fcitx::EventSourceTime> drain_timer_;
-    std::unordered_map<uint64_t, heng_session_t> sessions_;
+    // 生命周期注意：fcitx5 的 InputContextDestroyed 事件是异步投递的，XIM 等
+    // 前端在 destroy() 后会立刻 delete InputContext，事件里的指针已经悬空。
+    // 所以这里只把 InputContext* 当地址键比较，绝不访问其成员；UUID 单独存值，
+    // 真正调用 InputContext 方法前一律用 liveInputContext() 重新解析。
+    std::unordered_map<InputContext *, heng_session_t> sessions_;
     std::unordered_map<heng_session_t, InputContext *> ics_;
+    std::unordered_map<heng_session_t, ICUUID> ic_uuids_;
     // Shift 独按 → 中英切换：Shift 按下标记，期间无其它按键则释放时切换
-    std::unordered_map<uint64_t, bool> shift_pending_;
+    std::unordered_map<InputContext *, bool> shift_pending_;
     int last_x_ = 200;
     int last_y_ = 500;      // 光标底边 y（屏幕坐标）
     int last_caret_top_ = 460; // 光标行顶边 y
@@ -1491,7 +1491,19 @@ HengEngine::HengEngine(Instance *instance)
         [this](EventSourceTime *event, uint64_t) {
             event->setEnabled(true);
             event->setNextInterval(90000);
-            for (auto &[session, ic] : ics_) {
+            // 先拍快照再逐个校验存活：回调里可能清理 session，不能边遍历边改 map
+            std::vector<heng_session_t> sessions;
+            sessions.reserve(ics_.size());
+            for (const auto &entry : ics_) {
+                sessions.push_back(entry.first);
+            }
+            for (heng_session_t session : sessions) {
+                InputContext *ic = liveInputContext(session);
+                if (!ic) {
+                    // 已销毁但销毁事件还没到（或已丢失）：只清 session，绝不碰旧指针
+                    dropSession(session);
+                    continue;
+                }
                 drainUiCommit(ic, session);
             }
             return true;
@@ -1507,29 +1519,72 @@ HengEngine::~HengEngine() {
     heng_destroy();
 }
 
+InputContext *HengEngine::liveInputContext(heng_session_t session) {
+    auto uit = ic_uuids_.find(session);
+    if (uit == ic_uuids_.end()) {
+        return nullptr;
+    }
+    // 已 destroy 的 IC 会从 InputContextManager 注销，这里只会拿到仍然存活的；
+    // 不会解引用 map 中可能已释放的旧指针。
+    InputContext *ic = instance_->inputContextManager().findByUUID(uit->second);
+    if (!ic) {
+        return nullptr;
+    }
+    auto pit = ics_.find(session);
+    if (pit == ics_.end() || pit->second != ic) {
+        return nullptr;
+    }
+    return ic;
+}
+
+void HengEngine::dropSession(heng_session_t session) {
+    bool known = false;
+    auto it = ics_.find(session);
+    if (it != ics_.end()) {
+        // 仅以指针值作键删除，不解引用（IC 可能已被前端 delete）
+        sessions_.erase(it->second);
+        ics_.erase(it);
+        known = true;
+    }
+    if (ic_uuids_.erase(session) > 0) {
+        known = true;
+    }
+    // 定时器和销毁事件可能先后都来：已清过就不再重复 end
+    if (known) {
+        heng_end_session(session);
+    }
+}
+
 heng_session_t HengEngine::sessionFor(InputContext *ic) {
-    auto key = icKey(ic->uuid());
-    auto it = sessions_.find(key);
+    auto it = sessions_.find(ic);
     if (it != sessions_.end()) {
-        return it->second;
+        auto uit = ic_uuids_.find(it->second);
+        if (uit != ic_uuids_.end() && uit->second == ic->uuid()) {
+            return it->second;
+        }
+        // 极端情况：旧 IC 释放后同一地址被新 IC 复用。旧会话作废重开。
+        endSession(ic);
     }
     heng_session_t session = heng_start_session("fcitx5");
     if (session != 0) {
-        sessions_[key] = session;
+        sessions_[ic] = session;
         ics_[session] = ic;
+        ic_uuids_[session] = ic->uuid();
     }
     return session;
 }
 
 void HengEngine::endSession(InputContext *ic) {
-    auto key = icKey(ic->uuid());
-    auto it = sessions_.find(key);
+    // 销毁事件里的 ic 可能已经被前端 delete：只拿指针值查表，绝不访问成员。
+    auto it = sessions_.find(ic);
     if (it != sessions_.end()) {
-        heng_end_session(it->second);
-        ics_.erase(it->second);
+        heng_session_t session = it->second;
+        heng_end_session(session);
+        ics_.erase(session);
+        ic_uuids_.erase(session);
         sessions_.erase(it);
     }
-    shift_pending_.erase(key);
+    shift_pending_.erase(ic);
 }
 
 void HengEngine::activate(const InputMethodEntry &, InputContextEvent &event) {
@@ -1555,7 +1610,7 @@ void HengEngine::deactivate(const InputMethodEntry &, InputContextEvent &event) 
     // InputContextFocusOut → deactivate，然后才构建托盘菜单；撤掉的话菜单
     // 就是空的（实测「菜单全没了」）。StatusGroup::InputMethod 会在下一次
     // activate 前由 fcitx 自动清空，留着不会串到别的输入法。
-    if (auto it = sessions_.find(icKey(ic->uuid())); it != sessions_.end()) {
+    if (auto it = sessions_.find(ic); it != sessions_.end()) {
         heng_clear(it->second);
     }
     heng_ui_hide();
@@ -1566,7 +1621,7 @@ void HengEngine::deactivate(const InputMethodEntry &, InputContextEvent &event) 
 
 void HengEngine::reset(const InputMethodEntry &, InputContextEvent &event) {
     auto *ic = event.inputContext();
-    if (auto it = sessions_.find(icKey(ic->uuid())); it != sessions_.end()) {
+    if (auto it = sessions_.find(ic); it != sessions_.end()) {
         heng_clear(it->second);
     }
     heng_ui_hide();
@@ -1578,7 +1633,6 @@ void HengEngine::reset(const InputMethodEntry &, InputContextEvent &event) {
 void HengEngine::keyEvent(const InputMethodEntry &, KeyEvent &keyEvent) {
     auto *ic = keyEvent.inputContext();
     auto key = keyEvent.key();
-    auto ickey = icKey(ic->uuid());
 
     // 截图尺寸输入条：覆盖窗是 XWayland 的 override-redirect 窗口，合成器
     // 不给它键盘焦点（X 侧 grab 也收不到物理按键），而输入法本来就能拿到
@@ -1651,8 +1705,8 @@ void HengEngine::keyEvent(const InputMethodEntry &, KeyEvent &keyEvent) {
     if (key.isModifier()) {
         if (key.sym() == FcitxKey_Shift_L || key.sym() == FcitxKey_Shift_R) {
             if (keyEvent.isRelease()) {
-                if (shift_pending_[ickey]) {
-                    shift_pending_[ickey] = false;
+                if (shift_pending_[ic]) {
+                    shift_pending_[ic] = false;
                     if (caps_on) {
                         return; // 大写锁定期间 Shift 不切中英
                     }
@@ -1674,14 +1728,14 @@ void HengEngine::keyEvent(const InputMethodEntry &, KeyEvent &keyEvent) {
                     keyEvent.filterAndAccept();
                 }
             } else {
-                shift_pending_[ickey] = true;
+                shift_pending_[ic] = true;
             }
         }
         return; // 其余修饰键不进引擎
     }
 
     // 非修饰键打断 Shift 独按序列
-    shift_pending_[ickey] = false;
+    shift_pending_[ic] = false;
     if (keyEvent.isRelease()) {
         return;
     }
@@ -1763,13 +1817,13 @@ void HengEngine::handleSoftKey(heng_session_t session, int keysym, int mask) {
     if (uinputKeyboard().ready() && uinputKeyboard().send(keysym, mask)) {
         return;
     }
-    auto it = ics_.find(session);
-    if (it == ics_.end() || !it->second) {
+    InputContext *ic = liveInputContext(session);
+    if (!ic) {
         std::fprintf(stderr, "[heng] soft ks=0x%x 会话 %llu 无对应输入上下文\n",
                      keysym, static_cast<unsigned long long>(session));
+        dropSession(session);
         return;
     }
-    InputContext *ic = it->second;
     if (keysym == -8) {
         int cur = heng_get_option(session, "ascii_mode");
         heng_set_option(session, "ascii_mode",

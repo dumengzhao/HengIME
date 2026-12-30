@@ -1,5 +1,5 @@
 [package]
-name = "heng-sync-server"
+name = "heng-server"
 version.workspace = true
 edition.workspace = true
 

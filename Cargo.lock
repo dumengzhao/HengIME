@@ -1544,18 +1544,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "heng-settings-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "heng-dict",
- "serde",
- "serde_json",
- "serde_yaml",
-]
-
-[[package]]
-name = "heng-sync-server"
+name = "heng-server"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -1567,6 +1556,18 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "ureq",
+]
+
+[[package]]
+name = "heng-settings-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "heng-dict",
+ "serde",
+ "serde_json",
+ "serde_yaml",
  "ureq",
 ]
 

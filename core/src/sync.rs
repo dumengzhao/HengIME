@@ -622,6 +622,8 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
     start_timer(shared);
     shared.request_run();
     wake_clip_poller(shared);
+    // 登录成功先存一份基线配置：新设备/重装后不必等到改设置才有备份
+    heng_settings_core::profile::spawn_save(&user_dir);
     Ok(())
 }
 
@@ -1776,9 +1778,10 @@ mod tests {
             classify_status(403, "device_revoked", "这台设备已被服务端断开", "设备注册失败"),
             SyncError::AuthLost(_)
         ));
-        // 非管理员的 403 不该清掉输入法的登录态：那说明账号没权限，不是设备被踢
+        // 非 device_revoked 的 403 不该清掉输入法的登录态：那说明账号没权限，
+        // 不是设备被踢
         assert!(matches!(
-            classify_status(403, "not_admin", "该账号不是管理员", "设备注册失败"),
+            classify_status(403, "not_root", "该账号不是系统管理员", "设备注册失败"),
             SyncError::Other(_)
         ));
         // 5xx / 404 一律重试

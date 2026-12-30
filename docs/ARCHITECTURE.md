@@ -291,7 +291,8 @@ override-redirect，合成器不给它键盘焦点，X 侧 grab 也收不到物�
 助手与输入法进程通过 `user/.heng/cmd`（option/theme/service/sync）、`sync_login`/`sync_login_result` 通信；
 单实例靠 `user/.heng/settings.sock`：第二次启动把 `show` / `page:<id>` 写进去，已有实例显示并切页后退出。
 「个人中心 → 管理后台」不出 IPC 到输入法进程：助手自己读 `.heng/sync.yaml` 的 `server_url` 与
-`token`，拼 `<server>/admin#t=<token>` 交给系统浏览器（Windows 走 `rundll32 url.dll,FileProtocolHandler`，
+`token`，先向 `POST /api/account/session` 换一枚不绑设备的后台令牌（换不到退回同步令牌），
+再拼 `<server>/admin#t=<token>` 交给系统浏览器（Windows 走 `rundll32 url.dll,FileProtocolHandler`，
 参数不过 cmd 词法，URL 里的 `#` 不会被截断）。
 
 Linux/WebKitGTK 上要把这套页面跑起来，踩了下面这一串（都已落在 `settings-app` 里）：
@@ -647,7 +648,7 @@ patches/             按平台分组的外壳补丁与配置
 config-center/       配置真源与分发
   shared/heng.yaml   行为统一层的配置
   deploy.sh
-server/               heng-sync-server：词库同步服务端（axum + SQLite）
+server/               heng-server：账号 / 词库同步 / 配置备份服务端（axum + SQLite）
 third_party/src/     上游源码浅克隆（weasel/squirrel/fcitx5-rime/trime，gitignored）
 runtime/             正式版用户数据（shared data + user dir）
 runtime-dev/         dev 版用户数据
@@ -698,6 +699,11 @@ librime 的 `InstallationUpdate` 只认已存在的值）。进程内 timer 线�
 网络注册、拉取、上传都在门闩之外执行，`heng_start_session` 不会被慢网或断网阻塞；
 有活动会话时整轮推迟并写待合并标记，由引擎启动与会话计数归零两条路径补跑。
 
+设置另有独立的**设备配置备份**通道（每设备一份，不随词库合并）：备份
+`*.custom.yaml`、`custom_phrase.txt`、`heng_options.yaml` 与 `.heng/open_mode`，设置改动后异步上传；
+重装后在设置页「配置备份」里按旧设备挑一份恢复。服务端只存 JSON 文本、不解析，
+恢复时客户端写白名单文件并重新部署。
+
 账号经 `heng-cli sync login <地址> <用户名>` 录入（密码走第三参数或 stdin；
 设置窗没有键盘输入通路），配置连 token 落 `<user_dir>/.heng/sync.yaml`。
 设置窗第 7 页管状态与开关，`heng-cli sync status|now|on|off` 为等价 CLI。
@@ -714,7 +720,7 @@ librime 的 `InstallationUpdate` 只认已存在的值）。进程内 timer 线�
 | 构建 core | `cargo build -p heng-core --release` |
 | core 单测 | `cargo test -p heng-core --lib`（47 项，含 ABI 一致性校验） |
 | 移动端裁剪校验 | `cargo test -p heng-core --no-default-features --lib`（35 项） |
-| 同步服务端 | `cargo test -p heng-sync-server`（13 单测 + 6 集成） |
+| 服务端 | `cargo test -p heng-server` |
 | ABI 全链路 | `cargo run --release -p heng-cli -- abitest` |
 | 视觉验证 | `HENG_UI_DUMP=1 heng-cli settings <page>` 抓帧到 `%TEMP%/*.ppm` |
 | Windows 外壳 | `third_party/src/weasel/build-x64.bat`（正式）/ `build-x64-dev.bat`（dev） |

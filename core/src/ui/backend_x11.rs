@@ -811,7 +811,7 @@ impl XWindow {
     }
 
     fn blit(&mut self, win: u32, buf: &[Argb], w: u32, h: u32) {
-        self.blit_rows(win, buf, w, h, 0, h);
+        self.blit_rows(win.into(), buf, w, h, 0, h);
     }
 
     fn blit_rows(&mut self, win: u32, buf: &[Argb], w: u32, h: u32, y_start: u32, y_end: u32) {
@@ -1202,7 +1202,7 @@ impl UiBackend for XWindow {
         XWindow::set_mapped(self, win_id, mapped)
     }
     fn blit(&mut self, win: u8, buf: &[Argb], w: u32, h: u32) {
-        self.blit_rows(win, buf, w, h, 0, h);
+        self.blit_rows(win.into(), buf, w, h, 0, h);
     }
     fn blit_rows(&mut self, win: u8, buf: &[Argb], w: u32, h: u32, y_start: u32, y_end: u32) {
         if win == 6 {

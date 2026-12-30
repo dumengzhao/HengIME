@@ -12,3 +12,5 @@ serde_yaml = "0.9"
 # 词库上传（base64）
 base64 = "0.22"
 heng-dict = { path = "../heng-dict" }
+# 打开后台前用同步令牌换后台会话令牌（HTTPS 站点需要 TLS）
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }

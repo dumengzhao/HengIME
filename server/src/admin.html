@@ -1347,11 +1347,11 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
     <div class="auth-brand">
       <div class="auth-logo brand-logo-slot"></div>
       <h1>衡输入法 · 云同步服务</h1>
-      <p>管理员登录（普通账号仅用于客户端同步）</p>
+      <p>账号登录（普通账号管理自己的设备与口令，root 管理全站）</p>
     </div>
     <div class="field">
       <label for="lu">用户名</label>
-      <input id="lu" class="input" type="text" autocomplete="username" placeholder="请输入管理员用户名">
+      <input id="lu" class="input" type="text" autocomplete="username" placeholder="请输入用户名">
     </div>
     <div class="field">
       <label for="lp">密码</label>
@@ -2161,6 +2161,9 @@ const HengClipCrypto = (() => {
 // ---------- 全局状态 ----------
 let TOKEN = null;
 let CURRENT_USER = "";
+// 当前账号角色（/api/account/me 返回）：普通账号只有「设备 / 云剪贴板 / 安全与连接」，
+// root 额外有「用户」与「同步快照」及全站统计。
+let IS_ROOT = false;
 let ACTIVE_TAB = "devices";
 let DEVICE_FILTER = "all";
 let CACHED_DEVICES = [];
@@ -2232,8 +2235,9 @@ const api = async (path, opts = {}) => {
   const body = await res.json().catch(() => ({}));
   if (res.status === 409 && body.code === "not_initialized") { boot(); throw new Error(""); }
   if (res.status === 401) { tokenClear(); boot(); throw new Error("会话已过期，请重新登录"); }
-  if (res.status === 403 && body.code === "not_admin") {
-    tokenClear(); boot(); throw new Error(body.error || "该账号不是管理员");
+  // 令牌有效但不是 root（root 专属接口）：只报错，不能把普通账号也踢下线
+  if (res.status === 403 && body.code === "not_root") {
+    throw new Error(body.error || "该账号不是系统管理员（root）");
   }
   if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
   return body;
@@ -2348,6 +2352,25 @@ document.addEventListener("keydown", (e) => {
 
 // ---------- 实时统计轮询 ----------
 async function loadStats() {
+  if (!IS_ROOT) {
+    try {
+      const { devices } = await api("/api/devices");
+      const list = devices || [];
+      const now = Math.floor(Date.now() / 1000);
+      const online = list.filter((d) => !d.revoked_at && isOnlineRecently(d)).length;
+      const size = list.reduce((a, d) => a + (d.total_size || 0), 0);
+      $("kpi-total").textContent = list.length;
+      $("kpi-online").textContent = online;
+      $("kpi-active").textContent = list.filter((d) => d.last_sync_at && now - d.last_sync_at < 86400).length;
+      $("kpi-size").textContent = fmtSize(size);
+      $("nav-cnt-devices").textContent = list.length;
+      const pill = $("live-pill");
+      pill.classList.toggle("live", true);
+      $("live-text").textContent = "我的账号 · " + online + " 台在线";
+      loadClipCountBadge();
+    } catch { /* 静默 */ }
+    return;
+  }
   try {
     const s = await api("/api/admin/stats");
     $("kpi-total").textContent = s.total_devices;
@@ -2364,9 +2387,23 @@ async function loadStats() {
     if (s.user) setAdminUser(s.user);
   } catch { /* 静默：401/403 已在 api() 处理 */ }
 }
+// 非 root 没有全站剪贴板计数接口，顶栏云剪贴板数量从自己的列表读
+async function loadClipCountBadge() {
+  try {
+    const r = await api("/api/clipboard");
+    const items = r.items || r.clips || (Array.isArray(r) ? r : null);
+    if (items) $("nav-cnt-clip").textContent = items.length;
+  } catch {}
+}
+function applyRole() {
+  document.querySelectorAll('.nav-item[data-tab="users"], .nav-item[data-tab="records"]').forEach((b) => {
+    b.style.display = IS_ROOT ? "" : "none";
+  });
+  if (!IS_ROOT) $("nav-cnt-users").textContent = "—";
+}
 function setAdminUser(name) {
   CURRENT_USER = name || "admin";
-  $("who").textContent = CURRENT_USER;
+  $("who").textContent = IS_ROOT ? CURRENT_USER + " · root" : CURRENT_USER;
   $("who-avatar").textContent = CURRENT_USER.slice(0, 1).toUpperCase();
 }
 let statsTimer = null;
@@ -2392,10 +2429,12 @@ async function boot() {
   if (!saved) return;
   TOKEN = saved;
   try {
-    const st = await api("/api/admin/stats");
+    const me = await api("/api/account/me");
+    IS_ROOT = !!me.is_root;
     $("login").hidden = true;
     $("app").hidden = false;
-    setAdminUser(st.user);
+    setAdminUser(me.username);
+    applyRole();
     startStatsPolling();
     preloadUserCount();
     showTab("devices");
@@ -2443,7 +2482,7 @@ async function doLogin() {
   if (!user || !pass) { msg.textContent = "请输入用户名和密码"; return; }
   $("btn-login").disabled = true;
   try {
-    const res = await fetch("/api/admin/login", {
+    const res = await fetch("/api/account/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ user, pass }),
@@ -2452,10 +2491,12 @@ async function doLogin() {
     if (!res.ok || body.error) throw new Error(body.error || "登录失败");
     TOKEN = body.token;
     tokenSave(TOKEN);
+    IS_ROOT = !!body.is_root;
     $("lp").value = "";
     $("login").hidden = true;
     $("app").hidden = false;
     setAdminUser(body.username);
+    applyRole();
     startStatsPolling();
     preloadUserCount();
     showTab("devices");
@@ -2469,6 +2510,7 @@ async function doLogin() {
 function logout() {
   TOKEN = null;
   CURRENT_USER = "";
+  IS_ROOT = false;
   CLIP_KEY = null;
   CLIP_ITEMS = [];
   CLIP_LATEST_ID = 0;
@@ -2481,6 +2523,7 @@ function logout() {
 }
 
 function preloadUserCount() {
+  if (!IS_ROOT) return;
   api("/api/admin/users").then((r) => {
     CACHED_USERS = r.users || [];
     $("nav-cnt-users").textContent = CACHED_USERS.length;
@@ -2489,6 +2532,7 @@ function preloadUserCount() {
 
 // ---------- 导航切换 ----------
 function showTab(name) {
+  if (!IS_ROOT && (name === "users" || name === "records")) name = "devices";
   ACTIVE_TAB = name;
   for (const t of ["devices", "clip", "users", "records", "pwd"]) {
     $("pane-" + t).hidden = t !== name;
@@ -2559,6 +2603,8 @@ function renderPagerInto(containerId, p, key, onPageChange) {
 }
 
 // ---------- 设备管理 ----------
+const deviceEndpoint = (id, suffix = "") =>
+  (IS_ROOT ? "/api/admin/devices/" : "/api/devices/") + encodeURIComponent(id) + suffix;
 function setDeviceFilter(f) {
   DEVICE_FILTER = f;
   $("dev-status-filter").querySelectorAll("button").forEach((b) => {
@@ -2576,8 +2622,8 @@ async function loadDevices(resetPage = false) {
   const body = $("dev-body");
   if (!CACHED_DEVICES.length) body.innerHTML = '<div class="loading-state">正在加载设备列表…</div>';
   try {
-    const { devices } = await api("/api/admin/devices");
-    CACHED_DEVICES = devices || [];
+    const { devices } = await api(IS_ROOT ? "/api/admin/devices" : "/api/devices");
+    CACHED_DEVICES = (devices || []).map((d) => ({ ...d, account: d.account || CURRENT_USER }));
     $("nav-cnt-devices").textContent = CACHED_DEVICES.length;
     renderDevicesView();
   } catch (e) {
@@ -2695,7 +2741,7 @@ function openRevokeModal(id) {
       { label: "取消" },
       { label: "确认断开", kind: "danger", onClick: async () => {
         try {
-          await api("/api/admin/devices/" + encodeURIComponent(id) + "/revoke", { method: "POST" });
+          await api(deviceEndpoint(id, "/revoke"), { method: "POST" });
           toast("已断开设备 " + id, "success");
           loadDevices(false); loadStats();
         } catch (err) { toast("断开失败：" + err.message, "error"); }
@@ -2713,7 +2759,7 @@ function openWipeModal(id) {
       { label: "取消" },
       { label: "确认删除", kind: "danger", onClick: async () => {
         try {
-          await api("/api/admin/devices/" + encodeURIComponent(id), { method: "DELETE" });
+          await api(deviceEndpoint(id), { method: "DELETE" });
           toast("已清除 " + id + " 的快照并断开", "success");
           loadDevices(false); loadStats();
         } catch (err) { toast("删除失败：" + err.message, "error"); }
@@ -2731,7 +2777,7 @@ function openPurgeModal(id) {
       { label: "取消" },
       { label: "确认移除", kind: "danger", onClick: async () => {
         try {
-          await api("/api/admin/devices/" + encodeURIComponent(id) + "?purge=1", { method: "DELETE" });
+          await api(deviceEndpoint(id) + "?purge=1", { method: "DELETE" });
           toast("已移除记录 " + id, "success");
           loadDevices(false); loadStats();
         } catch (err) { toast("移除失败：" + err.message, "error"); }
@@ -2742,6 +2788,7 @@ function openPurgeModal(id) {
 
 // ---------- 用户账号 ----------
 async function loadUsers(resetPage = false) {
+  if (!IS_ROOT) return;
   if (resetPage) currentPage.users = 0;
   const body = $("usr-body");
   if (!CACHED_USERS.length) body.innerHTML = '<div class="loading-state">正在加载用户列表…</div>';
@@ -2794,17 +2841,17 @@ function renderUsersView(resetPage = false) {
         <tr>
           <td>
             <div class="user-cell">
-              <span class="avatar ${u.is_admin ? "" : "muted-av"}">${esc((u.username || "?").slice(0, 1).toUpperCase())}</span>
+              <span class="avatar ${u.is_root ? "" : "muted-av"}">${esc((u.username || "?").slice(0, 1).toUpperCase())}</span>
               <span class="u-name">${esc(u.username)}</span>
             </div>
           </td>
-          <td>${u.is_admin
+          <td>${u.is_root
             ? '<span class="badge badge-admin">系统管理员</span>'
             : '<span class="badge badge-neutral">同步用户</span>'}</td>
           <td class="td-num">${u.device_count} 台</td>
           <td class="td-num" title="${esc(fmtTime(u.created_at))}">${esc(fmtTime(u.created_at))}</td>
           <td class="td-acts">
-            ${u.is_admin
+            ${u.is_root
               ? `<button class="btn btn-sm" onclick="showTab('pwd')">去改密码</button>`
               : `<button class="btn btn-sm" data-chpass="${esc(u.username)}">重置密码</button>
                  <button class="btn btn-sm btn-danger" data-deluser="${esc(u.username)}">删除</button>`}
@@ -2913,12 +2960,13 @@ function openDeluserModal(name) {
 
 // ---------- 同步快照记录 ----------
 async function loadRecords(resetPage = false) {
+  if (!IS_ROOT) return;
   if (resetPage) currentPage.records = 0;
   const body = $("rec-body");
   body.innerHTML = '<div class="loading-state">正在加载同步快照…</div>';
   try {
-    const { devices } = await api("/api/admin/devices");
-    CACHED_DEVICES = devices || [];
+    const { devices } = await api(IS_ROOT ? "/api/admin/devices" : "/api/devices");
+    CACHED_DEVICES = (devices || []).map((d) => ({ ...d, account: d.account || CURRENT_USER }));
     renderRecordsView();
   } catch (e) {
     if (e.message) toast("加载同步快照失败：" + e.message, "error");
@@ -3352,7 +3400,7 @@ async function changePass() {
   if (new_pass.length < 8) { msg.className = "alert err"; msg.textContent = "新密码至少需要 8 位"; return; }
   if (new_pass !== confirm) { msg.className = "alert err"; msg.textContent = "两次输入的新密码不一致"; return; }
   try {
-    await api("/api/admin/password", {
+    await api("/api/account/password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ old_pass, new_pass }),
@@ -3360,7 +3408,7 @@ async function changePass() {
     msg.className = "alert ok";
     msg.textContent = "密码已修改，该账号全部令牌已失效，即将返回登录页…";
     $("op").value = ""; $("npw").value = ""; $("npw2").value = "";
-    toast("管理员密码已修改，请重新登录", "success");
+    toast("密码已修改，请重新登录", "success");
     setTimeout(logout, 1200);
   } catch (e) {
     msg.className = "alert err";

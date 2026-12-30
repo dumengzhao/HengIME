@@ -619,6 +619,50 @@ function timeAgo(unix) {
   return Math.floor(d / 86400) + " 天前";
 }
 
+function fmtBytes(n) {
+  n = n || 0;
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+  return n + " B";
+}
+
+// 配置备份列表：每台设备一份，重装后从这里挑一台恢复
+async function loadProfiles(box) {
+  if (!box) return;
+  box.innerHTML = "";
+  const r = await ipc("profile.list");
+  if (!r.ok) {
+    box.appendChild(row("备份不可用", r.error));
+    return;
+  }
+  const list = (r.data && r.data.profiles) || [];
+  if (!list.length) {
+    box.appendChild(row("还没有任何备份", "点上方「立即备份」创建第一份"));
+    return;
+  }
+  const sync = (S.runtime && S.runtime.sync) || {};
+  for (const p of list) {
+    const isSelf = p.installation_id === sync.installation_id;
+    const btn = el("button", "", "恢复");
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const name = p.display_name || p.installation_id;
+      const yes = await confirmDialog(
+        "恢复配置",
+        "用「" + name + "」的备份覆盖本机的方案顺序、外观、快捷键、标点与选项？",
+        "恢复"
+      );
+      if (!yes) return;
+      const rr = await ipc("profile.restore", { id: p.installation_id });
+      if (!rr.ok) { setToast("恢复失败：" + rr.error, true); return; }
+      setToast("配置已恢复，正在重新部署…", false);
+      load({ quiet: true });
+    };
+    const sub = [p.platform || "", timeAgo(p.updated_at), fmtBytes(p.size)]
+      .filter(Boolean).join(" · ");
+    box.appendChild(row(name + (isSelf ? "（本机）" : ""), sub, { extra: btn }));
+  }
+}
 function pageProfile() {
   head("个人中心 · 账号与同步");
   const rows = document.getElementById("rows");
@@ -661,7 +705,7 @@ function pageProfile() {
   if (logged) rows.appendChild(row("上次同步", timeAgo(s.last_sync_at), {}));
   if (s.last_error) rows.appendChild(row("上次错误", s.last_error, {}));
 
-  // 管理后台：账号只有一套，这里登录拿到的令牌就是后台令牌，浏览器打开即已登录
+  // 管理后台：先用同步令牌换一枚后台令牌（不绑设备），浏览器打开即已登录
   if (logged) rows.appendChild(row("管理后台", "浏览器打开 · 免口令（含云剪贴板）", {
     click: async () => {
       const r = await ipc("sync.openAdmin");
@@ -726,6 +770,25 @@ function pageProfile() {
     wrap.appendChild(save);
     rows.appendChild(row("剪贴板加密口令", "", { extra: wrap }));
   }
+
+
+  // 配置备份：每台设备一份；改设置后自动上传，重装后从这里挑一台恢复
+  if (logged) {
+    const listBox = el("div");
+    const saveBtn = el("button", "", "立即备份");
+    saveBtn.onclick = async (e) => {
+      e.stopPropagation();
+      saveBtn.disabled = true;
+      const r = await ipc("profile.save");
+      saveBtn.disabled = false;
+      setToast(r.ok ? "已备份到账号" : "备份失败：" + r.error, !r.ok);
+      if (r.ok) loadProfiles(listBox);
+    };
+    rows.appendChild(row("配置备份", "每台设备一份 · 改动后自动上传", { extra: saveBtn }));
+    rows.appendChild(listBox);
+    loadProfiles(listBox);
+  }
+
 
   // 斗图搜索 API Key：单独存 .heng/memecub.key，不进配置文件
   {

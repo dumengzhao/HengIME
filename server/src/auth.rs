@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -104,10 +104,23 @@ struct LoginThrottle {
     lock_len: Duration,
 }
 
-/// 登录退避：**按源 IP** 各自计数。任意远程主机发 5 次错误口令只能锁死自己。
-/// 表项上限 1024，超出时清理已过期的锁定项（防内存被伪造源打爆）。
-static LOGIN_THROTTLES: LazyLock<Mutex<HashMap<IpAddr, LoginThrottle>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 登录退避表：**按源 IP** 各自计数。任意远程主机发 5 次错误口令只能锁死自己，
+/// 不会波及其他来源。
+///
+/// 放在 `AppState` 里而不是进程级静态：每个服务实例各有一份，单测里每个独立
+/// 服务互不影响（静态表会让并行测试互相把对方锁掉）。生产只有一个实例，行为
+/// 与全局表一致。
+pub struct LoginThrottles {
+    map: Mutex<HashMap<IpAddr, LoginThrottle>>,
+}
+
+impl Default for LoginThrottles {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+}
 
 /// 单 IP 失败表上限：超过即做一轮过期清理（攻击者伪造海量源时防内存膨胀）
 const LOGIN_THROTTLE_MAX_IPS: usize = 1024;
@@ -125,7 +138,7 @@ fn parse_ip_lax(raw: &str) -> Option<IpAddr> {
 
 /// 取「登录退避计数用的客户端 IP」。
 ///
-/// 直连地址是**环回**或**受信代理**（`HENG_SYNC_TRUSTED_PROXIES` 环境变量，
+/// 直连地址是**环回**或**受信代理**（`HENG_SERVER_TRUSTED_PROXIES` 环境变量，
 /// 逗号分隔 IP）时，说明请求来自已知反向代理，此时所有请求的直连地址都相同
 /// ——按它计数会让退避退化成单桶。此时改看代理写入的转发头：
 /// - 优先 `X-Real-IP`：代理 `proxy_set_header X-Real-IP $remote_addr` 会
@@ -161,47 +174,49 @@ pub fn client_throttle_key(
     direct.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
 }
 
-/// 该 IP 是否处于锁定期；返回剩余秒数（向上取整）。
-pub fn throttle_locked_secs(key: IpAddr) -> Option<u64> {
-    let t = LOGIN_THROTTLES.lock().unwrap_or_else(|e| e.into_inner());
-    let th = t.get(&key)?;
-    let until = th.locked_until?;
-    let now = Instant::now();
-    if now < until {
-        Some((until - now).as_secs() + 1)
-    } else {
-        None
-    }
-}
-
-/// 记一次登录失败；到阈值即上锁（时长翻倍，封顶 `LOGIN_MAX_LOCK`）。
-pub fn record_login_fail(key: IpAddr) {
-    let mut t = LOGIN_THROTTLES.lock().unwrap_or_else(|e| e.into_inner());
-    if t.len() >= LOGIN_THROTTLE_MAX_IPS {
-        // 防伪造源撑爆内存：清掉已过期的锁定项
+impl LoginThrottles {
+    /// 该 IP 是否处于锁定期；返回剩余秒数（向上取整）。
+    pub fn locked_secs(&self, key: IpAddr) -> Option<u64> {
+        let t = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let th = t.get(&key)?;
+        let until = th.locked_until?;
         let now = Instant::now();
-        t.retain(|_, th| th.locked_until.map(|u| now < u).unwrap_or(true));
+        if now < until {
+            Some((until - now).as_secs() + 1)
+        } else {
+            None
+        }
     }
-    let th = t.entry(key).or_insert_with(|| LoginThrottle {
-        fails: 0,
-        locked_until: None,
-        lock_len: LOGIN_BASE_LOCK,
-    });
-    th.fails = th.fails.saturating_add(1);
-    if th.fails >= LOGIN_MAX_FAILS {
-        let now = Instant::now();
-        th.locked_until = Some(now + th.lock_len);
-        th.lock_len = (th.lock_len * 2).min(LOGIN_MAX_LOCK);
-        th.fails = 0;
-    }
-}
 
-/// 登录成功：清零该 IP 的退避状态。
-pub fn record_login_success(key: IpAddr) {
-    LOGIN_THROTTLES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
+    /// 记一次登录失败；到阈值即上锁（时长翻倍，封顶 `LOGIN_MAX_LOCK`）。
+    pub fn record_fail(&self, key: IpAddr) {
+        let mut t = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if t.len() >= LOGIN_THROTTLE_MAX_IPS {
+            // 防伪造源撑爆内存：清掉已过期的锁定项
+            let now = Instant::now();
+            t.retain(|_, th| th.locked_until.map(|u| now < u).unwrap_or(true));
+        }
+        let th = t.entry(key).or_insert_with(|| LoginThrottle {
+            fails: 0,
+            locked_until: None,
+            lock_len: LOGIN_BASE_LOCK,
+        });
+        th.fails = th.fails.saturating_add(1);
+        if th.fails >= LOGIN_MAX_FAILS {
+            let now = Instant::now();
+            th.locked_until = Some(now + th.lock_len);
+            th.lock_len = (th.lock_len * 2).min(LOGIN_MAX_LOCK);
+            th.fails = 0;
+        }
+    }
+
+    /// 登录成功：清零该 IP 的退避状态。
+    pub fn record_success(&self, key: IpAddr) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
 }
 
 #[cfg(test)]
@@ -289,16 +304,15 @@ mod tests {
     #[test]
     fn throttle_locks_after_max_fails_and_clears_on_success() {
         let key: IpAddr = "10.99.99.99".parse().unwrap();
-        // 干净起步（并行测试共享静态表，先清一次）
-        record_login_success(key);
+        let t = LoginThrottles::default();
         for _ in 0..super::LOGIN_MAX_FAILS {
-            assert!(throttle_locked_secs(key).is_none(), "未到阈值不上锁");
-            record_login_fail(key);
+            assert!(t.locked_secs(key).is_none(), "未到阈值不上锁");
+            t.record_fail(key);
         }
-        let left = throttle_locked_secs(key).expect("到阈值必须上锁");
+        let left = t.locked_secs(key).expect("到阈值必须上锁");
         assert!(left > 0 && left <= 30, "首锁 30s，实际 {left}");
         // 成功后清零
-        record_login_success(key);
-        assert!(throttle_locked_secs(key).is_none());
+        t.record_success(key);
+        assert!(t.locked_secs(key).is_none());
     }
 }

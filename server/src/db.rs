@@ -4,8 +4,9 @@
 //! 令牌。快照本体不落库，只存元数据；文件本体在磁盘
 //! `<data_dir>/<account_id>/<installation_id>/<file_name>`。
 //!
-//! `account` 同时服务**客户端登录**与**管理后台**：`is_admin = 1` 的账号既能
-//! 同步词库，也能用同一个令牌进 `/admin`。管理端没有独立凭据文件。
+//! `account` 同时服务**客户端登录**与**管理后台**：每个账号都用同一个令牌进
+//! `/admin`，管理自己的设备与口令；`is_root = 1` 的账号额外能管理其他账号与
+//! 全系统设备。管理端没有独立凭据文件。
 //!
 //! `Connection` 非 `Sync`，整个服务用一把 `Mutex` 串行化写路径。同步是低频
 //! 操作（默认 30 分钟一轮），锁不构成瓶颈。
@@ -30,8 +31,9 @@ pub struct Account {
     pub username: String,
     pub password_hash: String,
     pub created_at: i64,
-    /// 能进 `/admin`。库为空时创建的第一个账号自动为管理员。
-    pub is_admin: bool,
+    /// 系统管理员（root）：只有它能管别的账号与全系统设备。普通账号能管自己
+    /// 的设备、口令与令牌，但看不到别人的。库为空时创建的第一个账号自动是 root。
+    pub is_root: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -86,7 +88,8 @@ CREATE TABLE IF NOT EXISTS account (
   username      TEXT    NOT NULL UNIQUE,
   password_hash TEXT    NOT NULL,
   created_at    INTEGER NOT NULL,
-  is_admin      INTEGER NOT NULL DEFAULT 0
+  -- 系统管理员（root）：唯一能管理其他账号与全系统设备的角色
+  is_root       INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS device (
   id              INTEGER PRIMARY KEY,
@@ -113,6 +116,9 @@ CREATE TABLE IF NOT EXISTS snapshot (
 CREATE TABLE IF NOT EXISTS token (
   token      TEXT    PRIMARY KEY,
   account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  -- 签发时对应的设备（客户端登录会带 installation_id）；NULL = 后台会话令牌，
+  -- 不随「断开设备」被删（见 delete_tokens_for_device）
+  installation_id TEXT,
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS clipboard_item (
@@ -130,6 +136,16 @@ CREATE TABLE IF NOT EXISTS clipboard_item (
 );
 CREATE INDEX IF NOT EXISTS idx_clipboard_account_id
   ON clipboard_item (account_id, id DESC);
+-- 每台设备一份个性化配置备份（外观/方案/快捷键/选项等，JSON 文本，服务端不解析）。
+-- 每设备一份而不是账号一份：两台机器的显示设置可以各存各的；重装后换新的
+-- installation_id，在设置页从列表里挑一台恢复即可。
+CREATE TABLE IF NOT EXISTS profile (
+  account_id      INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  installation_id TEXT    NOT NULL,
+  payload         TEXT    NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  PRIMARY KEY (account_id, installation_id)
+);
 "#;
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -140,21 +156,35 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-/// 老库补列：`is_admin` 是后加的，`CREATE TABLE IF NOT EXISTS` 不会给已存在的
-/// 表补。重复执行会返回「duplicate column」，忽略即可。补完后确保**至少有一个**
-/// 管理员 —— 升级前唯一的那个账号本来就等于管理员（那时后台只认 admin.json，
-/// 库里每个账号都是自己），不提升它会让升级后的管理后台无人可进。
+/// 老库补列：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列，重复执行会
+/// 返回「duplicate column」，忽略即可。
+///
+/// - `is_admin` → `is_root`：角色重构，原来的管理员就是系统 owner。补列、
+///   回填、再把旧列删掉（SQLite ≥3.35 支持 DROP COLUMN；不支持时留着也无害，
+///   代码已不再读写它）。
+/// - 补完后确保**至少有一个** root —— 否则管理后台无人可进。
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let _ = conn.execute(
-        "ALTER TABLE account ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE account ADD COLUMN is_root INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    if conn
+        .prepare("SELECT 1 FROM pragma_table_info('account') WHERE name = 'is_admin'")
+        .and_then(|mut s| s.exists([]))
+        .unwrap_or(false)
+    {
+        let _ = conn.execute("UPDATE account SET is_root = 1 WHERE is_admin = 1", []);
+        let _ = conn.execute("ALTER TABLE account DROP COLUMN is_admin", []);
+    }
     // 断开标记：既能踢掉长时间不用的设备，又不会让它在下一轮同步里自动绑回来
     let _ = conn.execute("ALTER TABLE device ADD COLUMN revoked_at INTEGER", []);
+    // 令牌归属设备：断开设备时按它删令牌。老库补列后历史令牌是 NULL，不绑定设备
+    // （升级前签发的令牌无法追溯归属；下次登录会换成带设备的新令牌）
+    let _ = conn.execute("ALTER TABLE token ADD COLUMN installation_id TEXT", []);
     conn.execute(
-        "UPDATE account SET is_admin = 1
+        "UPDATE account SET is_root = 1
          WHERE id = (SELECT MIN(id) FROM account)
-           AND NOT EXISTS (SELECT 1 FROM account WHERE is_admin = 1)",
+           AND NOT EXISTS (SELECT 1 FROM account WHERE is_root = 1)",
         [],
     )?;
     Ok(())
@@ -172,27 +202,19 @@ pub fn create_account(
     conn: &Connection,
     username: &str,
     password_hash: &str,
-    is_admin: bool,
+    is_root: bool,
 ) -> rusqlite::Result<i64> {
     conn.execute(
-        "INSERT INTO account (username, password_hash, created_at, is_admin)
-         VALUES (:username, :hash, :now, :admin)",
+        "INSERT INTO account (username, password_hash, created_at, is_root)
+         VALUES (:username, :hash, :now, :root)",
         named_params! {
             ":username": username,
             ":hash": password_hash,
             ":now": now_unix(),
-            ":admin": if is_admin { 1 } else { 0 },
+            ":root": if is_root { 1 } else { 0 },
         },
     )?;
     Ok(conn.last_insert_rowid())
-}
-
-pub fn set_admin(conn: &Connection, id: i64, on: bool) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE account SET is_admin = :a WHERE id = :i",
-        named_params! { ":a": if on { 1 } else { 0 }, ":i": id },
-    )?;
-    Ok(())
 }
 
 fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
@@ -201,13 +223,13 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         username: r.get(1)?,
         password_hash: r.get(2)?,
         created_at: r.get(3)?,
-        is_admin: r.get::<_, i64>(4)? != 0,
+        is_root: r.get::<_, i64>(4)? != 0,
     })
 }
 
 pub fn find_account_by_name(conn: &Connection, username: &str) -> rusqlite::Result<Option<Account>> {
     conn.query_row(
-        "SELECT id, username, password_hash, created_at, is_admin
+        "SELECT id, username, password_hash, created_at, is_root
          FROM account WHERE username = :u",
         named_params! { ":u": username },
         row_to_account,
@@ -217,7 +239,7 @@ pub fn find_account_by_name(conn: &Connection, username: &str) -> rusqlite::Resu
 
 pub fn find_account_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Account>> {
     conn.query_row(
-        "SELECT id, username, password_hash, created_at, is_admin
+        "SELECT id, username, password_hash, created_at, is_root
          FROM account WHERE id = :i",
         named_params! { ":i": id },
         row_to_account,
@@ -227,7 +249,7 @@ pub fn find_account_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option
 
 pub fn list_accounts(conn: &Connection) -> rusqlite::Result<Vec<Account>> {
     let mut stmt = conn.prepare(
-        "SELECT id, username, password_hash, created_at, is_admin FROM account ORDER BY id",
+        "SELECT id, username, password_hash, created_at, is_root FROM account ORDER BY id",
     )?;
     let rows = stmt.query_map([], row_to_account)?;
     rows.collect()
@@ -257,17 +279,45 @@ pub fn delete_account(conn: &Connection, account_id: i64) -> rusqlite::Result<()
 
 // ---- 令牌 ----
 
-pub fn issue_token(conn: &Connection, account_id: i64, token: &str) -> rusqlite::Result<()> {
+/// 签发令牌。`installation_id` 为 `Some` 表示这是某台设备的同步令牌，
+/// 断开/解绑该设备时会被一并删掉；`None` 是后台会话令牌（不绑定设备）。
+pub fn issue_token(
+    conn: &Connection,
+    account_id: i64,
+    token: &str,
+    installation_id: Option<&str>,
+) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO token (token, account_id, created_at) VALUES (:t, :a, :now)",
-        named_params! { ":t": token, ":a": account_id, ":now": now_unix() },
+        "INSERT INTO token (token, account_id, installation_id, created_at)
+         VALUES (:t, :a, :i, :now)",
+        named_params! {
+            ":t": token,
+            ":a": account_id,
+            ":i": installation_id,
+            ":now": now_unix(),
+        },
     )?;
     Ok(())
 }
 
+/// 删掉某台设备的全部令牌（断开 / 解绑时调用）。返回删除条数。
+///
+/// 只删绑定了这台设备的令牌：后台会话令牌（`installation_id IS NULL`）不动，
+/// 所以在后台「断开本机」不会把当前后台会话一起踢掉。
+pub fn delete_tokens_for_device(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM token WHERE account_id = :a AND installation_id = :i",
+        named_params! { ":a": account_id, ":i": installation_id },
+    )
+}
+
 pub fn account_for_token(conn: &Connection, token: &str) -> rusqlite::Result<Option<Account>> {
     conn.query_row(
-        "SELECT a.id, a.username, a.password_hash, a.created_at, a.is_admin
+        "SELECT a.id, a.username, a.password_hash, a.created_at, a.is_root
          FROM token t JOIN account a ON a.id = t.account_id WHERE t.token = :t",
         named_params! { ":t": token },
         row_to_account,
@@ -278,6 +328,79 @@ pub fn account_for_token(conn: &Connection, token: &str) -> rusqlite::Result<Opt
 pub fn delete_tokens_of(conn: &Connection, account_id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM token WHERE account_id = :i", named_params! { ":i": account_id })?;
     Ok(())
+}
+
+// ---- 设备配置备份 ----
+
+/// 列表项：每台设备一份，payload 是 JSON 文本。
+#[derive(Debug, Clone)]
+pub struct ProfileRow {
+    pub installation_id: String,
+    pub updated_at: i64,
+    pub size: i64,
+}
+
+/// 写入/覆盖一台设备的配置备份，返回更新时间。服务端不解析内容。
+pub fn upsert_profile(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+    payload: &str,
+) -> rusqlite::Result<i64> {
+    let now = now_unix();
+    conn.execute(
+        "INSERT INTO profile (account_id, installation_id, payload, updated_at)
+         VALUES (:a, :i, :p, :now)
+         ON CONFLICT(account_id, installation_id) DO UPDATE SET
+           payload = excluded.payload, updated_at = excluded.updated_at",
+        named_params! {
+            ":a": account_id,
+            ":i": installation_id,
+            ":p": payload,
+            ":now": now,
+        },
+    )?;
+    Ok(now)
+}
+
+pub fn get_profile(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<Option<(String, i64)>> {
+    conn.query_row(
+        "SELECT payload, updated_at FROM profile
+         WHERE account_id = :a AND installation_id = :i",
+        named_params! { ":a": account_id, ":i": installation_id },
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+pub fn list_profiles(conn: &Connection, account_id: i64) -> rusqlite::Result<Vec<ProfileRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT installation_id, updated_at, LENGTH(payload) FROM profile
+         WHERE account_id = :a ORDER BY updated_at DESC",
+    )?;
+    let rows = stmt.query_map(named_params! { ":a": account_id }, |r| {
+        Ok(ProfileRow {
+            installation_id: r.get(0)?,
+            updated_at: r.get(1)?,
+            size: r.get(2)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn delete_profile(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM profile WHERE account_id = :a AND installation_id = :i",
+        named_params! { ":a": account_id, ":i": installation_id },
+    )
 }
 
 // ---- 设备 ----
@@ -837,7 +960,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         open(&std::env::temp_dir().join(format!(
-            "heng-sync-db-{}-{}-{n}.db",
+            "heng-server-db-{}-{}-{n}.db",
             std::process::id(),
             now_unix()
         )))
@@ -859,6 +982,33 @@ mod tests {
         assert!(create_account(&conn, "alice", "x", false).is_err());
         delete_account(&conn, id).unwrap();
         assert!(find_account_by_name(&conn, "alice").unwrap().is_none());
+    }
+
+    /// 老库（只有 is_admin）升级：补 is_root、回填、删旧列，root 仍在。
+    #[test]
+    fn migration_promotes_old_admin_to_root() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE account (
+               id            INTEGER PRIMARY KEY,
+               username      TEXT    NOT NULL UNIQUE,
+               password_hash TEXT    NOT NULL,
+               created_at    INTEGER NOT NULL,
+               is_admin      INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO account (username, password_hash, created_at, is_admin)
+             VALUES ('a', 'h', 1, 1);"
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let acc = find_account_by_name(&conn, "a").unwrap().unwrap();
+        assert!(acc.is_root, "老管理员必须升级成 root");
+        let old_col = conn
+            .prepare("SELECT 1 FROM pragma_table_info('account') WHERE name = 'is_admin'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        assert!(!old_col, "旧列应已删除（不支持时留列也不影响读写）");
     }
 
     #[test]
@@ -889,7 +1039,7 @@ mod tests {
     fn token_roundtrip() {
         let conn = tmp_conn();
         let acc = create_account(&conn, "alice", "h", false).unwrap();
-        issue_token(&conn, acc, "tok123").unwrap();
+        issue_token(&conn, acc, "tok123", None).unwrap();
         let a = account_for_token(&conn, "tok123").unwrap().unwrap();
         assert_eq!(a.username, "alice");
         assert!(account_for_token(&conn, "nope").unwrap().is_none());
