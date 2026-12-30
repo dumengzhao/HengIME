@@ -520,6 +520,43 @@ pub async fn admin_stats(
         .into_response()
 }
 
+/// 供 CLI `heng-server reset-password` 调用：离线或在线直接重置密码，
+/// 仅更新 `account.password_hash` 并作废该账号的既有令牌，不触碰任何其他账号、
+/// 设备、词库快照、配置备份或剪贴板数据。
+///
+/// `username` 为 `None` 时默认重置 root（系统管理员）账号；指定用户名时可重置任意账号。
+pub fn reset_account_password(
+    conn: &rusqlite::Connection,
+    username: Option<&str>,
+    new_pass: &str,
+) -> Result<Account, String> {
+    let acc = match username.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => crate::db::find_account_by_name(conn, name)
+            .map_err(|e| format!("查询账号失败：{e}"))?
+            .ok_or_else(|| format!("账号「{name}」不存在"))?,
+        None => crate::db::find_root_account(conn)
+            .map_err(|e| format!("查询管理员账号失败：{e}"))?
+            .ok_or_else(|| "数据库里还没有管理员账号，请直接打开 /admin 初始化".to_string())?,
+    };
+    if acc.is_root {
+        auth::validate_new_password(new_pass)?;
+    } else {
+        if new_pass.len() > auth::MAX_PASSWORD_LEN {
+            return Err(format!("密码过长（上限 {} 字节）", auth::MAX_PASSWORD_LEN));
+        }
+        if new_pass.trim().is_empty() {
+            return Err("密码不能全为空白".into());
+        }
+        if new_pass.chars().count() < 4 {
+            return Err("普通账号密码至少 4 位".into());
+        }
+    }
+    let hash = auth::hash_pass(new_pass);
+    crate::db::update_password(conn, acc.id, &hash).map_err(|e| format!("更新密码失败：{e}"))?;
+    crate::db::delete_tokens_of(conn, acc.id).map_err(|e| format!("清理旧令牌失败：{e}"))?;
+    Ok(acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +703,58 @@ mod tests {
         };
         assert_eq!(check(&admin_token), Some(true));
         assert_eq!(check(&user_token), Some(false));
+    }
+
+    /// CLI 重置密码：仅更新目标账号密码并失效其旧令牌，保留全部其他账号/设备/备份/剪贴板数据。
+    #[test]
+    fn cli_reset_password_preserves_all_other_data() {
+        let (state, _dir) = tmp_state();
+        let (root_id, user_id) = {
+            let conn = state.db.lock().unwrap();
+            let r = crate::db::create_account(&conn, "root", &auth::hash_pass("old-root-pw"), true).unwrap();
+            let u = crate::db::create_account(&conn, "alice", &auth::hash_pass("alice-pw"), false).unwrap();
+            crate::db::issue_token(&conn, r, "tok-root-old", None).unwrap();
+            crate::db::issue_token(&conn, u, "tok-alice", Some("dev-1")).unwrap();
+            crate::db::upsert_device(&conn, u, "dev-1", "Mac", "macos").unwrap();
+            crate::db::upsert_profile(&conn, u, "dev-1", r#"{"version":1}"#).unwrap();
+            crate::db::insert_clipboard_item(
+                &conn, u, "dev-1", "Mac", "macos", "text", "e2ee:v1:abc", "aabb", 86400,
+            ).unwrap();
+            (r, u)
+        };
+
+        // root 密码不足 8 位被拒，原密码与旧令牌不变
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(reset_account_password(&conn, None, "short").is_err());
+            assert!(crate::db::account_for_token(&conn, "tok-root-old").unwrap().is_some());
+        }
+
+        // 默认不传 username → 重置 root 密码
+        {
+            let conn = state.db.lock().unwrap();
+            let acc = reset_account_password(&conn, None, "new-root-pass-99").unwrap();
+            assert_eq!(acc.id, root_id);
+            let refreshed = crate::db::find_account_by_id(&conn, root_id).unwrap().unwrap();
+            assert!(auth::verify_pass(&refreshed.password_hash, "new-root-pass-99"));
+            assert!(!auth::verify_pass(&refreshed.password_hash, "old-root-pw"));
+            // root 旧令牌已失效
+            assert!(crate::db::account_for_token(&conn, "tok-root-old").unwrap().is_none());
+            // 其他账号的令牌、设备、配置备份、剪贴板原封不动
+            assert!(crate::db::account_for_token(&conn, "tok-alice").unwrap().is_some());
+            assert_eq!(crate::db::list_devices(&conn, user_id).unwrap().len(), 1);
+            assert!(crate::db::get_profile(&conn, user_id, "dev-1").unwrap().is_some());
+            assert_eq!(crate::db::count_clipboard_items(&conn, user_id).unwrap(), 1);
+        }
+
+        // 指定 --user alice 也能单独重置普通账号
+        {
+            let conn = state.db.lock().unwrap();
+            let acc = reset_account_password(&conn, Some("alice"), "new-alice").unwrap();
+            assert_eq!(acc.id, user_id);
+            let refreshed = crate::db::find_account_by_id(&conn, user_id).unwrap().unwrap();
+            assert!(auth::verify_pass(&refreshed.password_hash, "new-alice"));
+            assert!(crate::db::account_for_token(&conn, "tok-alice").unwrap().is_none());
+        }
     }
 }

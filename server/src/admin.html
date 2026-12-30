@@ -1329,14 +1329,15 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
     <details class="auth-details">
       <summary>忘记管理员密码怎么办？</summary>
       <p>
-        服务端不设后门口令。如遗忘管理员密码，需停止服务并删除数据目录下的
-        <code>heng-server.db</code>（将同时清空所有账号与同步元数据），重启后即可重新初始化。
+        服务端不设 Web 后门口令。如日后遗忘管理员密码，可在服务器终端执行
+        <code>heng-server reset-password --data &lt;数据目录&gt;</code>
+        单独重置密码（仅更新密码并失效旧令牌，不会清空任何账号或同步数据）。
       </p>
     </details>
   </div>
 </div>
 
-<!-- ========== 已初始化未登录：管理员登录卡片 ========== -->
+<!-- ========== 已初始化未登录：账号登录卡片 ========== -->
 <div id="login" class="auth-stage" hidden>
   <div class="auth-theme-bar">
     <button class="btn btn-icon" onclick="toggleTheme()" title="切换明暗主题" aria-label="切换主题">
@@ -1362,6 +1363,14 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
     </div>
     <button class="btn btn-primary btn-full" id="btn-login" onclick="doLogin()">登录控制台</button>
     <div id="lmsg" class="alert err"></div>
+    <details class="auth-details">
+      <summary>忘记管理员密码怎么办？</summary>
+      <p>
+        普通用户请联系管理员在后台重置密码；如遗忘管理员（root）密码，请在服务器终端执行
+        <code>heng-server reset-password --data &lt;数据目录&gt;</code>
+        单独重置密码，不会影响任何账号或同步数据。
+      </p>
+    </details>
   </div>
 </div>
 

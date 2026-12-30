@@ -157,7 +157,7 @@ CREATE TABLE IF NOT EXISTS profile (
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     conn.execute_batch(SCHEMA)?;
     migrate(&conn)?;
     Ok(conn)
@@ -249,6 +249,16 @@ pub fn find_account_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option
         "SELECT id, username, password_hash, created_at, is_root
          FROM account WHERE id = :i",
         named_params! { ":i": id },
+        row_to_account,
+    )
+    .optional()
+}
+
+pub fn find_root_account(conn: &Connection) -> rusqlite::Result<Option<Account>> {
+    conn.query_row(
+        "SELECT id, username, password_hash, created_at, is_root
+         FROM account WHERE is_root = 1 ORDER BY id LIMIT 1",
+        [],
         row_to_account,
     )
     .optional()
