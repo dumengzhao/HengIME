@@ -11,6 +11,7 @@
 //! `Connection` 非 `Sync`，整个服务用一把 `Mutex` 串行化写路径。同步是低频
 //! 操作（默认 30 分钟一轮），锁不构成瓶颈。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,6 +80,10 @@ pub struct ClipboardItem {
 pub const CLIPBOARD_DEFAULT_TTL_SECS: i64 = 86_400;
 /// 每账号最多保留的非置顶剪贴板条数（超限自动淘汰最旧的非置顶项）。
 pub const CLIPBOARD_MAX_NON_PINNED: i64 = 50;
+/// 后台 Web 会话令牌默认有效期：7 天（客户端设备同步令牌仍长期有效，由设备断开/改密作废）。
+pub const SESSION_TOKEN_TTL_SECS: i64 = 7 * 86_400;
+/// 单账号最多同时保留的后台会话令牌数（超限自动淘汰最旧的会话令牌）。
+pub const MAX_SESSION_TOKENS_PER_ACCOUNT: i64 = 16;
 
 // ---- 建库 ----
 
@@ -119,7 +124,9 @@ CREATE TABLE IF NOT EXISTS token (
   -- 签发时对应的设备（客户端登录会带 installation_id）；NULL = 后台会话令牌，
   -- 不随「断开设备」被删（见 delete_tokens_for_device）
   installation_id TEXT,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  -- 过期时间（Unix 秒；NULL = 长期有效的客户端同步令牌，非 NULL = 后台会话 TTL）
+  expires_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS clipboard_item (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -267,20 +274,22 @@ pub fn update_password(
     Ok(())
 }
 
-/// 删除账号及其全部从属数据（token/device/snapshot/clipboard 行）。文件由调用方删。
+/// 删除账号及其全部从属数据（clipboard/profile/token/snapshot/device 行）。文件由调用方删。
 pub fn delete_account(conn: &Connection, account_id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM clipboard_item WHERE account_id = :i", named_params! { ":i": account_id })?;
-    conn.execute("DELETE FROM token WHERE account_id = :i", named_params! { ":i": account_id })?;
-    conn.execute("DELETE FROM snapshot WHERE account_id = :i", named_params! { ":i": account_id })?;
-    conn.execute("DELETE FROM device WHERE account_id = :i", named_params! { ":i": account_id })?;
-    conn.execute("DELETE FROM account WHERE id = :i", named_params! { ":i": account_id })?;
-    Ok(())
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM clipboard_item WHERE account_id = :i", named_params! { ":i": account_id })?;
+    tx.execute("DELETE FROM profile WHERE account_id = :i", named_params! { ":i": account_id })?;
+    tx.execute("DELETE FROM token WHERE account_id = :i", named_params! { ":i": account_id })?;
+    tx.execute("DELETE FROM snapshot WHERE account_id = :i", named_params! { ":i": account_id })?;
+    tx.execute("DELETE FROM device WHERE account_id = :i", named_params! { ":i": account_id })?;
+    tx.execute("DELETE FROM account WHERE id = :i", named_params! { ":i": account_id })?;
+    tx.commit()
 }
 
 // ---- 令牌 ----
 
-/// 签发令牌。`installation_id` 为 `Some` 表示这是某台设备的同步令牌，
-/// 断开/解绑该设备时会被一并删掉；`None` 是后台会话令牌（不绑定设备）。
+/// 签发长期同步令牌（或无过期时间的测试令牌）。`installation_id` 为 `Some`
+/// 表示这是某台设备的同步令牌，断开/解绑该设备时会被一并删掉。
 pub fn issue_token(
     conn: &Connection,
     account_id: i64,
@@ -288,8 +297,8 @@ pub fn issue_token(
     installation_id: Option<&str>,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO token (token, account_id, installation_id, created_at)
-         VALUES (:t, :a, :i, :now)",
+        "INSERT INTO token (token, account_id, installation_id, created_at, expires_at)
+         VALUES (:t, :a, :i, :now, NULL)",
         named_params! {
             ":t": token,
             ":a": account_id,
@@ -298,6 +307,50 @@ pub fn issue_token(
         },
     )?;
     Ok(())
+}
+
+/// 签发后台会话令牌（不绑定设备、带 TTL、受每账号上限约束）。
+/// 同时清理该账号已过期的令牌与超出上限的最旧后台会话令牌。
+pub fn issue_session_token(
+    conn: &Connection,
+    account_id: i64,
+    token: &str,
+    ttl_secs: i64,
+    max_sessions: i64,
+) -> rusqlite::Result<()> {
+    let now = now_unix();
+    let expires_at = now + ttl_secs.max(1);
+    conn.execute(
+        "DELETE FROM token WHERE account_id = :a AND expires_at IS NOT NULL AND expires_at <= :now",
+        named_params! { ":a": account_id, ":now": now },
+    )?;
+    conn.execute(
+        "INSERT INTO token (token, account_id, installation_id, created_at, expires_at)
+         VALUES (:t, :a, NULL, :now, :exp)",
+        named_params! {
+            ":t": token,
+            ":a": account_id,
+            ":now": now,
+            ":exp": expires_at,
+        },
+    )?;
+    conn.execute(
+        "DELETE FROM token
+         WHERE rowid IN (
+           SELECT rowid FROM token
+           WHERE account_id = :a AND installation_id IS NULL
+           ORDER BY rowid DESC
+           LIMIT -1 OFFSET :keep
+         )",
+        named_params! { ":a": account_id, ":keep": max_sessions.max(1) },
+    )?;
+    Ok(())
+}
+
+/// 删掉单枚令牌（后台退出登录时调用）。返回是否命中删除。
+pub fn delete_token(conn: &Connection, token: &str) -> rusqlite::Result<bool> {
+    let n = conn.execute("DELETE FROM token WHERE token = :t", named_params! { ":t": token })?;
+    Ok(n > 0)
 }
 
 /// 删掉某台设备的全部令牌（断开 / 解绑时调用）。返回删除条数。
@@ -318,8 +371,9 @@ pub fn delete_tokens_for_device(
 pub fn account_for_token(conn: &Connection, token: &str) -> rusqlite::Result<Option<Account>> {
     conn.query_row(
         "SELECT a.id, a.username, a.password_hash, a.created_at, a.is_root
-         FROM token t JOIN account a ON a.id = t.account_id WHERE t.token = :t",
-        named_params! { ":t": token },
+         FROM token t JOIN account a ON a.id = t.account_id
+         WHERE t.token = :t AND (t.expires_at IS NULL OR t.expires_at > :now)",
+        named_params! { ":t": token, ":now": now_unix() },
         row_to_account,
     )
     .optional()
@@ -378,8 +432,9 @@ pub fn get_profile(
 }
 
 pub fn list_profiles(conn: &Connection, account_id: i64) -> rusqlite::Result<Vec<ProfileRow>> {
+    // SQLite 的 LENGTH(TEXT) 返回字符数，CAST AS BLOB 才是精确 UTF-8 字节数（与 PUT 返回的 payload.len() 一致）
     let mut stmt = conn.prepare(
-        "SELECT installation_id, updated_at, LENGTH(payload) FROM profile
+        "SELECT installation_id, updated_at, LENGTH(CAST(payload AS BLOB)) FROM profile
          WHERE account_id = :a ORDER BY updated_at DESC",
     )?;
     let rows = stmt.query_map(named_params! { ":a": account_id }, |r| {
@@ -390,6 +445,27 @@ pub fn list_profiles(conn: &Connection, account_id: i64) -> rusqlite::Result<Vec
         })
     })?;
     rows.collect()
+}
+
+pub fn count_profiles(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM profile WHERE account_id = :a",
+        named_params! { ":a": account_id },
+        |r| r.get(0),
+    )
+}
+
+pub fn has_profile(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<bool> {
+    let v: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM profile WHERE account_id = :a AND installation_id = :i)",
+        named_params! { ":a": account_id, ":i": installation_id },
+        |r| r.get(0),
+    )?;
+    Ok(v != 0)
 }
 
 pub fn delete_profile(
@@ -489,6 +565,28 @@ pub fn find_any_device(conn: &Connection, installation_id: &str) -> rusqlite::Re
         row_to_device,
     )
     .optional()
+}
+
+pub fn find_devices_by_installation_id(
+    conn: &Connection,
+    installation_id: &str,
+) -> rusqlite::Result<Vec<Device>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DEVICE_COLS} FROM device WHERE installation_id = :i ORDER BY account_id, id"
+    ))?;
+    let rows = stmt.query_map(named_params! { ":i": installation_id }, row_to_device)?;
+    rows.collect()
+}
+
+pub fn device_counts_by_account(conn: &Connection) -> rusqlite::Result<HashMap<i64, usize>> {
+    let mut stmt = conn.prepare("SELECT account_id, COUNT(*) FROM device GROUP BY account_id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize)))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (acc_id, cnt) = row?;
+        map.insert(acc_id, cnt);
+    }
+    Ok(map)
 }
 
 pub fn touch_device_seen(conn: &Connection, device_id: i64) -> rusqlite::Result<()> {
@@ -651,18 +749,34 @@ pub fn snapshot_stats(conn: &Connection, account_id: i64) -> rusqlite::Result<Ve
     rows.collect()
 }
 
+/// 全站快照聚合（供 `admin_list_devices` 一次查询替代 N+1）。
+/// 返回 `(account_id, installation_id) -> (file_count, total_size)`。
+pub fn all_snapshot_stats(conn: &Connection) -> rusqlite::Result<HashMap<(i64, String), (i64, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT account_id, installation_id, COUNT(*), COALESCE(SUM(size), 0)
+         FROM snapshot GROUP BY account_id, installation_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            (r.get::<_, i64>(0)?, r.get::<_, String>(1)?),
+            (r.get::<_, i64>(2)?, r.get::<_, i64>(3)?),
+        ))
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
 /// 管理页顶栏实时状态（`GET /api/admin/stats`）。
 ///
 /// 4 个数全在 device + snapshot 表上单 SQL 聚合：
 /// - total_devices   总注册数
-/// - online_devices  last_seen_at >= now - 5 min
+/// - online_devices  未断开且 last_seen_at >= now - 5 min
 /// - active_24h      last_sync_at >= now - 24 h
 /// - total_size_bytes 所有设备快照本体的累计字节（disk usage，**不是** 24h delta）
-///
-/// "在线"阈值 5 分钟硬编码于前端：与 `last_seen_at` 语义对齐（device 注册
-/// 或上传快照时刷新），由前端把"5 分钟内有联系"映射成"在线"。SYNC-PLAN
-/// §5 明确不存同步历史流水，故不能给真"24h 流量"——用"24h 活跃设备数" +
-/// "累计占用"两数代替，labels 诚实。
 pub struct AdminStats {
     pub total_devices: i64,
     pub online_devices: i64,
@@ -671,16 +785,28 @@ pub struct AdminStats {
 }
 
 pub fn admin_stats(conn: &Connection, now: i64) -> rusqlite::Result<AdminStats> {
-    // last_seen_at 与 last_sync_at 都是 unix 秒（0 = 从未联系 / 从未同步）。
-    // 累计字节是 snapshot.size 的总合（device 表无 total_size 列）。
-    // 用标量子查询拿累计字节，避免与 device JOIN 时按 device 数倍增。
     let (total, online, active, bytes): (i64, i64, i64, i64) = conn.query_row(
         "SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN last_seen_at >= ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND last_seen_at >= ?1 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN last_sync_at >= ?2 THEN 1 ELSE 0 END), 0),
                 COALESCE((SELECT SUM(size) FROM snapshot), 0)
          FROM device",
         [now - 300, now - 86_400],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    Ok(AdminStats { total_devices: total, online_devices: online, active_24h: active, total_size_bytes: bytes })
+}
+
+/// 单账号实时状态聚合（`GET /api/account/stats`，普通账号控制台轮询用）。
+pub fn account_stats(conn: &Connection, account_id: i64, now: i64) -> rusqlite::Result<AdminStats> {
+    let (total, online, active, bytes): (i64, i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND last_seen_at >= ?2 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN last_sync_at >= ?3 THEN 1 ELSE 0 END), 0),
+                COALESCE((SELECT SUM(size) FROM snapshot WHERE account_id = ?1), 0)
+         FROM device
+         WHERE account_id = ?1",
+        [account_id, now - 300, now - 86_400],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     Ok(AdminStats { total_devices: total, online_devices: online, active_24h: active, total_size_bytes: bytes })
@@ -1043,8 +1169,39 @@ mod tests {
         let a = account_for_token(&conn, "tok123").unwrap().unwrap();
         assert_eq!(a.username, "alice");
         assert!(account_for_token(&conn, "nope").unwrap().is_none());
-        delete_tokens_of(&conn, acc).unwrap();
+        assert!(delete_token(&conn, "tok123").unwrap());
         assert!(account_for_token(&conn, "tok123").unwrap().is_none());
+
+        // 后台会话令牌：支持 TTL 过期与单账号上限裁剪
+        issue_session_token(&conn, acc, "sess-1", 60, 2).unwrap();
+        issue_session_token(&conn, acc, "sess-2", 60, 2).unwrap();
+        issue_session_token(&conn, acc, "sess-3", 60, 2).unwrap();
+        assert!(account_for_token(&conn, "sess-1").unwrap().is_none(), "最旧会话应被裁剪");
+        assert!(account_for_token(&conn, "sess-2").unwrap().is_some());
+        assert!(account_for_token(&conn, "sess-3").unwrap().is_some());
+
+        // 已过期会话应被 account_for_token 拒绝
+        conn.execute(
+            "UPDATE token SET expires_at = ?1 WHERE token = 'sess-2'",
+            rusqlite::params![now_unix() - 1],
+        )
+        .unwrap();
+        assert!(account_for_token(&conn, "sess-2").unwrap().is_none());
+
+        delete_tokens_of(&conn, acc).unwrap();
+        assert!(account_for_token(&conn, "sess-3").unwrap().is_none());
+    }
+
+    #[test]
+    fn profile_size_reports_utf8_bytes_not_chars() {
+        let conn = tmp_conn();
+        let acc = create_account(&conn, "alice", "h", false).unwrap();
+        let payload = r#"{"files":{"custom_phrase.txt":"你好世界"}}"#;
+        upsert_profile(&conn, acc, "mac-1", payload).unwrap();
+        let list = list_profiles(&conn, acc).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].size, payload.len() as i64);
+        assert!(list[0].size > payload.chars().count() as i64);
     }
 
     #[test]

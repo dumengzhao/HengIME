@@ -28,8 +28,10 @@ use crate::admin;
 use crate::auth;
 use crate::db;
 
-/// 单次上传体积上限：用户词库快照通常是几十 KB～几 MB，64MB 留足余量。
+/// 单次词库快照上传体积上限：用户词库快照通常是几十 KB～几 MB，64MB 留足余量。
 const MAX_BODY: usize = 64 * 1024 * 1024;
+/// 普通 JSON / 配置备份 / 剪贴板接口的请求体上限（防公开登录口被 64MB 大包占内存）。
+const MAX_JSON_BODY: usize = 1024 * 1024;
 /// 单条剪贴板密文上限：384 KB（可容纳约 256 KB UTF-8 明文 + AES-GCM 标签 + Base64 膨胀）。
 const MAX_CLIPBOARD_CONTENT_BYTES: usize = 384 * 1024;
 
@@ -47,6 +49,8 @@ pub struct ClipEvent {
 
 /// 单份设备配置备份的上限：都是几百字节到几 KB 的 YAML/选项，512KB 足够。
 const PROFILE_MAX_BYTES: usize = 512 * 1024;
+/// 单账号最多保留的设备配置备份份数（防任意构造 installation_id 无限写爆库）。
+const MAX_PROFILES_PER_ACCOUNT: i64 = 32;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -80,11 +84,13 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    // 账号数据面：任何有效令牌都能进 —— 普通账号管理自己的设备/口令/会话。
+    // 账号数据面：任何有效令牌都能进 —— 普通账号管理自己的设备/口令/会话/统计。
     let account_data = Router::new()
         .route("/api/account/me", get(account_me))
+        .route("/api/account/stats", get(admin::account_stats))
         .route("/api/account/password", post(admin::account_password))
         .route("/api/account/session", post(admin::new_session))
+        .route("/api/account/logout", post(admin::account_logout))
         .route("/api/account/profiles", get(list_profiles))
         .route(
             "/api/account/profiles/{installation_id}",
@@ -110,17 +116,20 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             admin::admin_auth,
         ));
-    Router::new()
+    // 词库快照上传单独允许 64MB；其余接口（含公开登录/初始化）统一收紧到 1MB
+    let file_routes = Router::new()
+        .route(
+            "/api/sync/file/{installation_id}/{name}",
+            get(download_file).put(upload_file),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
+    let api_routes = Router::new()
         // ---- 客户端 ----
         .route("/api/auth/login", post(login))
         .route("/api/devices", get(list_devices).post(register_device))
         .route("/api/devices/{installation_id}", delete(unbind_device))
         .route("/api/devices/{installation_id}/revoke", post(revoke_own_device))
         .route("/api/sync/manifest", get(manifest))
-        .route(
-            "/api/sync/file/{installation_id}/{name}",
-            get(download_file).put(upload_file),
-        )
         // ---- 跨设备剪贴板（客户端 + Web 控制台共用同一套 Bearer 鉴权） ----
         .route(
             "/api/clipboard",
@@ -138,7 +147,10 @@ pub fn router(state: AppState) -> Router {
         // ---- 账号 / 管理数据面 ----
         .merge(account_data)
         .merge(admin_data)
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_JSON_BODY));
+    Router::new()
+        .merge(file_routes)
+        .merge(api_routes)
         .with_state(state)
 }
 
@@ -198,10 +210,14 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn lock_db(state: &AppState) -> std::sync::MutexGuard<'_, Connection> {
+    state.db.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 从请求头解析令牌并取账号。失败即 401。
 fn authed(state: &AppState, headers: &HeaderMap) -> Result<db::Account, ApiError> {
     let token = bearer(headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "缺少 Bearer 令牌"))?;
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(state);
     db::account_for_token(&conn, &token)
         .ok()
         .flatten()
@@ -260,6 +276,12 @@ async fn login(
     if req.username.is_empty() || req.password.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "用户名或密码为空"));
     }
+    if req.password.len() > auth::MAX_PASSWORD_LEN {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("密码过长（上限 {} 字节）", auth::MAX_PASSWORD_LEN),
+        ));
+    }
     // 与管理端登录同一套按源 IP 退避：锁定期内直接拒绝，不做 Argon2。
     // 客户端账号允许 4 位口令，没有这一层就是可爆破入口，也是 CPU 消耗入口。
     let key = auth::client_throttle_key(peer, &headers, &state.trusted_proxies);
@@ -272,7 +294,7 @@ async fn login(
     // 只在读账号时持锁：Argon2 校验必须放在锁外，否则所有请求都排在这把
     // 全局 DB 锁后面，一次登录洪峰就能把整个服务打停。
     let account = {
-        let conn = state.db.lock().unwrap();
+        let conn = lock_db(&state);
         db::find_account_by_name(&conn, &req.username)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
@@ -295,7 +317,7 @@ async fn login(
         .filter(|id| valid_installation_id(id));
     // 校验通过后重新取锁：中间可能有账号被删，issue_token 会因外键失败报 500，
     // 这是极小概率事件，不做额外补偿。
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     db::issue_token(&conn, account.id, &token, bound)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // 带上 installation_id 的登录同时「重新绑定」：管理端把这台设备断开过的话，
@@ -321,7 +343,7 @@ async fn list_profiles(
     State(state): State<AppState>,
     Extension(acc): Extension<db::Account>,
 ) -> Result<Json<Value>, ApiError> {
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let devices = db::list_devices(&conn, acc.id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let rows = db::list_profiles(&conn, acc.id)
@@ -351,7 +373,7 @@ async fn get_profile(
     if !valid_installation_id(&installation_id) {
         return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
     }
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let Some((payload, _)) = db::get_profile(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     else {
@@ -389,7 +411,24 @@ async fn put_profile(
     if serde_json::from_str::<Value>(&payload).is_err() {
         return Err(err(StatusCode::BAD_REQUEST, "备份不是合法 JSON"));
     }
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
+    if db::is_device_revoked(&conn, acc.id, &installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        return Err(err_device_revoked());
+    }
+    let already_exists = db::has_profile(&conn, acc.id, &installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !already_exists {
+        let count = db::count_profiles(&conn, acc.id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if count >= MAX_PROFILES_PER_ACCOUNT {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("该账号的配置备份数量已达上限（最多 {MAX_PROFILES_PER_ACCOUNT} 份），请先删除旧备份"),
+            ));
+        }
+    }
     let updated_at = db::upsert_profile(&conn, acc.id, &installation_id, &payload)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({
@@ -408,7 +447,7 @@ async fn delete_profile(
     if !valid_installation_id(&installation_id) {
         return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
     }
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let n = db::delete_profile(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "ok": true, "deleted": n > 0 })))
@@ -435,7 +474,7 @@ async fn list_devices(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let acc = authed(&state, &headers)?;
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let devices = db::list_devices(&conn, acc.id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // 每台设备的快照用量：后台「我的设备」卡片要显示文件数与占用
@@ -473,7 +512,7 @@ async fn register_device(
         req.display_name.chars().take(64).collect()
     };
     let platform = req.platform.chars().take(16).collect::<String>();
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     // 被断开的设备不能靠「自动注册」把自己绑回来：这里只读标记、不清它。
     // 解除只能通过 `/api/auth/login`（有人在这台机器上重新输口令）。
     if db::is_device_revoked(&conn, acc.id, &req.installation_id)
@@ -502,7 +541,7 @@ async fn unbind_device(
     if !valid_installation_id(&installation_id) {
         return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
     }
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let Some(device) = db::find_device(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     else {
@@ -543,7 +582,7 @@ async fn revoke_own_device(
     if !valid_installation_id(&installation_id) {
         return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
     }
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     if db::find_device(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .is_none()
@@ -563,7 +602,7 @@ async fn manifest(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let acc = authed(&state, &headers)?;
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let devices = db::list_devices(&conn, acc.id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut out = Vec::with_capacity(devices.len());
@@ -596,7 +635,7 @@ async fn download_file(
         return Err(err(StatusCode::BAD_REQUEST, "路径参数非法"));
     }
     // 只允许下载本账号设备的快照
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let exists = db::find_device(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .is_some();
@@ -627,7 +666,7 @@ async fn upload_file(
     if body.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "快照内容为空"));
     }
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     // 只允许写本账号已注册设备的槽位
     if db::find_device(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -750,7 +789,7 @@ async fn clipboard_push(
     let platform: String = req.platform.trim().chars().take(16).collect();
 
     let (item, created_new) = {
-        let conn = state.db.lock().unwrap();
+        let conn = lock_db(&state);
         if req.installation_id != "web-admin" {
             if db::is_device_revoked(&conn, acc.id, &req.installation_id)
                 .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -803,7 +842,7 @@ async fn clipboard_list(
     let acc = authed(&state, &headers)?;
     let limit = q.limit.unwrap_or(50).clamp(1, 100);
     let (items, latest_id) = {
-        let conn = state.db.lock().unwrap();
+        let conn = lock_db(&state);
         let items = db::list_clipboard_items(&conn, acc.id, q.since_id, limit)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let latest = db::latest_clipboard_id(&conn, acc.id)
@@ -847,7 +886,7 @@ async fn clipboard_poll(
     let mut rx = state.clip_tx.subscribe();
 
     let read_delta = |state: &AppState| -> Result<(Vec<db::ClipboardItem>, i64), ApiError> {
-        let conn = state.db.lock().unwrap();
+        let conn = lock_db(state);
         let items = db::list_clipboard_items(&conn, acc.id, Some(since_id), 50)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let latest = db::latest_clipboard_id(&conn, acc.id)
@@ -937,7 +976,7 @@ async fn clipboard_pin(
 ) -> Result<Json<Value>, ApiError> {
     let acc = authed(&state, &headers)?;
     let updated = {
-        let conn = state.db.lock().unwrap();
+        let conn = lock_db(&state);
         db::set_clipboard_pinned(&conn, acc.id, id, req.pinned, db::CLIPBOARD_DEFAULT_TTL_SECS)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
@@ -958,7 +997,7 @@ async fn clipboard_delete(
 ) -> Result<Json<Value>, ApiError> {
     let acc = authed(&state, &headers)?;
     let removed = {
-        let conn = state.db.lock().unwrap();
+        let conn = lock_db(&state);
         db::delete_clipboard_item(&conn, acc.id, id)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
@@ -986,7 +1025,7 @@ async fn clipboard_clear(
     let acc = authed(&state, &headers)?;
     let include_pinned = matches!(q.all.as_deref(), Some("1") | Some("true"));
     let deleted = {
-        let conn = state.db.lock().unwrap();
+        let conn = lock_db(&state);
         db::clear_clipboard_items(&conn, acc.id, include_pinned)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
@@ -1010,23 +1049,24 @@ async fn admin_page() -> Response {
 }
 
 async fn admin_list_users(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let accounts = db::list_accounts(&conn)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut out = Vec::with_capacity(accounts.len());
-    for a in &accounts {
-        let device_count = db::list_devices(&conn, a.id)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .len();
-        out.push(json!({
-            "id": a.id,
-            "username": a.username,
-            "created_at": a.created_at,
-            "device_count": device_count,
-            // root 也在这张表里（单套账号），页面据此打标记并禁掉改名/删除按钮
-            "is_root": a.is_root,
-        }));
-    }
+    let dev_counts = db::device_counts_by_account(&conn)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out: Vec<Value> = accounts
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "username": a.username,
+                "created_at": a.created_at,
+                "device_count": dev_counts.get(&a.id).copied().unwrap_or(0),
+                // root 也在这张表里（单套账号），页面据此打标记并禁掉改名/删除按钮
+                "is_root": a.is_root,
+            })
+        })
+        .collect();
     Ok(Json(json!({ "users": out })))
 }
 
@@ -1043,11 +1083,17 @@ async fn admin_create_user(
     if !valid_username(&req.username) {
         return Err(err(StatusCode::BAD_REQUEST, "用户名含非法字符或超长（≤32）"));
     }
+    if req.password.len() > auth::MAX_PASSWORD_LEN {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("密码过长（上限 {} 字节）", auth::MAX_PASSWORD_LEN),
+        ));
+    }
     if req.password.chars().count() < 4 {
         return Err(err(StatusCode::BAD_REQUEST, "密码至少 4 位"));
     }
     let hash = auth::hash_pass(&req.password);
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     if db::find_account_by_name(&conn, &req.username)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .is_some()
@@ -1070,11 +1116,17 @@ async fn admin_change_password(
     Path(name): Path<String>,
     Json(req): Json<PasswdReq>,
 ) -> Result<Json<Value>, ApiError> {
+    if req.password.len() > auth::MAX_PASSWORD_LEN {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("密码过长（上限 {} 字节）", auth::MAX_PASSWORD_LEN),
+        ));
+    }
     if req.password.chars().count() < 4 {
         return Err(err(StatusCode::BAD_REQUEST, "密码至少 4 位"));
     }
     let hash = auth::hash_pass(&req.password);
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let Some(acc) = db::find_account_by_name(&conn, &name)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     else {
@@ -1100,7 +1152,7 @@ async fn admin_delete_user(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let Some(acc) = db::find_account_by_name(&conn, &name)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     else {
@@ -1118,32 +1170,74 @@ async fn admin_delete_user(
 }
 
 async fn admin_list_devices(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let conn = state.db.lock().unwrap();
+    let conn = lock_db(&state);
     let accounts = db::list_accounts(&conn)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let name_of: HashMap<i64, String> =
         accounts.iter().map(|a| (a.id, a.username.clone())).collect();
     let devices = db::list_all_devices(&conn)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut out = Vec::with_capacity(devices.len());
-    for d in &devices {
-        let stats = db::snapshot_stats(&conn, d.account_id)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let mine = stats.iter().find(|s| s.installation_id == d.installation_id);
-        out.push(json!({
-            "account": name_of.get(&d.account_id).cloned().unwrap_or_default(),
-            "installation_id": d.installation_id,
-            "display_name": d.display_name,
-            "platform": d.platform,
-            "last_seen_at": d.last_seen_at,
-            "last_sync_at": d.last_sync_at,
-            // 非 null = 已断开（踢下线但槽位保留），客户端下次同步会收到 403
-            "revoked_at": d.revoked_at,
-            "file_count": mine.map(|s| s.file_count).unwrap_or(0),
-            "total_size": mine.map(|s| s.total_size).unwrap_or(0),
-        }));
-    }
+    let snap_stats = db::all_snapshot_stats(&conn)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out: Vec<Value> = devices
+        .iter()
+        .map(|d| {
+            let (file_count, total_size) = snap_stats
+                .get(&(d.account_id, d.installation_id.clone()))
+                .copied()
+                .unwrap_or((0, 0));
+            json!({
+                "account": name_of.get(&d.account_id).cloned().unwrap_or_default(),
+                "installation_id": d.installation_id,
+                "display_name": d.display_name,
+                "platform": d.platform,
+                "last_seen_at": d.last_seen_at,
+                "last_sync_at": d.last_sync_at,
+                // 非 null = 已断开（踢下线但槽位保留），客户端下次同步会收到 403
+                "revoked_at": d.revoked_at,
+                "file_count": file_count,
+                "total_size": total_size,
+            })
+        })
+        .collect();
     Ok(Json(json!({ "devices": out })))
+}
+
+/// 按 `(account?, installation_id)` 精确定位目标设备。
+/// 多账号共享同一台机器（相同 `installation_id`）且未指定 `account` 时返回 409，
+/// 防止 root 误踢/误删另一个账号名下的设备。
+fn resolve_admin_device(
+    conn: &Connection,
+    installation_id: &str,
+    account: Option<&str>,
+) -> Result<db::Device, ApiError> {
+    if let Some(username) = account.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(acc) = db::find_account_by_name(conn, username)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        else {
+            return Err(err(StatusCode::NOT_FOUND, "账号不存在"));
+        };
+        return db::find_device(conn, acc.id, installation_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "设备不存在"));
+    }
+    let mut matches = db::find_devices_by_installation_id(conn, installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match matches.len() {
+        0 => Err(err(StatusCode::NOT_FOUND, "设备不存在")),
+        1 => Ok(matches.pop().unwrap()),
+        _ => Err(err_tag(
+            StatusCode::CONFLICT,
+            "多个账号绑定了同一设备 ID，请指定 account 参数",
+            "ambiguous_device",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminDeviceQuery {
+    #[serde(default)]
+    account: Option<String>,
 }
 
 /// POST /api/admin/devices/{installation_id}/revoke —— 断开一台设备。
@@ -1155,16 +1249,13 @@ async fn admin_list_devices(State(state): State<AppState>) -> Result<Json<Value>
 async fn admin_revoke_device(
     State(state): State<AppState>,
     Path(installation_id): Path<String>,
+    Query(q): Query<AdminDeviceQuery>,
 ) -> Result<Json<Value>, ApiError> {
     if !valid_installation_id(&installation_id) {
         return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
     }
-    let conn = state.db.lock().unwrap();
-    let Some(device) = db::find_any_device(&conn, &installation_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    else {
-        return Err(err(StatusCode::NOT_FOUND, "设备不存在"));
-    };
+    let conn = lock_db(&state);
+    let device = resolve_admin_device(&conn, &installation_id, q.account.as_deref())?;
     let changed = db::revoke_device(&conn, device.account_id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // 同步令牌跟着设备一起废掉：只打标记的话，那台机器仍能拿旧令牌读 manifest、
@@ -1183,6 +1274,9 @@ struct UnbindQuery {
     /// `true`/`false`，用 `1` 会整个查询串解析失败并回 400。
     #[serde(default)]
     purge: Option<String>,
+    /// root 跨账号操作时用于精确定位设备归属账号（防多账号同机 `installation_id` 歧义）。
+    #[serde(default)]
+    account: Option<String>,
 }
 
 impl UnbindQuery {
@@ -1205,12 +1299,8 @@ async fn admin_unbind_device(
     if !valid_installation_id(&installation_id) {
         return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
     }
-    let conn = state.db.lock().unwrap();
-    let Some(device) = db::find_any_device(&conn, &installation_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    else {
-        return Err(err(StatusCode::NOT_FOUND, "设备不存在"));
-    };
+    let conn = lock_db(&state);
+    let device = resolve_admin_device(&conn, &installation_id, q.account.as_deref())?;
     db::delete_snapshots_of(&conn, device.account_id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let dir = db::device_dir(&state.data_dir, device.account_id, &installation_id);

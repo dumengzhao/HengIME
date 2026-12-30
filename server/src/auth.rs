@@ -67,21 +67,26 @@ pub fn verify_pass(hash: &str, pass: &str) -> bool {
         .is_ok()
 }
 
-/// 新口令的最短长度（初始化与改密码共用同一套规则）。
+/// 新口令的最短长度（字符数，初始化与改密码共用同一套规则）。
 pub const MIN_PASSWORD_LEN: usize = 8;
+/// 口令最大字节长度（防止超长输入拖慢 Argon2）。
+pub const MAX_PASSWORD_LEN: usize = 1024;
 /// 一律拒绝的默认口令。
 pub const DEFAULT_PASSWORD: &str = "heng";
 
-/// 新口令的强度校验。
-///
-/// 这个口令保护的是「账号与设备管理」接口——拿到它就能看全部用户的词库
-/// 快照、建号、强制解绑，所以太短或仍是默认值一律拒绝，绝不静默放行。
+/// 新口令的强度校验（**不做 trim**，与登录校验保持一致，避免带首尾空格的口令
+/// 被静默截断后无法登录）。
 pub fn validate_new_password(pass: &str) -> Result<(), String> {
-    let p = pass.trim();
-    if p.len() < MIN_PASSWORD_LEN {
+    if pass.len() > MAX_PASSWORD_LEN {
+        return Err(format!("密码过长（上限 {MAX_PASSWORD_LEN} 字节）"));
+    }
+    if pass.trim().is_empty() {
+        return Err("密码不能全为空白".into());
+    }
+    if pass.chars().count() < MIN_PASSWORD_LEN {
         return Err(format!("密码至少 {MIN_PASSWORD_LEN} 位"));
     }
-    if p == DEFAULT_PASSWORD {
+    if pass == DEFAULT_PASSWORD {
         return Err(format!("密码不能是默认口令 {DEFAULT_PASSWORD}"));
     }
     Ok(())
@@ -269,6 +274,10 @@ mod tests {
         assert!(validate_new_password("12345678").is_ok());
         assert!(validate_new_password("heng").is_err());
         assert!(validate_new_password("heng1234").is_ok());
+        assert!(validate_new_password("你好啊").is_err()); // 3 个汉字（9 字节）也不足 8 字符
+        assert!(validate_new_password("        ").is_err()); // 全空白拒绝
+        assert!(validate_new_password(" pass123 ").is_ok()); // 带首尾空格允许并原样保留
+        assert!(validate_new_password(&"a".repeat(MAX_PASSWORD_LEN + 1)).is_err());
     }
 
     #[test]

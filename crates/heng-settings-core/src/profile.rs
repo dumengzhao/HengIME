@@ -69,6 +69,14 @@ fn http_err(e: ureq::Error) -> String {
     }
 }
 
+fn valid_installation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// `installation.yaml` 里的 `installation_id`（core 维护）。
 fn installation_id(user: &Path) -> Option<String> {
     let text = std::fs::read_to_string(user.join("installation.yaml")).ok()?;
@@ -78,12 +86,7 @@ fn installation_id(user: &Path) -> Option<String> {
         .and_then(|x| x.as_str())?
         .trim()
         .to_string();
-    let ok = !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    ok.then_some(id)
+    valid_installation_id(&id).then_some(id)
 }
 
 /// 文件名白名单：只收根目录的设置文件，挡掉路径穿越。
@@ -176,6 +179,9 @@ pub fn list(user: &Path) -> Result<Vec<Meta>, String> {
 
 /// 取一份备份。
 pub fn fetch(user: &Path, id: &str) -> Result<Doc, String> {
+    if !valid_installation_id(id) {
+        return Err("installation_id 格式非法".into());
+    }
     let (server, token) = sync_login(user).ok_or("还没登录同步账号")?;
     agent()
         .get(&format!(
@@ -191,6 +197,9 @@ pub fn fetch(user: &Path, id: &str) -> Result<Doc, String> {
 
 /// 删掉一份备份。
 pub fn delete(user: &Path, id: &str) -> Result<(), String> {
+    if !valid_installation_id(id) {
+        return Err("installation_id 格式非法".into());
+    }
     let (server, token) = sync_login(user).ok_or("还没登录同步账号")?;
     agent()
         .delete(&format!(

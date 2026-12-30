@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23246BF2'/%3E%3Cstop offset='100%25' stop-color='%2312BA8C'/%3E%3C/linearGradient%3E%3Cmask id='m'%3E%3Crect width='128' height='128' fill='%23fff'/%3E%3Crect x='39.5' y='50.25' width='49' height='27.5' rx='13.75' fill='%23000'/%3E%3C/mask%3E%3C/defs%3E%3Crect width='128' height='128' rx='30' fill='url(%23bg)'/%3E%3Cg mask='url(%23m)' fill='%23fff'%3E%3Crect x='25.5' y='23.25' width='27.75' height='66' rx='13.875'/%3E%3Crect x='74.75' y='38.75' width='27.75' height='66' rx='13.875'/%3E%3C/g%3E%3Crect x='43.75' y='54.5' width='40.5' height='19' rx='9.5' fill='%23B8FCF5'/%3E%3Crect x='81.6' y='23.5' width='14' height='7.25' rx='3.625' fill='%23B8FCF5'/%3E%3C/svg%3E">
 <style>
 /*
- * heng-sync-server 管理控制台（单文件零外部依赖，include_str! 编译进二进制）
+ * heng-server 管理控制台（单文件零外部依赖，include_str! 编译进二进制）
  *
  * 设计语言：
  * - 呼应衡输入法 P5 蓝青渐变品牌标识（#246BF2 → #12BA8C）
@@ -1330,7 +1330,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
       <summary>忘记管理员密码怎么办？</summary>
       <p>
         服务端不设后门口令。如遗忘管理员密码，需停止服务并删除数据目录下的
-        <code>heng-sync.db</code>（将同时清空所有账号与同步元数据），重启后即可重新初始化。
+        <code>heng-server.db</code>（将同时清空所有账号与同步元数据），重启后即可重新初始化。
       </p>
     </details>
   </div>
@@ -1435,7 +1435,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
         <div class="avatar" id="who-avatar">A</div>
         <div class="sb-user-info">
           <div class="sb-user-name" id="who">—</div>
-          <div class="sb-user-role">系统管理员</div>
+          <div class="sb-user-role" id="who-role">系统管理员</div>
         </div>
         <div class="sb-footer-actions">
           <button class="btn btn-ghost btn-icon" onclick="toggleTheme()" title="切换明暗主题" aria-label="切换主题">
@@ -1501,7 +1501,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
         <div class="page-head">
           <div>
             <h2>设备管理</h2>
-            <p>查看所有客户端绑定状态，可按需踢下线或清空云端快照槽位</p>
+            <p id="dev-subtitle">查看所有客户端绑定状态，可按需踢下线或清空云端快照槽位</p>
           </div>
           <div class="page-head-actions">
             <button class="btn" onclick="refreshCurrent()">
@@ -1682,15 +1682,15 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
         <div class="page-head">
           <div>
             <h2>安全与连接</h2>
-            <p>获取客户端同步配置地址，或修改当前管理员账号密码</p>
+            <p id="pwd-subtitle">获取客户端同步配置地址，或修改当前账号密码</p>
           </div>
         </div>
         <div class="sec-grid">
           <div class="panel">
-            <div class="panel-bar"><span class="panel-title">修改管理员密码</span></div>
+            <div class="panel-bar"><span class="panel-title" id="pwd-card-title">修改账号密码</span></div>
             <div class="panel-body">
-              <p style="margin:0 0 16px;font-size:13px;color:var(--muted);line-height:1.65">
-                修改当前登录管理员（同时也是输入法同步账号）的密码。新密码至少 <b>8 位</b>，修改成功后该账号下所有设备的令牌会立即失效，需要重新登录。
+              <p id="pwd-card-desc" style="margin:0 0 16px;font-size:13px;color:var(--muted);line-height:1.65">
+                修改当前登录账号（同时也是输入法同步账号）的密码。新密码至少 <b>8 位</b>，修改成功后该账号下所有设备的令牌会立即失效，需要重新登录。
               </p>
               <div class="field">
                 <label for="op">当前密码</label>
@@ -2181,6 +2181,9 @@ const TOKEN_KEY = "heng-admin-token";
 const THEME_KEY = "heng-admin-theme";
 const CLIP_PASS_LOCAL_KEY = "heng-clip-pass-local";
 const CLIP_PASS_SESSION_KEY = "heng-clip-pass-session";
+// 按账号隔离本地剪贴板口令缓存，避免同一浏览器切换账号后错用上一账号的 E2EE 口令
+const clipPassLocalKey = () => CLIP_PASS_LOCAL_KEY + ":" + (CURRENT_USER || "");
+const clipPassSessionKey = () => CLIP_PASS_SESSION_KEY + ":" + (CURRENT_USER || "");
 
 const tokenSave = (t) => { try { localStorage.setItem(TOKEN_KEY, t); } catch {} };
 const tokenClear = () => { try { localStorage.removeItem(TOKEN_KEY); } catch {} };
@@ -2352,27 +2355,8 @@ document.addEventListener("keydown", (e) => {
 
 // ---------- 实时统计轮询 ----------
 async function loadStats() {
-  if (!IS_ROOT) {
-    try {
-      const { devices } = await api("/api/devices");
-      const list = devices || [];
-      const now = Math.floor(Date.now() / 1000);
-      const online = list.filter((d) => !d.revoked_at && isOnlineRecently(d)).length;
-      const size = list.reduce((a, d) => a + (d.total_size || 0), 0);
-      $("kpi-total").textContent = list.length;
-      $("kpi-online").textContent = online;
-      $("kpi-active").textContent = list.filter((d) => d.last_sync_at && now - d.last_sync_at < 86400).length;
-      $("kpi-size").textContent = fmtSize(size);
-      $("nav-cnt-devices").textContent = list.length;
-      const pill = $("live-pill");
-      pill.classList.toggle("live", true);
-      $("live-text").textContent = "我的账号 · " + online + " 台在线";
-      loadClipCountBadge();
-    } catch { /* 静默 */ }
-    return;
-  }
   try {
-    const s = await api("/api/admin/stats");
+    const s = await api(IS_ROOT ? "/api/admin/stats" : "/api/account/stats");
     $("kpi-total").textContent = s.total_devices;
     $("kpi-online").textContent = s.online_devices;
     $("kpi-active").textContent = s.active_24h;
@@ -2381,30 +2365,38 @@ async function loadStats() {
     if (typeof s.clipboard_count === "number") $("nav-cnt-clip").textContent = s.clipboard_count;
     const pill = $("live-pill");
     pill.classList.toggle("live", true);
-    $("live-text").textContent = s.online_devices > 0
-      ? `服务在线 · ${s.online_devices} 台活跃`
-      : "服务运行中 · 刚刚刷新";
+    if (IS_ROOT) {
+      $("live-text").textContent = s.online_devices > 0
+        ? `服务在线 · ${s.online_devices} 台活跃`
+        : "服务运行中 · 刚刚刷新";
+    } else {
+      $("live-text").textContent = "我的账号 · " + s.online_devices + " 台在线";
+    }
     if (s.user) setAdminUser(s.user);
   } catch { /* 静默：401/403 已在 api() 处理 */ }
-}
-// 非 root 没有全站剪贴板计数接口，顶栏云剪贴板数量从自己的列表读
-async function loadClipCountBadge() {
-  try {
-    const r = await api("/api/clipboard");
-    const items = r.items || r.clips || (Array.isArray(r) ? r : null);
-    if (items) $("nav-cnt-clip").textContent = items.length;
-  } catch {}
 }
 function applyRole() {
   document.querySelectorAll('.nav-item[data-tab="users"], .nav-item[data-tab="records"]').forEach((b) => {
     b.style.display = IS_ROOT ? "" : "none";
   });
   if (!IS_ROOT) $("nav-cnt-users").textContent = "—";
+  $("who-role").textContent = IS_ROOT ? "系统管理员" : "同步账号";
+  $("dev-subtitle").textContent = IS_ROOT
+    ? "查看所有客户端绑定状态，可按需踢下线或清空云端快照槽位"
+    : "查看并管理当前账号已绑定的客户端设备，可按需断开连接或清理云端快照";
+  $("pwd-subtitle").textContent = IS_ROOT
+    ? "获取客户端同步配置地址，或修改当前管理员账号密码"
+    : "获取客户端同步配置地址，或修改当前账号密码";
+  $("pwd-card-title").textContent = IS_ROOT ? "修改管理员密码" : "修改账号密码";
+  $("pwd-card-desc").innerHTML = IS_ROOT
+    ? "修改当前登录管理员（同时也是输入法同步账号）的密码。新密码至少 <b>8 位</b>，修改成功后该账号下所有设备的令牌会立即失效，需要重新登录。"
+    : "修改当前登录账号（同时也是输入法同步账号）的密码。新密码至少 <b>8 位</b>，修改成功后该账号下所有设备的令牌会立即失效，需要重新登录。";
 }
 function setAdminUser(name) {
   CURRENT_USER = name || "admin";
   $("who").textContent = IS_ROOT ? CURRENT_USER + " · root" : CURRENT_USER;
   $("who-avatar").textContent = CURRENT_USER.slice(0, 1).toUpperCase();
+  $("who-role").textContent = IS_ROOT ? "系统管理员" : "同步账号";
 }
 let statsTimer = null;
 const startStatsPolling = () => { stopStatsPolling(); loadStats(); statsTimer = setInterval(loadStats, 30000); };
@@ -2507,17 +2499,48 @@ async function doLogin() {
   }
 }
 
-function logout() {
+async function logout() {
+  const prevToken = TOKEN;
+  const prevSessionKey = clipPassSessionKey();
+  stopStatsPolling();
+  stopClipPolling();
+  // 通知服务端注销当前会话令牌（失败也不阻塞前端退出）
+  if (prevToken) {
+    try {
+      await fetch("/api/account/logout", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + prevToken },
+      });
+    } catch {}
+  }
   TOKEN = null;
   CURRENT_USER = "";
   IS_ROOT = false;
+  ACTIVE_TAB = "devices";
+  CACHED_DEVICES = [];
+  CACHED_USERS = [];
   CLIP_KEY = null;
   CLIP_ITEMS = [];
   CLIP_LATEST_ID = 0;
-  stopClipPolling();
-  try { sessionStorage.removeItem(CLIP_PASS_SESSION_KEY); } catch {}
+  try { sessionStorage.removeItem(prevSessionKey); } catch {}
   tokenClear();
   $("lp").value = "";
+  $("clip-pass").value = "";
+  $("clip-remember").checked = false;
+  $("dev-body").innerHTML = "";
+  $("dev-pager").innerHTML = "";
+  $("usr-body").innerHTML = "";
+  $("usr-pager").innerHTML = "";
+  $("rec-body").innerHTML = "";
+  $("rec-pager").innerHTML = "";
+  $("clip-body").innerHTML = "";
+  $("kpi-total").textContent = "0";
+  $("kpi-online").textContent = "0";
+  $("kpi-active").textContent = "0";
+  $("kpi-size").textContent = "0 B";
+  $("nav-cnt-devices").textContent = "0";
+  $("nav-cnt-clip").textContent = "0";
+  $("nav-cnt-users").textContent = "—";
   $("app").hidden = true;
   boot();
 }
@@ -2603,8 +2626,16 @@ function renderPagerInto(containerId, p, key, onPageChange) {
 }
 
 // ---------- 设备管理 ----------
-const deviceEndpoint = (id, suffix = "") =>
-  (IS_ROOT ? "/api/admin/devices/" : "/api/devices/") + encodeURIComponent(id) + suffix;
+const deviceEndpoint = (id, suffix = "", account = "", extraParams = {}) => {
+  const base = (IS_ROOT ? "/api/admin/devices/" : "/api/devices/") + encodeURIComponent(id) + suffix;
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(extraParams || {})) {
+    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+  }
+  if (IS_ROOT && account) qs.set("account", account);
+  const q = qs.toString();
+  return q ? `${base}?${q}` : base;
+};
 function setDeviceFilter(f) {
   DEVICE_FILTER = f;
   $("dev-status-filter").querySelectorAll("button").forEach((b) => {
@@ -2710,9 +2741,9 @@ function renderDevicesView() {
         <div class="dev-foot">
           ${d.revoked_at
             ? `<span class="tip">客户端重登即可恢复</span>
-               <button class="btn btn-sm" data-purge="${esc(d.installation_id)}">移除记录</button>`
-            : `<button class="btn btn-sm" data-revoke="${esc(d.installation_id)}">断开连接</button>
-               <button class="btn btn-sm btn-danger" data-wipe="${esc(d.installation_id)}">删除数据</button>`}
+               <button class="btn btn-sm" data-purge="${esc(d.installation_id)}" data-account="${esc(d.account)}">移除记录</button>`
+            : `<button class="btn btn-sm" data-revoke="${esc(d.installation_id)}" data-account="${esc(d.account)}">断开连接</button>
+               <button class="btn btn-sm btn-danger" data-wipe="${esc(d.installation_id)}" data-account="${esc(d.account)}">删除数据</button>`}
         </div>
       </article>`;
   }).join("") + `</div>`;
@@ -2725,14 +2756,14 @@ $("dev-body").addEventListener("click", (e) => {
   const cp = e.target.closest("[data-copy]");
   if (cp) return copyText(cp.dataset.copy, "已复制设备 ID");
   const rev = e.target.closest("button[data-revoke]");
-  if (rev) return openRevokeModal(rev.dataset.revoke);
+  if (rev) return openRevokeModal(rev.dataset.revoke, rev.dataset.account || "");
   const wipe = e.target.closest("button[data-wipe]");
-  if (wipe) return openWipeModal(wipe.dataset.wipe);
+  if (wipe) return openWipeModal(wipe.dataset.wipe, wipe.dataset.account || "");
   const purge = e.target.closest("button[data-purge]");
-  if (purge) return openPurgeModal(purge.dataset.purge);
+  if (purge) return openPurgeModal(purge.dataset.purge, purge.dataset.account || "");
 });
 
-function openRevokeModal(id) {
+function openRevokeModal(id, account = "") {
   modal.open({
     title: "断开设备连接",
     body: `<p>确定断开设备 <code>${esc(id)}</code>？</p>
@@ -2741,7 +2772,7 @@ function openRevokeModal(id) {
       { label: "取消" },
       { label: "确认断开", kind: "danger", onClick: async () => {
         try {
-          await api(deviceEndpoint(id, "/revoke"), { method: "POST" });
+          await api(deviceEndpoint(id, "/revoke", account), { method: "POST" });
           toast("已断开设备 " + id, "success");
           loadDevices(false); loadStats();
         } catch (err) { toast("断开失败：" + err.message, "error"); }
@@ -2750,7 +2781,7 @@ function openRevokeModal(id) {
   });
 }
 
-function openWipeModal(id) {
+function openWipeModal(id, account = "") {
   modal.open({
     title: "删除设备快照并断开",
     body: `<p>确定删除 <code>${esc(id)}</code> 的全部云端词库快照？</p>
@@ -2759,7 +2790,7 @@ function openWipeModal(id) {
       { label: "取消" },
       { label: "确认删除", kind: "danger", onClick: async () => {
         try {
-          await api(deviceEndpoint(id), { method: "DELETE" });
+          await api(deviceEndpoint(id, "", account), { method: "DELETE" });
           toast("已清除 " + id + " 的快照并断开", "success");
           loadDevices(false); loadStats();
         } catch (err) { toast("删除失败：" + err.message, "error"); }
@@ -2768,7 +2799,7 @@ function openWipeModal(id) {
   });
 }
 
-function openPurgeModal(id) {
+function openPurgeModal(id, account = "") {
   modal.open({
     title: "彻底移除设备记录",
     body: `<p>确定将 <code>${esc(id)}</code> 从设备列表彻底移除？</p>
@@ -2777,7 +2808,7 @@ function openPurgeModal(id) {
       { label: "取消" },
       { label: "确认移除", kind: "danger", onClick: async () => {
         try {
-          await api(deviceEndpoint(id) + "?purge=1", { method: "DELETE" });
+          await api(deviceEndpoint(id, "", account, { purge: 1 }), { method: "DELETE" });
           toast("已移除记录 " + id, "success");
           loadDevices(false); loadStats();
         } catch (err) { toast("移除失败：" + err.message, "error"); }
@@ -3045,24 +3076,24 @@ $("rec-body").addEventListener("click", (e) => {
 // ---------- 云剪贴板（端到端加密 + 实时长轮询） ----------
 function loadSavedClipPass() {
   try {
-    const s = sessionStorage.getItem(CLIP_PASS_SESSION_KEY);
+    const s = sessionStorage.getItem(clipPassSessionKey());
     if (s) return { pass: s, remember: false };
-    const l = localStorage.getItem(CLIP_PASS_LOCAL_KEY);
+    const l = localStorage.getItem(clipPassLocalKey());
     if (l) return { pass: l, remember: true };
   } catch {}
   return null;
 }
 function saveClipPass(pass, remember) {
   try {
-    sessionStorage.setItem(CLIP_PASS_SESSION_KEY, pass);
-    if (remember) localStorage.setItem(CLIP_PASS_LOCAL_KEY, pass);
-    else localStorage.removeItem(CLIP_PASS_LOCAL_KEY);
+    sessionStorage.setItem(clipPassSessionKey(), pass);
+    if (remember) localStorage.setItem(clipPassLocalKey(), pass);
+    else localStorage.removeItem(clipPassLocalKey());
   } catch {}
 }
 function clearSavedClipPass() {
   try {
-    sessionStorage.removeItem(CLIP_PASS_SESSION_KEY);
-    localStorage.removeItem(CLIP_PASS_LOCAL_KEY);
+    sessionStorage.removeItem(clipPassSessionKey());
+    localStorage.removeItem(clipPassLocalKey());
   } catch {}
 }
 

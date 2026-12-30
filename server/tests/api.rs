@@ -977,6 +977,24 @@ async fn admin_stats_endpoint() {
     assert_eq!(stats["online_devices"], 1, "只有 carol 5min 内活跃");
     assert_eq!(stats["active_24h"], 1, "只有 carol 24h 内同步过");
     assert_eq!(stats["total_size_bytes"], 0, "没造快照文件");
+
+    // 普通账号自己的轻量统计：只看自己设备与自己的剪贴板条数
+    let carol_stats = api_json(&srv, &tu, "/api/account/stats");
+    assert_eq!(carol_stats["user"], "carol");
+    assert_eq!(carol_stats["total_devices"], 1);
+    assert_eq!(carol_stats["online_devices"], 1);
+    assert_eq!(carol_stats["clipboard_count"], 0);
+
+    // 断开 carol 的在线设备后，online_devices 立即降为 0（不再误算为在线）
+    ureq::post(&format!(
+        "{}/api/admin/devices/win-dmz-1A2B3C/revoke?account=carol",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {ta}"))
+    .call()
+    .unwrap();
+    let stats_after = api_json(&srv, &ta, "/api/admin/stats");
+    assert_eq!(stats_after["online_devices"], 0, "已断开设备不得计入在线数");
 }
 
 /// 跨设备剪贴板全流程：推送、去重、增量拉取、长轮询即时唤醒、置顶、清空非置顶、
@@ -1134,5 +1152,168 @@ async fn clipboard_sync_flow() {
                 "content_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
             }))),
         413
+    );
+}
+
+/// 审查修复回归覆盖：
+/// - 带首尾空格的密码在初始化、登录、改密间保持原样（不静默 trim 导致锁死）
+/// - `POST /api/account/logout` 精确注销当前会话令牌且不影响其他令牌
+/// - 多账号共享同一 `installation_id` 时，root 必须按 `?account=` 定位（未指定报 409）
+/// - `PUT /api/account/profiles/{id}` 拦截已断开设备、限制单账号上限、列表按 UTF-8 字节数计大小
+/// - `POST /api/account/password` 对连续错旧密码实施退避锁定
+#[tokio::test(flavor = "multi_thread")]
+async fn security_and_session_hardening() {
+    let srv = spawn_server().await;
+
+    // 1. 含首尾空格的密码：初始化后原样登录成功
+    let spaced_pw = " root-pass-1 ";
+    admin_init(&srv, "admin", spaced_pw);
+    let tr1 = account_login(&srv, "admin", spaced_pw).expect("原样密码必须能登录");
+    let tr2 = account_login(&srv, "admin", spaced_pw).expect("第二枚会话令牌");
+
+    // 2. logout 只注销 tr1，不影响 tr2
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/account/logout", srv.base))
+            .set("Authorization", &format!("Bearer {tr1}"))
+            .call()),
+        200
+    );
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/account/me", srv.base))
+            .set("Authorization", &format!("Bearer {tr1}"))
+            .call()),
+        401,
+        "logout 后该令牌必须立即失效"
+    );
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/account/me", srv.base))
+            .set("Authorization", &format!("Bearer {tr2}"))
+            .call()),
+        200,
+        "另一枚会话令牌应保持有效"
+    );
+
+    // 3. 多账号共享同一 installation_id：不指定 account 返回 409，指定后精准作用于目标账号
+    seed_account(&srv, "alice", "pw-alice");
+    seed_account(&srv, "bob", "pw-bob");
+    let shared_id = "shared-host-AABBCC";
+    let ta_sync = login_token_with_device(&srv, "alice", "pw-alice", shared_id).unwrap();
+    let tb_sync = login_token_with_device(&srv, "bob", "pw-bob", shared_id).unwrap();
+    assert_eq!(register_device(&srv, &ta_sync, shared_id), 200);
+    assert_eq!(register_device(&srv, &tb_sync, shared_id), 200);
+
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/admin/devices/{shared_id}/revoke", srv.base))
+            .set("Authorization", &format!("Bearer {tr2}"))
+            .call()),
+        409,
+        "同名设备归属多账号时不得盲目断开第一条"
+    );
+    assert_eq!(
+        code(ureq::post(&format!(
+            "{}/api/admin/devices/{shared_id}/revoke?account=bob",
+            srv.base
+        ))
+        .set("Authorization", &format!("Bearer {tr2}"))
+        .call()),
+        200
+    );
+    // bob 的设备被踢，alice 的设备不受影响
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/devices", srv.base))
+            .set("Authorization", &format!("Bearer {tb_sync}"))
+            .call()),
+        401
+    );
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/devices", srv.base))
+            .set("Authorization", &format!("Bearer {ta_sync}"))
+            .call()),
+        200
+    );
+
+    // 4. 配置备份：已断开设备写备份报 403；中文配置按字节数汇报；单账号上限 32 份
+    let tb_web = account_login(&srv, "bob", "pw-bob").unwrap();
+    let zh_body = serde_json::json!({
+        "version": 1,
+        "files": { "custom_phrase.txt": "衡输入法配置备份测试" }
+    })
+    .to_string();
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/{shared_id}", srv.base))
+            .set("Authorization", &format!("Bearer {tb_web}"))
+            .send_string(&zh_body)),
+        403,
+        "已断开设备不得继续覆盖配置备份"
+    );
+    let ta_web = account_login(&srv, "alice", "pw-alice").unwrap();
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/{shared_id}", srv.base))
+            .set("Authorization", &format!("Bearer {ta_web}"))
+            .send_string(&zh_body)),
+        200
+    );
+    let plist = api_json(&srv, &ta_web, "/api/account/profiles");
+    let reported_size = plist["profiles"][0]["size"].as_i64().unwrap();
+    assert_eq!(
+        reported_size,
+        zh_body.len() as i64,
+        "list_profiles 必须返回 UTF-8 字节数"
+    );
+    for i in 1..32 {
+        assert_eq!(
+            code(ureq::put(&format!("{}/api/account/profiles/dev-{i}", srv.base))
+                .set("Authorization", &format!("Bearer {ta_web}"))
+                .send_string("{}")),
+            200
+        );
+    }
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/dev-overflow", srv.base))
+            .set("Authorization", &format!("Bearer {ta_web}"))
+            .send_string("{}")),
+        400,
+        "超出单账号 32 份上限应拒绝"
+    );
+    // 覆盖已有设备备份仍然允许
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/{shared_id}", srv.base))
+            .set("Authorization", &format!("Bearer {ta_web}"))
+            .send_string("{}")),
+        200
+    );
+
+    // 5. 改密：带首尾空格的新密码保持原样，且连续输错旧密码触发 429 退避
+    let new_spaced_pw = " new-root-pw-2 ";
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/account/password", srv.base))
+            .set("Authorization", &format!("Bearer {tr2}"))
+            .send_json(serde_json::json!({
+                "old_pass": spaced_pw,
+                "new_pass": new_spaced_pw
+            }))),
+        200
+    );
+    let tr3 = account_login(&srv, "admin", new_spaced_pw).expect("改密后带空格新密码必须能登录");
+    for _ in 0..5 {
+        assert_eq!(
+            code(ureq::post(&format!("{}/api/account/password", srv.base))
+                .set("Authorization", &format!("Bearer {tr3}"))
+                .send_json(serde_json::json!({
+                    "old_pass": "wrong-old-pass",
+                    "new_pass": "valid-new-pw-1"
+                }))),
+            400
+        );
+    }
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/account/password", srv.base))
+            .set("Authorization", &format!("Bearer {tr3}"))
+            .send_json(serde_json::json!({
+                "old_pass": new_spaced_pw,
+                "new_pass": "valid-new-pw-1"
+            }))),
+        429,
+        "连续输错 5 次旧密码后必须触发 429 退避"
     );
 }

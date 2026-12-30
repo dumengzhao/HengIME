@@ -71,8 +71,12 @@ fn unauthorized(msg: &str) -> Response {
         .into_response()
 }
 
-/// 账号 API 鉴权：`Bearer <token>` 必须是 `token` 表里的令牌；任何账号都放行。
-/// 通过后把账号放进 request extensions，处理器用 `Extension<Account>` 取。
+/// 当前请求携带的 Bearer 令牌原文（供 `account_logout` 精确注销当前会话用）。
+#[derive(Clone)]
+pub struct SessionToken(pub String);
+
+/// 账号 API 鉴权：`Bearer <token>` 必须是 `token` 表里的有效令牌；任何账号都放行。
+/// 通过后把账号与令牌原文放进 request extensions，处理器用 `Extension<Account>` 取。
 ///
 /// 普通账号靠它管理自己的设备、口令与后台会话令牌（`/api/account/*`、自己的
 /// `/api/devices/*`）。
@@ -82,7 +86,8 @@ pub async fn account_auth(State(state): State<AppState>, mut req: Request, next:
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string);
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let Some(token) = token else {
         return unauthorized("缺少令牌");
     };
@@ -95,6 +100,7 @@ pub async fn account_auth(State(state): State<AppState>, mut req: Request, next:
     match acc {
         Some(a) => {
             req.extensions_mut().insert(a);
+            req.extensions_mut().insert(SessionToken(token));
             next.run(req).await
         }
         None => unauthorized("令牌无效或已失效，请重新登录"),
@@ -160,6 +166,13 @@ pub async fn account_login(
     headers: axum::http::HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Response {
+    if body.pass.len() > auth::MAX_PASSWORD_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("密码过长（上限 {} 字节）", auth::MAX_PASSWORD_LEN) })),
+        )
+            .into_response();
+    }
     let throttle_key = auth::client_throttle_key(peer, &headers, &state.trusted_proxies);
     // 1) 退避检查（按源 IP）：锁定期内直接拒绝，且**不做口令校验**（不耗 Argon2）
     if let Some(left) = state.throttles.locked_secs(throttle_key) {
@@ -192,7 +205,13 @@ pub async fn account_login(
     let token = auth::random_token();
     {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = crate::db::issue_token(&conn, acc.id, &token, None) {
+        if let Err(e) = crate::db::issue_session_token(
+            &conn,
+            acc.id,
+            &token,
+            crate::db::SESSION_TOKEN_TTL_SECS,
+            crate::db::MAX_SESSION_TOKENS_PER_ACCOUNT,
+        ) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": format!("签发令牌失败：{e}")})),
@@ -221,8 +240,6 @@ pub struct InitBody {
 /// 初始化端点是**公开**的（库为空时谁都能调），所以每个入参都要有上限 ——
 /// 否则可以在窗口期塞一个几 MB 的用户名进库，之后每次查询都难受。
 const ADMIN_USER_MAX_LEN: usize = 64;
-/// 新口令长度上限（正常口令远小于此；防止超长输入拖慢 Argon2）。
-const ADMIN_PASS_MAX_LEN: usize = 1024;
 
 /// 用户名合法性：非空、去首尾空格、限长、不含控制字符。
 ///
@@ -264,19 +281,37 @@ pub async fn admin_init(State(state): State<AppState>, Json(body): Json<InitBody
         Ok(u) => u,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     };
-    let pass = body.pass.trim();
-    if pass.len() > ADMIN_PASS_MAX_LEN {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("密码过长（上限 {ADMIN_PASS_MAX_LEN} 字符）")})),
-        )
-            .into_response();
-    }
-    if let Err(e) = auth::validate_new_password(pass) {
+    // 不做 trim：保留用户输入原文，与登录 verify_pass 保持一致
+    if let Err(e) = auth::validate_new_password(&body.pass) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
+    // 先短锁判重：已初始化时立刻 409，避免公开端点被用来空耗 Argon2 CPU
+    {
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        match crate::db::has_any_account(&conn) {
+            Ok(true) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "已有账号，不能再初始化（请用 root 账号登录）"
+                    })),
+                )
+                    .into_response()
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": format!("读库失败：{e}")})),
+                )
+                    .into_response()
+            }
+        }
+    }
+    // Argon2id 哈希放在全局 DB 锁外执行，避免阻塞其他并发请求
+    let hash = auth::hash_pass(&body.pass);
     let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    // 判据是库本身，不是任何内存态：并发两个请求时只有一个能写进去
+    // 再次判重：防两个并发初始化请求同时通过前置检查
     match crate::db::has_any_account(&conn) {
         Ok(true) => {
             return (
@@ -296,7 +331,7 @@ pub async fn admin_init(State(state): State<AppState>, Json(body): Json<InitBody
                 .into_response()
         }
     }
-    match crate::db::create_account(&conn, &user, &auth::hash_pass(pass), true) {
+    match crate::db::create_account(&conn, &user, &hash, true) {
         Ok(id) => Json(json!({"ok": true, "user": user, "id": id})).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -315,34 +350,48 @@ pub struct ChangePassBody {
 
 /// POST /api/account/password —— 修改自己的密码（任何账号都能用）。
 ///
-/// 要点：① 必须验旧口令；② 长度校验沿用初始化规则；③ 只把 Argon2id 哈希写库，
-/// 明文不落盘；④ 改完**删掉该账号全部令牌**（含当前这个）→ 所有设备与应用都得
-/// 重新登录，前端收到 401 会自动回到登录页。
+/// 要点：① 必须验旧口令且受按源 IP 退避保护；② 长度校验沿用初始化规则且不做 trim；
+/// ③ Argon2id 校验与哈希均在全局 DB 锁外执行；④ 改完**删掉该账号全部令牌**
+/// （含当前这个）→ 所有设备与应用都得重新登录，前端收到 401 会自动回到登录页。
 pub async fn account_password(
     State(state): State<AppState>,
+    PeerAddr(peer): PeerAddr,
+    headers: axum::http::HeaderMap,
     axum::Extension(acc): axum::Extension<Account>,
     Json(body): Json<ChangePassBody>,
 ) -> Response {
-    let new = body.new_pass.trim();
-    if new.len() > ADMIN_PASS_MAX_LEN {
+    if body.old_pass.len() > auth::MAX_PASSWORD_LEN {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("新密码过长（上限 {ADMIN_PASS_MAX_LEN} 字符）")})),
+            Json(json!({"error": format!("当前密码过长（上限 {} 字节）", auth::MAX_PASSWORD_LEN)})),
         )
             .into_response();
     }
-    if let Err(e) = auth::validate_new_password(new) {
+    if let Err(e) = auth::validate_new_password(&body.new_pass) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
+    let throttle_key = auth::client_throttle_key(peer, &headers, &state.trusted_proxies);
+    if let Some(left) = state.throttles.locked_secs(throttle_key) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": format!("密码校验失败次数过多，请 {left} 秒后再试")
+            })),
+        )
+            .into_response();
+    }
     if !auth::verify_pass(&acc.password_hash, &body.old_pass) {
+        state.throttles.record_fail(throttle_key);
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "当前密码不正确"})),
         )
             .into_response();
     }
+    state.throttles.record_success(throttle_key);
+    let new_hash = auth::hash_pass(&body.new_pass);
     let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = crate::db::update_password(&conn, acc.id, &auth::hash_pass(new)) {
+    if let Err(e) = crate::db::update_password(&conn, acc.id, &new_hash) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("写库失败：{e}")})),
@@ -353,7 +402,7 @@ pub async fn account_password(
     Json(json!({"ok": true})).into_response()
 }
 
-/// POST /api/account/session —— 用当前令牌换一枚**不绑定设备**的后台会话令牌。
+/// POST /api/account/session —— 用当前令牌换一枚**不绑定设备**的后台会话令牌（带 TTL 与上限）。
 ///
 /// 客户端打开后台时先走这一步：后台里「断开 / 删除」本机会把本机同步令牌删掉，
 /// 如果后台直接拿同步令牌开会话，这个动作会把当前页面一起踢下线。换一枚独立
@@ -364,7 +413,13 @@ pub async fn new_session(
 ) -> Response {
     let token = auth::random_token();
     let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    match crate::db::issue_token(&conn, acc.id, &token, None) {
+    match crate::db::issue_session_token(
+        &conn,
+        acc.id,
+        &token,
+        crate::db::SESSION_TOKEN_TTL_SECS,
+        crate::db::MAX_SESSION_TOKENS_PER_ACCOUNT,
+    ) {
         Ok(()) => Json(json!({ "token": token })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -372,6 +427,57 @@ pub async fn new_session(
         )
             .into_response(),
     }
+}
+
+/// POST /api/account/logout —— 注销当前请求使用的这枚令牌（不影响该账号其他设备/会话）。
+pub async fn account_logout(
+    State(state): State<AppState>,
+    axum::Extension(SessionToken(token)): axum::Extension<SessionToken>,
+) -> Response {
+    let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match crate::db::delete_token(&conn, &token) {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("注销令牌失败：{e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/account/stats —— 当前登录账号自身的统计聚合（普通账号控制台轮询用）。
+pub async fn account_stats(
+    State(state): State<AppState>,
+    axum::Extension(acc): axum::Extension<Account>,
+) -> Response {
+    let now = crate::db::now_unix();
+    let (stats, clipboard_count) = {
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let s = match crate::db::account_stats(&conn, acc.id, now) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": format!("stats 失败：{e}")})),
+                )
+                    .into_response();
+            }
+        };
+        let c = crate::db::count_clipboard_items(&conn, acc.id).unwrap_or(0);
+        (s, c)
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "user": acc.username,
+            "total_devices": stats.total_devices,
+            "online_devices": stats.online_devices,
+            "active_24h": stats.active_24h,
+            "total_size_bytes": stats.total_size_bytes,
+            "clipboard_count": clipboard_count,
+        })),
+    )
+        .into_response()
 }
 
 /// GET /api/admin/stats —— 管理页顶栏实时状态聚合。

@@ -62,12 +62,12 @@ jobs:
 
       - name: 其余 workspace crate 测试与 CLI 检查
         run: |
-          cargo test -p heng-dict -p heng-settings-core -p heng-sync-server
+          cargo test -p heng-dict -p heng-settings-core -p heng-server
           cargo check -p heng-cli
           cargo check -p heng-cli --no-default-features
 
       - name: clippy 静态检查
-        run: cargo clippy -p heng-engine -p heng-core -p heng-dict -p heng-settings-core -p heng-sync-server --tests
+        run: cargo clippy -p heng-engine -p heng-core -p heng-dict -p heng-settings-core -p heng-server --tests
 
   # 三平台共用：编 core、跑单测、过 ABI 全链路。
   # 各job 唯一的差别是「librime 从哪来」——core 的 build.rs 按 target_os 分三条路：
