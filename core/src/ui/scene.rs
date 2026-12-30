@@ -21,6 +21,8 @@ slint::slint! {
     //        Flickable 滚动 + 自绘滚动条，按钮消失
     export component CandWindow inherits Window {
         in property <bool> expanded;
+        in property <bool> bar-vertical: false;
+        in property <int> bar-height: 0;
         in property <int> panel-width;
         in property <int> panel-height;   // 展开态可视高度
         in property <int> menu-height;    // ☰ 菜单态窗口高度
@@ -40,7 +42,7 @@ slint::slint! {
         // 即补 2×k。右侧 ▾/☰ 按 (条高-28)/2 居中于条区，候选格若不同步补这 2×k
         // 就会与两个按钮差半个格高（用户看到的「选中区域与按钮没水平对齐」）。
         // 展开态不加：多行网格按行距铺满，content-height 由 Rust 侧按行数算。
-        in property <length> bar-y-offset: !root.expanded ? root.font-scale * 2px : 0px;
+        in property <length> bar-y-offset: (!root.expanded && !root.bar-vertical) ? root.font-scale * 2px : 0px;
         in property <int> cand-font;  // 候选字号（7 档刻度：14-20，默认 16 = 第 3 档）
         in property <float> font-scale; // 字号缩放系数 k = 字号/14（DPI 式等比）
         // ===== 字母区已内嵌进本窗口 =====
@@ -92,7 +94,7 @@ slint::slint! {
             : (root.letters-row-h
             + (root.menu-open ? root.menu-height * 1px
             : (root.expanded ? root.panel-height * 1px
-            : root.font-scale * 34px)));
+            : (root.bar-height > 0 ? root.bar-height * 1px : root.font-scale * 34px))));
         background: transparent;
         // 外层圆角容器：窗口本身透明，圆角靠这层裁出（三形态共用：候选/展开/气泡）
         // 气泡态 = 深色半透明胶囊（白字大字，明暗背景均可读），与候选浅底区分开
@@ -231,8 +233,9 @@ slint::slint! {
         // 这两个码位的字形，软件渲染器不做逐字形回退，会渲染成空白
         if !root.expanded && !root.hint-only: Rectangle {
             x: parent.width - root.font-scale * 58px;
-            y: root.letters-row-h
-                + (parent.height - root.letters-row-h - root.font-scale * 28px) / 2;
+            y: root.letters-row-h + (root.bar-vertical
+                ? root.font-scale * 3px
+                : (parent.height - root.letters-row-h - root.font-scale * 28px) / 2);
             width: root.font-scale * 26px;
             height: root.font-scale * 28px;
             border-radius: root.font-scale * 8px;
@@ -255,8 +258,9 @@ slint::slint! {
         }
         if !root.expanded && !root.hint-only: Rectangle {
             x: parent.width - root.font-scale * 30px;
-            y: root.letters-row-h
-                + (parent.height - root.letters-row-h - root.font-scale * 28px) / 2;
+            y: root.letters-row-h + (root.bar-vertical
+                ? root.font-scale * 3px
+                : (parent.height - root.letters-row-h - root.font-scale * 28px) / 2);
             width: root.font-scale * 26px;
             height: root.font-scale * 28px;
             border-radius: root.font-scale * 8px;
@@ -388,8 +392,6 @@ slint::slint! {
         in property <bool> english-priority;
         in property <bool> emoji-candidates;
         in property <bool> typo-correction;
-        // 页6 服务：核心引擎切换（false = librime, true = 纯 Rust heng-engine）
-        in property <bool> native-engine;
         in property <string> about-lines;
         // —— 自定义配色页 ——
         in property <[color]> color-vals;   // 4 项当前色（顺序：容器/选中底/选中字/候选字）
@@ -859,37 +861,6 @@ slint::slint! {
                     Rectangle { horizontal-stretch: 1; }
                 }
                 // —— 页6 服务：原托盘/语言栏菜单里搬过来的运维类功能 ——
-                // 首组：核心引擎切换（librime ↔ 纯 Rust heng-engine，即时热切换免重启）
-                if root.page == 6: Rectangle {
-                    height: 22px;
-                    Text {
-                        x: 2px; y: 0; width: parent.width; height: parent.height;
-                        text: "引擎核心"; font-size: 12px; color: #9aa0a8;
-                        vertical-alignment: center;
-                    }
-                }
-                if root.page == 6: Rectangle {
-                    height: 46px; border-radius: 8px; background: #ffffff;
-                    HorizontalLayout {
-                        padding-left: 12px; padding-right: 12px; spacing: 8px;
-                        Text { text: "原生 Rust 引擎"; font-size: 14px; color: #1f2328; vertical-alignment: center; }
-                        Rectangle { horizontal-stretch: 1; }
-                        Text {
-                            text: root.native-engine ? "当前：纯 Rust heng-engine（即时生效）" : "当前：librime C++（拨杆即时切换）";
-                            font-size: 12px; color: #999999; vertical-alignment: center; overflow: elide;
-                        }
-                        Rectangle {
-                            width: 40px; height: 22px; border-radius: 11px; y: 12px;
-                            background: root.native-engine ? #2164f1 : #c9ced6;
-                            Rectangle {
-                                x: root.native-engine ? 20px : 2px; y: 2px;
-                                width: 18px; height: 18px; border-radius: 9px;
-                                background: #ffffff;
-                            }
-                        }
-                    }
-                    nea := TouchArea { mouse-cursor: pointer; clicked => { root.toggle_clicked("native-engine"); } }
-                }
                 if root.page == 6: Rectangle {
                     // 分组标题：裸 Text 放进 VerticalLayout 会被拉伸占满剩余高度
                     // （实测留出大片空白），故显式钉高 + 内部 Text 垂直居中

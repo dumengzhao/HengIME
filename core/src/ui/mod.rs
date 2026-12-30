@@ -363,6 +363,10 @@ pub static UI_HL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::n
 pub static UI_TOTAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 /// 收起横条词数（capi 判断 → 是否到达最后一个词 → 直接展开）
 pub static UI_BAR_COUNT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// 候选窗收起态是否为竖排（`weasel.custom.yaml` `style/horizontal == false`）
+pub static UI_BAR_VERTICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 每页候选数覆盖（0 = 自动：横排保持微信式单行尽量铺满、竖排默认 5 个；3..=9 = 用户显式指定）
+static UI_PAGE_SIZE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 /// ☰ 菜单是否打开（鼠标点开；←/→ 关闭回横条）
 pub static UI_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1505,10 +1509,106 @@ mod x11_backend;
 #[path = "backend_win.rs"]
 mod win_backend;
 
-/// 收起态横条格子：锚定菜单第一页收集（当前页 + 向后借页凑满一行，微信
-/// 同款尽量充满，单字≈9 个），取词需翻页调用方须持 OP_LOCK。
+/// 从用户补丁刷新候选窗排布方向与每页候选数（启动与 ThemeReload 时调用，热路径零磁盘 IO）。
+fn reload_layout_prefs(sett: &Settings) {
+    let horizontal = sett
+        .get_path(crate::settings::PATCH_WEASEL, "style/horizontal")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    // 0 表示未显式配置：横排按原样尽量铺满一行（最多 10 个），竖排默认 5 个
+    let page_size = sett
+        .get_path(crate::settings::PATCH_DEFAULT, "menu/page_size")
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(3, 9) as i32)
+        .unwrap_or(0);
+    UI_BAR_VERTICAL.store(!horizontal, Ordering::Relaxed);
+    UI_PAGE_SIZE.store(page_size, Ordering::Relaxed);
+}
+
+/// 竖排候选列表布局：每条候选独占一行，首行右侧为 ▾/☰ 按钮留白；宽度按内容自适应并封顶于面板宽。
+/// 返回 `(cells, 逻辑宽, 逻辑高)`。
+fn build_vertical_bar_cells(all: &[String], hl_global: i32) -> (Vec<CandCell>, i32, i32) {
+    let margin = lay_px(6.0);
+    let font = current_cand_font();
+    let num_font = lay_num_font();
+    let (pad_l, pad_s, pad_r) = (lay_px(6.0), lay_px(3.0), lay_px(6.0));
+    let btn_band = lay_px(58.0);
+    let max_panel_w = lay_panel_w();
+    let min_panel_w = lay_px(180.0);
+    let row_h = lay_row_h();
+    let top = lay_flow_top();
+
+    // 第一遍：测量最长候选，推导出紧凑而舒展的竖排窗口宽度
+    let mut need_w = min_panel_w;
+    for (i, t) in all.iter().enumerate() {
+        let emoji_img = emoji_image_for(t);
+        let text_w = if emoji_img.is_some() {
+            lay_px(20.0)
+        } else {
+            measure_w(t, font)
+        };
+        let num_str = (i + 1).to_string();
+        let nw = measure_w(&num_str, num_font);
+        let cell_w = pad_l + nw + pad_s + text_w + pad_r;
+        let row_need = margin * 2 + cell_w + if i == 0 { btn_band } else { lay_px(8.0) };
+        if row_need > need_w {
+            need_w = row_need;
+        }
+    }
+    let panel_w = need_w.min(max_panel_w);
+
+    // 第二遍：生成逐行竖排格子（首行避开右侧 ▾/☰ 按钮）
+    let mut cells = Vec::with_capacity(all.len());
+    for (i, t) in all.iter().enumerate() {
+        let num_str = (i + 1).to_string();
+        let nw = measure_w(&num_str, num_font);
+        let emoji_img = emoji_image_for(t);
+        let row_w = if i == 0 {
+            (panel_w - margin * 2 - btn_band).max(lay_px(80.0))
+        } else {
+            (panel_w - margin * 2).max(lay_px(80.0))
+        };
+        let disp = if emoji_img.is_none() {
+            let avail = (row_w - pad_l - nw - pad_s - pad_r).max(0);
+            if measure_w(t, font) > avail {
+                let mut cap = ((avail as usize) / 12).max(1);
+                let mut d = mid_ellipsis(t, cap);
+                while cap > 1 && measure_w(&d, font) > avail {
+                    cap -= 1;
+                    d = mid_ellipsis(t, cap);
+                }
+                d
+            } else {
+                t.clone()
+            }
+        } else {
+            String::new()
+        };
+        let (cell_text, cell_img, cell_has_img) = match emoji_img {
+            Some(img) => (String::new(), img, true),
+            None => (disp, slint::Image::default(), false),
+        };
+        cells.push(CandCell {
+            num: SharedString::from(num_str),
+            nw,
+            text: SharedString::from(cell_text),
+            hl: (i as i32) == hl_global,
+            x: margin,
+            y: top + (i as i32) * row_h,
+            w: row_w,
+            img: cell_img,
+            has_img: cell_has_img,
+            num_hidden: false,
+        });
+    }
+    let rows = (all.len() as i32).max(1);
+    let total_h = (top + (rows - 1) * row_h + lay_cell_h() + lay_px(6.0)).max(lay_bar_h());
+    (cells, panel_w, total_h)
+}
+
+/// 收起态候选条/列表格子：支持横排流式与竖排列表，受 `menu/page_size`（3..=9）约束。
 /// bar_base = 列表首项的全局序号，点击/空格/数字键选词换算用。
-/// 同时登记 bar_items 缓存（横条导航不重取词）与词数/高亮共享状态。
+/// 同时登记 bar_items 缓存（导航不重取词）与词数/高亮/尺寸共享状态。
 fn set_bar_cells(
     ui: &CandWindow,
     engine: &crate::engine::Engine,
@@ -1517,8 +1617,21 @@ fn set_bar_cells(
     bar_base: &Cell<i32>,
     bar_items: &RefCell<Vec<String>>,
     panel_hl: &Cell<i32>,
+    bar_dim: &Cell<(i32, i32)>,
 ) {
-    let (mut texts, hl, base) = match engine.get_bar_candidates(rime_id, 10) {
+    let vertical = UI_BAR_VERTICAL.load(Ordering::Relaxed);
+    let custom_ps = UI_PAGE_SIZE.load(Ordering::Relaxed);
+    // 横排默认尽量铺满一行（最多 10 个，保持微信式最优横排体验）；
+    // 仅当用户在设置页显式配置了 menu/page_size (3..=9) 时才按该上限截断。
+    // 竖排未显式配置时默认显示 5 个。
+    let page_limit: usize = if custom_ps >= 3 {
+        custom_ps.clamp(3, 9) as usize
+    } else if vertical {
+        5
+    } else {
+        10
+    };
+    let (mut texts, hl, base) = match engine.get_bar_candidates(rime_id, page_limit) {
         Ok((t, hl, base)) => (t, hl, base),
         Err(_) => (
             snapshot
@@ -1538,9 +1651,11 @@ fn set_bar_cells(
             .candidates
             .iter()
             .filter(|c| !c.text.is_empty())
-            .take(10)
+            .take(page_limit)
             .map(|c| c.text.clone())
             .collect();
+    } else if texts.len() > page_limit {
+        texts.truncate(page_limit);
     }
     bar_base.set(base);
     // macOS：外壳推送的 inline_preedit 是唯一真相源，已推送时直接命中内存，
@@ -1570,20 +1685,41 @@ fn set_bar_cells(
     };
     ui.set_input_text(input_text.into());
     ui.set_letters_prefix(letters_prefix.into());
-    // 只保留首行可见词：40px 横条只显示一行，放不下的词不显示也不参与
-    // 键盘导航（否则 → 要穿过一堆看不见的词才能到图标）
     ensure_emoji_sheet(engine.shared_data_dir());
-    let (cells0, _) = build_flow_cells(&texts, hl);
-    let visible = cells0.iter().filter(|c| c.y == lay_flow_top()).count().max(1);
-    let visible = visible.min(texts.len());
-    texts.truncate(visible);
-    panel_hl.set(hl.min(visible as i32 - 1).max(0));
-    UI_HL.store(panel_hl.get(), Ordering::Relaxed);
-    UI_BAR_COUNT.store(visible as i32, Ordering::Relaxed);
-    *bar_items.borrow_mut() = texts.clone();
-    let (cells, _rows) = build_flow_cells(&texts, panel_hl.get());
-    ui.set_all_cells(ModelRc::new(VecModel::from(cells)));
-    ui.set_panel_width(lay_panel_w());
+
+    if vertical {
+        let visible = texts.len().max(1);
+        let clamped_hl = hl.min(visible as i32 - 1).max(0);
+        panel_hl.set(clamped_hl);
+        UI_HL.store(clamped_hl, Ordering::Relaxed);
+        UI_BAR_COUNT.store(texts.len() as i32, Ordering::Relaxed);
+        *bar_items.borrow_mut() = texts.clone();
+        let (cells, vw, vh) = build_vertical_bar_cells(&texts, clamped_hl);
+        bar_dim.set((vw, vh));
+        ui.set_bar_vertical(true);
+        ui.set_bar_height(vh);
+        ui.set_panel_width(vw);
+        ui.set_all_cells(ModelRc::new(VecModel::from(cells)));
+    } else {
+        // 横排收起条：只保留首行可见词且不超过 page_limit
+        let (cells0, _) = build_flow_cells(&texts, hl);
+        let visible = cells0.iter().filter(|c| c.y == lay_flow_top()).count().max(1);
+        let visible = visible.min(texts.len());
+        texts.truncate(visible);
+        let clamped_hl = hl.min(visible as i32 - 1).max(0);
+        panel_hl.set(clamped_hl);
+        UI_HL.store(clamped_hl, Ordering::Relaxed);
+        UI_BAR_COUNT.store(visible as i32, Ordering::Relaxed);
+        *bar_items.borrow_mut() = texts.clone();
+        let (cells, _rows) = build_flow_cells(&texts, clamped_hl);
+        let bw = lay_panel_w();
+        let bh = lay_bar_h();
+        bar_dim.set((bw, bh));
+        ui.set_bar_vertical(false);
+        ui.set_bar_height(bh);
+        ui.set_panel_width(bw);
+        ui.set_all_cells(ModelRc::new(VecModel::from(cells)));
+    }
     // 中英角标：状态来自 get_status（ContextSnapshot 已不含 ascii 位）
     if let Ok(st) = engine.get_status(rime_id) {
         ui.set_ascii(st.is_ascii_mode);
@@ -3793,10 +3929,11 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
         ui.set_cand_font(f);
         let k = f as f32 / 14.0;
         ui.set_font_scale(k);
-        // 自定义配色与粗细：启动即应用（不走 redeploy，纯 UI 属性）
+        // 自定义配色、粗细与横竖排/每页候选数：启动即应用（纯 UI 属性）
         let colors = read_theme_colors(&sett);
         apply_theme_colors(&ui, &colors);
         apply_theme_weights(&ui, &sett);
+        reload_layout_prefs(&sett);
     }
     // DPI 缩放：布局用逻辑像素，渲染/窗口尺寸放大到物理像素
     let scale = ui_scale();
@@ -3831,8 +3968,10 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
     let render_buf: RefCell<Vec<Argb>> = RefCell::new(Vec::new());
     let render_dim: Cell<(u32, u32)> = Cell::new((0, 0));
     let visible = RefCell::new(false);
-    // 收起条物理高：随当前字号实时推导（设置页改字号后立即生效）
-    let bar_h_now = || (lay_bar_h() as f32 * scale).round() as u32;
+    // 收起态当前逻辑尺寸（横排 = panel_w × bar_h，竖排 = 自适应宽 × 多行高）
+    let bar_dim: Cell<(i32, i32)> = Cell::new((lay_panel_w(), lay_bar_h()));
+    let bar_w_now = || (bar_dim.get().0 as f32 * scale).round() as u32;
+    let bar_h_now = || (bar_dim.get().1 as f32 * scale).round() as u32;
     let cur_h = Cell::new(bar_h); // 当前物理高度（展开态会变）
     // 向上展开状态：光标下方放不下时翻转，窗口底边锚定输入行顶边、面板向上长。
     // flip_top = 所在显示器工作区顶（防向上越出屏幕）
@@ -4049,9 +4188,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                         &bar_base,
                         &bar_items,
                         &panel_hl,
+                        &bar_dim,
                     );
-                    let w = (lay_panel_w() as f32 * scale).round() as u32;
-                    paint(backend, w, bar_h_now(), last_x.get(), last_y.get(), true);
+                    paint(backend, bar_w_now(), bar_h_now(), last_x.get(), last_y.get(), true);
                 }
             }
         }
@@ -4612,31 +4751,6 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     }
                     ui_log(&format!("toggle_clicked: {key}={on}"));
                 }
-                "native-engine" => {
-                    let on = engine.backend() != crate::engine::EngineBackend::Native;
-                    match crate::global::set_native_engine(&engine, on) {
-                        Ok(()) => {
-                            sui.set_native_engine(on);
-                            let settings = Settings::new(&engine);
-                            let ns = load_settings_state(&engine, &settings, None);
-                            *sstate.borrow_mut() = Some(ns.clone());
-                            settings_apply_page(&sui, &ns, sui.get_page());
-                            show_notice(
-                                &sui,
-                                if on {
-                                    "已切换至原生 Rust 引擎（即时生效）"
-                                } else {
-                                    "已切回 librime 引擎（即时生效）"
-                                },
-                            );
-                            ui_log(&format!("toggle_clicked: heng/native_engine={on}"));
-                        }
-                        Err(e) => {
-                            show_notice(&sui, &format!("引擎切换失败: {e}"));
-                            ui_log(&format!("toggle_clicked: heng/native_engine failed: {e}"));
-                        }
-                    }
-                }
                 "sync" => {
                     // 未登录时不给开（没有令牌，timer 起了也只能空转）
                     if !st.sync.configured {
@@ -5067,7 +5181,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                 ui.set_letters_prefix(display.chars().take(n).collect::<String>().into());
                                 paint(
                                     &mut backend,
-                                    (lay_panel_w() as f32 * scale).round() as u32,
+                                    bar_w_now(),
                                     bar_h_now(),
                                     last_x.get(),
                                     last_y.get(),
@@ -5075,7 +5189,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                 );
                             }
                         } else {
-                            // 新输入 / 首次显示：重建横条（借页凑满需持锁翻页）
+                            // 新输入 / 首次显示：重建横条/竖排列表
                             let _guard = OP_LOCK.lock_unpoisoned();
                             menu_open.set(false);
                             UI_MENU_OPEN.store(false, Ordering::Relaxed);
@@ -5088,14 +5202,14 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                 &bar_base,
                                 &bar_items,
                                 &panel_hl,
+                                &bar_dim,
                             );
-                            let w = (lay_panel_w() as f32 * scale).round() as u32;
                             ui.set_expanded(false);
                             expanded.set(false);
                             UI_EXPANDED.store(false, Ordering::Relaxed);
                             flip.set(false);
                             *panel.borrow_mut() = None;
-                            paint(&mut backend, w, bar_h_now(), x, y, true);
+                            paint(&mut backend, bar_w_now(), bar_h_now(), x, y, true);
                         }
                     }
                 }
@@ -5178,6 +5292,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                         let colors = read_theme_colors(&sett);
                         apply_theme_colors(&ui, &colors);
                         apply_theme_weights(&ui, &sett);
+                        reload_layout_prefs(&sett);
                         // 字号一起重读：候选窗尺寸由字号推导，改完要重排
                         let f = sett
                             .get_path(crate::settings::PATCH_WEASEL, "style/font_point_size")
@@ -5186,6 +5301,34 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                             .unwrap_or(16);
                         ui.set_cand_font(f);
                         ui.set_font_scale(f as f32 / 14.0);
+                        // 若候选窗正在显示，立刻按新主题/排布重绘一帧
+                        if *visible.borrow() && !expanded.get() && !menu_open.get() {
+                            if let Some(rime_id) = *current.borrow() {
+                                let _guard = OP_LOCK.lock_unpoisoned();
+                                if let Ok(snapshot) = eng.get_context(rime_id) {
+                                    if !snapshot.candidates.is_empty() {
+                                        set_bar_cells(
+                                            &ui,
+                                            &eng,
+                                            rime_id,
+                                            &snapshot,
+                                            &bar_base,
+                                            &bar_items,
+                                            &panel_hl,
+                                            &bar_dim,
+                                        );
+                                        paint(
+                                            &mut backend,
+                                            bar_w_now(),
+                                            bar_h_now(),
+                                            last_x.get(),
+                                            last_y.get(),
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 UiCmd::SettingsReload(notice) => {
@@ -5559,17 +5702,17 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                         &bar_base,
                                         &bar_items,
                                         &panel_hl,
+                                        &bar_dim,
                                     );
                                 }
                             }
                         }
-                        let w = (lay_panel_w() as f32 * scale).round() as u32;
-                        paint(&mut backend, w, bar_h_now(), last_x.get(), last_y.get(), true);
+                        paint(&mut backend, bar_w_now(), bar_h_now(), last_x.get(), last_y.get(), true);
                         expanded.set(false);
                     }
                 }
                 UiCmd::MoveHL(delta) => {
-                    // 展开态 = 面板快照（6 槽网格）；收起态 = 横条缓存（流式一行）
+                    // 展开态 = 面板快照（6 槽网格）；收起态 = 横条或竖排缓存
                     let in_panel = panel.borrow().as_ref().is_some();
                     let (items, total) = if in_panel {
                         let p = panel.borrow();
@@ -5588,18 +5731,24 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     }
                     panel_hl.set(new_hl);
                     UI_HL.store(new_hl, Ordering::Relaxed);
-                    let (cells, _rows) = if in_panel {
-                        build_grid_cells(&items, new_hl)
+                    let cells = if in_panel {
+                        build_grid_cells(&items, new_hl).0
+                    } else if UI_BAR_VERTICAL.load(Ordering::Relaxed) {
+                        build_vertical_bar_cells(&items, new_hl).0
                     } else {
-                        build_flow_cells(&items, new_hl)
+                        build_flow_cells(&items, new_hl).0
                     };
                     let hl_y = cells.iter().find(|c| c.hl).map(|c| c.y).unwrap_or(0);
                     ui.set_all_cells(ModelRc::new(VecModel::from(cells)));
                     ui.set_hl_y(hl_y);
-                    let h = if in_panel { last_panel_h.get() } else { bar_h_now() };
+                    let (w, h) = if in_panel {
+                        ((lay_panel_w() as f32 * scale).round() as u32, last_panel_h.get())
+                    } else {
+                        (bar_w_now(), bar_h_now())
+                    };
                     paint(
                         &mut backend,
-                        (lay_panel_w() as f32 * scale).round() as u32,
+                        w,
                         h,
                         last_x.get(),
                         last_y.get(),
@@ -5641,13 +5790,13 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                                 &bar_base,
                                                 &bar_items,
                                                 &panel_hl,
+                                                &bar_dim,
                                             );
                                         }
                                     }
                                 }
                             }
-                            let w = (lay_panel_w() as f32 * scale).round() as u32;
-                            paint(&mut backend, w, bar_h_now(), last_x.get(), last_y.get(), true);
+                            paint(&mut backend, bar_w_now(), bar_h_now(), last_x.get(), last_y.get(), true);
                             continue;
                         }
                         geo.iter().map(|g| g.1).filter(|&y| y < cy).max()
@@ -5744,9 +5893,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                 &bar_base,
                                 &bar_items,
                                 &panel_hl,
+                                &bar_dim,
                             );
-                            let w = (lay_panel_w() as f32 * scale).round() as u32;
-                            paint(&mut backend, w, bar_h_now(), last_x.get(), last_y.get(), true);
+                            paint(&mut backend, bar_w_now(), bar_h_now(), last_x.get(), last_y.get(), true);
                         }
                     }
                 }
@@ -5755,6 +5904,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     menu_open.set(true);
                     UI_MENU_OPEN.store(true, Ordering::Relaxed);
                     ui.set_menu_open(true);
+                    ui.set_panel_width(lay_panel_w());
                     ui.set_menu_height(lay_menu_h());
                     let h = (lay_menu_h() as f32 * scale).round() as u32;
                     paint(
@@ -5770,9 +5920,10 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     menu_open.set(false);
                     UI_MENU_OPEN.store(false, Ordering::Relaxed);
                     ui.set_menu_open(false);
+                    ui.set_panel_width(bar_dim.get().0);
                     paint(
                         &mut backend,
-                        (lay_panel_w() as f32 * scale).round() as u32,
+                        bar_w_now(),
                         bar_h_now(),
                         last_x.get(),
                         last_y.get(),
@@ -5869,13 +6020,13 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                         &bar_base,
                                         &bar_items,
                                         &panel_hl,
+                                        &bar_dim,
                                     );
                                 }
                             }
                         }
                     }
-                    let w = (lay_panel_w() as f32 * scale).round() as u32;
-                    paint(&mut backend, w, bar_h_now(), last_x.get(), last_y.get(), true);
+                    paint(&mut backend, bar_w_now(), bar_h_now(), last_x.get(), last_y.get(), true);
                 }
                 UiCmd::Wake => {}
             }
@@ -6171,13 +6322,13 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                 &bar_base,
                                 &bar_items,
                                 &panel_hl,
+                                &bar_dim,
                             );
                         }
                     }
                 }
                 if restore {
-                    let w = (lay_panel_w() as f32 * scale).round() as u32;
-                    paint(&mut backend, w, bar_h_now(), last_x.get(), last_y.get(), true);
+                    paint(&mut backend, bar_w_now(), bar_h_now(), last_x.get(), last_y.get(), true);
                 } else {
                     backend.set_mapped(0, false);
                     *visible.borrow_mut() = false;

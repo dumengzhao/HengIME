@@ -184,7 +184,35 @@ pub(super) fn hex_to_hsv(s: &str) -> (f32, f32, f32) {
     (h, sat * 100.0, max * 100.0)
 }
 
-/// 读四项自定义配色（源补丁直读，缺失回退默认）
+/// 检测操作系统当前是否为深色模式。
+/// 优先读取外壳实时写入的 `<user_dir>/.heng/system_dark`（`1`/`0`，零进程启动开销）；
+/// 文件不存在时在 macOS 回落检查系统偏好 `AppleInterfaceStyle`。
+pub(super) fn system_is_dark(user_dir: &std::path::Path) -> bool {
+    if let Ok(s) = std::fs::read_to_string(user_dir.join(".heng/system_dark")) {
+        let t = s.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("dark") {
+            return true;
+        }
+        if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("light") {
+            return false;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                return s.trim().eq_ignore_ascii_case("Dark");
+            }
+        }
+    }
+    false
+}
+
+/// 读四项自定义配色（源补丁直读，缺失回退默认；若启用 `style/heng_follow_system` 则随系统深浅色切换容器与候选字色，保留强调色）
 pub(super) fn read_theme_colors(settings: &Settings) -> [String; 4] {
     let mut out: [String; 4] = COLOR_DEFAULTS.map(|s| s.to_string());
     for (i, key) in COLOR_KEYS.iter().enumerate() {
@@ -196,6 +224,19 @@ pub(super) fn read_theme_colors(settings: &Settings) -> [String; 4] {
             if v == TRANSPARENT_MARK || is_hex_color(&v) {
                 out[i] = v;
             }
+        }
+    }
+    let follow_system = settings
+        .get_path(PATCH_WEASEL, "style/heng_follow_system")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if follow_system {
+        let dark = system_is_dark(settings.user_dir());
+        if out[0] != TRANSPARENT_MARK {
+            out[0] = if dark { "#1e2128" } else { "#f7f8fa" }.to_string();
+        }
+        if out[3] != TRANSPARENT_MARK {
+            out[3] = if dark { "#e8ecf2" } else { "#1f2328" }.to_string();
         }
     }
     out
@@ -454,11 +495,7 @@ pub(super) fn settings_apply_page(sui: &SettingsWindow, st: &SettingsState, page
             }
         }
         6 => {
-            let native_on = crate::global::engine_opt()
-                .map(|e| e.backend() == crate::engine::EngineBackend::Native)
-                .unwrap_or_else(|| crate::global::feature_enabled(crate::global::FEATURE_NATIVE_ENGINE));
-            sui.set_native_engine(native_on);
-            head = "服务 · 引擎切换、进程运维、数据部署与目录诊断".into();
+            head = "服务 · 进程运维、数据部署与目录诊断".into();
         }
         7 => {
             head = "同步 · 账号经命令行登录，本页管状态与开关".into();

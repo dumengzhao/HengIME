@@ -187,6 +187,76 @@ pub fn dispatch(
             backup(user);
             Ok(json!({}))
         }
+        "appearance.horizontal" => {
+            let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(true);
+            cfg.set_horizontal(on)?;
+            cfg.push_cmd("theme")?;
+            backup(user);
+            Ok(json!({}))
+        }
+        "appearance.pageSize" => {
+            let raw = args.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
+            let n = if raw <= 0 { 0 } else { raw.clamp(3, 9) };
+            cfg.set_page_size(n)?;
+            cfg.push_cmd(&format!("page_size {n}"))?;
+            backup(user);
+            Ok(json!({}))
+        }
+        "appearance.followSystem" => {
+            let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+            cfg.set_follow_system(on)?;
+            cfg.push_cmd("theme")?;
+            backup(user);
+            Ok(json!({}))
+        }
+        "appearance.preset" => {
+            let id = args.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            cfg.apply_preset(id)?;
+            cfg.push_cmd("theme")?;
+            backup(user);
+            Ok(json!({ "appearance": cfg.appearance() }))
+        }
+        // ---- 自定义短语（custom_phrase.txt） ----
+        "phrase.list" => Ok(json!({ "phrases": cfg.list_phrases() })),
+        "phrase.save" => {
+            let id = args.get("id").and_then(|x| x.as_u64()).map(|n| n as usize);
+            let text = args.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            let code = args.get("code").and_then(|x| x.as_str()).unwrap_or("");
+            let weight = args.get("weight").and_then(|x| x.as_u64()).unwrap_or(100) as u32;
+            let phrases = cfg.save_phrase(id, text, code, weight)?;
+            let _ = cfg.push_cmd("phrases");
+            backup(user);
+            Ok(json!({ "phrases": phrases }))
+        }
+        "phrase.delete" => {
+            let id = args
+                .get("id")
+                .and_then(|x| x.as_u64())
+                .ok_or_else(|| "缺少短语 id".to_string())? as usize;
+            let phrases = cfg.delete_phrase(id)?;
+            let _ = cfg.push_cmd("phrases");
+            backup(user);
+            Ok(json!({ "phrases": phrases }))
+        }
+        // ---- 模糊音（8 组即时生效） ----
+        "fuzzy.set" => {
+            if let Some(all) = args.get("all").and_then(|x| x.as_object()) {
+                for &(short, full, _) in config::FUZZY_KEYS {
+                    if let Some(on) = all.get(short).and_then(|x| x.as_bool()) {
+                        cfg.push_cmd(&format!("option {full} {}", if on { 1 } else { 0 }))?;
+                    }
+                }
+            } else {
+                let key = args.get("key").and_then(|x| x.as_str()).unwrap_or("");
+                let (_, full, _) = config::FUZZY_KEYS
+                    .iter()
+                    .find(|(short, _, _)| *short == key)
+                    .ok_or_else(|| format!("未知模糊音项：{key}"))?;
+                let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+                cfg.push_cmd(&format!("option {full} {}", if on { 1 } else { 0 }))?;
+            }
+            Ok(json!({}))
+        }
         "appearance.font" => {
             let n = args.get("n").and_then(|x| x.as_i64()).unwrap_or(16).clamp(14, 20);
             cfg.set_font(n)?;
@@ -263,7 +333,6 @@ pub fn dispatch(
                 "english_priority" => "heng/english_priority",
                 "emoji_candidates" => "heng/emoji_candidates",
                 "typo_correction" => "heng/typo_correction",
-                "native_engine" => "heng/native_engine",
                 _ => return Err("未知开关".into()),
             };
             let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -465,6 +534,7 @@ fn state_json(user: &Path, shared: Option<&Path>, cfg: &Config) -> Value {
         "phrase": phrase,
         "schemas": cfg.schemas(),
         "appearance": cfg.appearance(),
+        "fuzzy": cfg.fuzzy(),
         "keys": cfg.keys(),
         "asciiPunct": cfg.ascii_punct(),
     })

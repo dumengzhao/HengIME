@@ -21,6 +21,27 @@ pub const COLOR_LABELS: [&str; 4] = [
 /// 未自定义时的实际生效色（与 core 的 COLOR_DEFAULTS 同值）
 pub const COLOR_DEFAULTS: [&str; 4] = ["#f7f8fa", "#2164f1", "#ffffff", "#1f2328"];
 
+/// 5 套精选内置主题预设（顺序对应 COLOR_KEYS：容器背景 / 选中底 / 选中字 / 候选字）
+pub const THEME_PRESETS: &[(&str, &str, [&str; 4])] = &[
+    ("heng_light", "衡蓝浅色", ["#f7f8fa", "#2164f1", "#ffffff", "#1f2328"]),
+    ("midnight", "曜石深空", ["#1c1f26", "#3b82f6", "#ffffff", "#e6edf3"]),
+    ("wechat_green", "青竹护眼", ["#f6faf7", "#07c160", "#ffffff", "#1a2420"]),
+    ("paper_warm", "暖纸米白", ["#faf6ef", "#d97706", "#ffffff", "#332b22"]),
+    ("rose_dark", "暮紫微光", ["#221d2b", "#a855f7", "#ffffff", "#efe9f7"]),
+];
+
+/// 模糊音 8 组配置项：(前端短键, heng_options.yaml 完整键, 默认开启)
+pub const FUZZY_KEYS: &[(&str, &str, bool)] = &[
+    ("zh_z", "heng/fuzzy_zh_z", true),
+    ("ch_c", "heng/fuzzy_ch_c", true),
+    ("sh_s", "heng/fuzzy_sh_s", true),
+    ("l_n", "heng/fuzzy_l_n", true),
+    ("f_h", "heng/fuzzy_f_h", false),
+    ("an_ang", "heng/fuzzy_an_ang", true),
+    ("en_eng", "heng/fuzzy_en_eng", true),
+    ("in_ing", "heng/fuzzy_in_ing", true),
+];
+
 /// "#rgb" / "#rrggbb" 且都是十六进制
 fn is_hex_color(s: &str) -> bool {
     let b = s.strip_prefix('#').unwrap_or("");
@@ -45,14 +66,40 @@ pub struct SchemaRow {
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ThemePresetRow {
+    pub id: String,
+    pub name: String,
+    pub colors: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhraseRow {
+    /// 对应 `custom_phrase.txt` 中的 0-based 行号（保留注释行与空行）
+    pub id: usize,
+    pub text: String,
+    pub code: String,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppearanceRow {
     pub inline: bool,
+    /// true = 横排，false = 竖排（`weasel.custom.yaml` `style/horizontal`）
+    pub horizontal: bool,
+    /// 每页候选数（0 = 自动：横排单行铺满 / 竖排 5 个；3..=9 = 显式条数）
+    pub page_size: i64,
+    /// 跟随系统深浅色（`weasel.custom.yaml` `style/heng_follow_system`）
+    pub follow_system: bool,
     pub font: i64,
     /// 四项的实际生效色（"#rrggbb" 或 "transparent"）
     pub colors: Vec<String>,
     pub labels: Vec<String>,
     /// 四项的配置键名（前端回写时原样带回，避免再硬编码一份）
     pub keys: Vec<String>,
+    /// 5 套内置主题预设
+    pub presets: Vec<ThemePresetRow>,
     /// 默认文字粗细 / 选中文字粗细（400 常规、500 中黑、600 半粗、700 加粗）
     pub weight_text: i64,
     pub weight_hilite: i64,
@@ -257,6 +304,19 @@ impl Config {
             .get_path(PATCH_WEASEL, "style/inline_preedit")
             .and_then(|v| v.as_bool())
             .unwrap_or(inline_default);
+        let horizontal = self
+            .get_path(PATCH_WEASEL, "style/horizontal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let page_size = self
+            .get_path(PATCH_DEFAULT, "menu/page_size")
+            .and_then(|v| v.as_i64())
+            .map(|n| n.clamp(3, 9))
+            .unwrap_or(0);
+        let follow_system = self
+            .get_path(PATCH_WEASEL, "style/heng_follow_system")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let font = self
             .get_path(PATCH_WEASEL, "style/font_point_size")
             .and_then(|v| v.as_i64())
@@ -274,6 +334,14 @@ impl Config {
                     .unwrap_or_else(|| (*def).to_string())
             })
             .collect();
+        let presets = THEME_PRESETS
+            .iter()
+            .map(|(id, name, cols)| ThemePresetRow {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+                colors: cols.iter().map(|c| (*c).to_string()).collect(),
+            })
+            .collect();
         let weight = |key: &str, def: i64| -> i64 {
             self.get_path(PATCH_WEASEL, &format!("style/heng_{key}"))
                 .and_then(|v| v.as_i64())
@@ -282,10 +350,14 @@ impl Config {
         };
         AppearanceRow {
             inline,
+            horizontal,
+            page_size,
+            follow_system,
             font,
             colors,
             labels: COLOR_LABELS.iter().map(|s| s.to_string()).collect(),
             keys: COLOR_KEYS.iter().map(|s| s.to_string()).collect(),
+            presets,
             weight_text: weight("weight", 400),
             weight_hilite: weight("hilite_weight", 600),
         }
@@ -293,6 +365,41 @@ impl Config {
 
     pub fn set_inline(&self, on: bool) -> Result<(), String> {
         self.set_path(PATCH_WEASEL, "style/inline_preedit", Value::from(on))
+    }
+
+    pub fn set_horizontal(&self, on: bool) -> Result<(), String> {
+        self.set_path(PATCH_WEASEL, "style/horizontal", Value::from(on))
+    }
+
+    pub fn set_page_size(&self, n: i64) -> Result<(), String> {
+        if n <= 0 {
+            let mut map = self.load(PATCH_DEFAULT);
+            if let Some(Value::Mapping(m)) = map.get_mut(Value::from("menu")) {
+                m.remove(Value::from("page_size"));
+                if m.is_empty() {
+                    map.remove(Value::from("menu"));
+                }
+            }
+            return self.save(PATCH_DEFAULT, &map);
+        }
+        self.set_path(PATCH_DEFAULT, "menu/page_size", Value::from(n.clamp(3, 9)))
+    }
+
+    pub fn set_follow_system(&self, on: bool) -> Result<(), String> {
+        self.set_path(PATCH_WEASEL, "style/heng_follow_system", Value::from(on))
+    }
+
+    pub fn apply_preset(&self, id: &str) -> Result<(), String> {
+        let (_, _, cols) = THEME_PRESETS
+            .iter()
+            .find(|(pid, _, _)| *pid == id)
+            .ok_or_else(|| format!("未知主题预设：{id}"))?;
+        let mut map = self.load(PATCH_WEASEL);
+        for (k, hex) in COLOR_KEYS.iter().zip(cols.iter()) {
+            let path = format!("style/heng_{k}");
+            merge_at(&mut map, &path.split('/').collect::<Vec<_>>(), Value::from(*hex));
+        }
+        self.save(PATCH_WEASEL, &map)
     }
 
     pub fn set_font(&self, n: i64) -> Result<(), String> {
@@ -336,6 +443,140 @@ impl Config {
         self.get_path("heng_options.yaml", "options/ascii_punct")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
+    }
+
+    // ---------- 模糊音（8 组开关） ----------
+
+    pub fn fuzzy(&self) -> serde_json::Map<String, serde_json::Value> {
+        let rt_fuzzy = std::fs::read_to_string(self.user.join(".heng/state.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("fuzzy").and_then(|f| f.as_object()).cloned());
+        let opts_text = std::fs::read_to_string(self.user.join("heng_options.yaml")).ok();
+        let mut out = serde_json::Map::new();
+        for &(short, full, def) in FUZZY_KEYS {
+            let val = rt_fuzzy
+                .as_ref()
+                .and_then(|m| m.get(short).and_then(|v| v.as_bool()))
+                .or_else(|| {
+                    opts_text.as_deref().and_then(|txt| {
+                        txt.lines().find_map(|line| {
+                            let (k, v) = line.trim().split_once(':')?;
+                            if k.trim() == full {
+                                match v.trim() {
+                                    "true" | "1" | "yes" => Some(true),
+                                    "false" | "0" | "no" => Some(false),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                })
+                .unwrap_or(def);
+            out.insert(short.to_string(), serde_json::Value::Bool(val));
+        }
+        out
+    }
+
+    // ---------- 自定义短语（custom_phrase.txt） ----------
+
+    fn phrase_file(&self) -> PathBuf {
+        self.user.join("custom_phrase.txt")
+    }
+
+    fn parse_phrase_line(line: &str) -> Option<(String, String, u32)> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let mut it = line.split('\t');
+        let text = it.next()?.trim();
+        let code = it.next()?.trim();
+        if text.is_empty() || code.is_empty() {
+            return None;
+        }
+        let weight = it
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(100);
+        Some((text.to_string(), code.to_string(), weight))
+    }
+
+    pub fn list_phrases(&self) -> Vec<PhraseRow> {
+        let Ok(content) = std::fs::read_to_string(self.phrase_file()) else {
+            return Vec::new();
+        };
+        content
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                let (text, code, weight) = Self::parse_phrase_line(line)?;
+                Some(PhraseRow { id: idx, text, code, weight })
+            })
+            .collect()
+    }
+
+    pub fn save_phrase(
+        &self,
+        id: Option<usize>,
+        text: &str,
+        code: &str,
+        weight: u32,
+    ) -> Result<Vec<PhraseRow>, String> {
+        let text = text.trim();
+        let code = code.trim().to_ascii_lowercase();
+        if text.is_empty() {
+            return Err("短语内容不能为空".into());
+        }
+        if code.is_empty() {
+            return Err("编码不能为空".into());
+        }
+        if text.contains('\t') || text.contains('\n') || text.contains('\r') {
+            return Err("短语内容不能包含制表符或换行".into());
+        }
+        if !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'\'') {
+            return Err("编码仅支持字母、数字及下划线/连字符".into());
+        }
+        let weight = weight.clamp(1, 999_999);
+        let entry_line = format!("{text}\t{code}\t{weight}");
+        let path = self.phrase_file();
+        let mut lines: Vec<String> = match std::fs::read_to_string(&path) {
+            Ok(s) => s.lines().map(|l| l.to_string()).collect(),
+            Err(_) => vec![
+                "# HengIME 自定义短语（格式：短语<Tab>编码<Tab>权重）".to_string(),
+            ],
+        };
+        if let Some(line_idx) = id {
+            if line_idx < lines.len() && Self::parse_phrase_line(&lines[line_idx]).is_some() {
+                lines[line_idx] = entry_line;
+            } else {
+                return Err("待修改的短语不存在，请刷新后重试".into());
+            }
+        } else {
+            lines.push(entry_line);
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        std::fs::write(&path, out).map_err(|e| format!("保存自定义短语失败：{e}"))?;
+        Ok(self.list_phrases())
+    }
+
+    pub fn delete_phrase(&self, id: usize) -> Result<Vec<PhraseRow>, String> {
+        let path = self.phrase_file();
+        let content = std::fs::read_to_string(&path).map_err(|_| "未找到 custom_phrase.txt".to_string())?;
+        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+        if id >= lines.len() || Self::parse_phrase_line(&lines[id]).is_none() {
+            return Err("待删除的短语不存在".into());
+        }
+        lines.remove(id);
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        std::fs::write(&path, out).map_err(|e| format!("删除自定义短语失败：{e}"))?;
+        Ok(self.list_phrases())
     }
 
     // ---------- 服务动作：写命令文件，由 core 消费 ----------
@@ -507,5 +748,68 @@ mod tests {
         let k = cfg.keys();
         assert_eq!(k.simp, 0, "简繁应解析为 Ctrl+Shift+4");
         assert_eq!(k.punct, PUNCT_PRESETS.len() - 1, "未配置标点 → 禁用");
+    }
+
+    #[test]
+    fn custom_phrases_crud_preserves_comments() {
+        let user = tmp("phrases");
+        std::fs::write(
+            user.join("custom_phrase.txt"),
+            "# 头部注释\nhello@example.com\tyx\t200\n# 中间注释\n北京市海淀区\tdz\t150\n",
+        )
+        .unwrap();
+        let cfg = Config::new(&user, None);
+        let list = cfg.list_phrases();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].code, "yx");
+        assert_eq!(list[0].text, "hello@example.com");
+        assert_eq!(list[0].weight, 200);
+
+        // 编辑第一条
+        let list2 = cfg
+            .save_phrase(Some(list[0].id), "new@example.com", "yx", 300)
+            .unwrap();
+        assert_eq!(list2.len(), 2);
+        assert_eq!(list2[0].text, "new@example.com");
+        assert_eq!(list2[0].weight, 300);
+
+        // 新增一条
+        let list3 = cfg.save_phrase(None, "谢谢支持", "xx", 120).unwrap();
+        assert_eq!(list3.len(), 3);
+        assert_eq!(list3[2].code, "xx");
+
+        // 删除第二条并确认注释完整保留
+        let list4 = cfg.delete_phrase(list3[1].id).unwrap();
+        assert_eq!(list4.len(), 2);
+        let raw = std::fs::read_to_string(user.join("custom_phrase.txt")).unwrap();
+        assert!(raw.contains("# 头部注释"));
+        assert!(raw.contains("# 中间注释"));
+    }
+
+    #[test]
+    fn appearance_layout_page_size_presets_and_fuzzy_defaults() {
+        let user = tmp("look");
+        let cfg = Config::new(&user, None);
+        let a = cfg.appearance();
+        assert!(a.horizontal);
+        assert_eq!(a.page_size, 0);
+        assert!(!a.follow_system);
+        assert_eq!(a.presets.len(), 5);
+
+        cfg.set_horizontal(false).unwrap();
+        cfg.set_page_size(8).unwrap();
+        cfg.set_follow_system(true).unwrap();
+        cfg.apply_preset("midnight").unwrap();
+
+        let a2 = cfg.appearance();
+        assert!(!a2.horizontal);
+        assert_eq!(a2.page_size, 8);
+        assert!(a2.follow_system);
+        assert_eq!(a2.colors[0], "#1c1f26");
+        assert_eq!(a2.colors[1], "#3b82f6");
+
+        let f = cfg.fuzzy();
+        assert_eq!(f.get("zh_z").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(f.get("f_h").and_then(|v| v.as_bool()), Some(false));
     }
 }

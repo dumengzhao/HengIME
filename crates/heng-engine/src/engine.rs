@@ -204,6 +204,34 @@ impl NativeEngine {
         *self.scheme.write().unwrap_or_else(|e| e.into_inner()) = scheme;
     }
 
+    pub fn fuzzy(&self) -> FuzzyConfig {
+        self.syllabify_opts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .fuzzy
+    }
+
+    pub fn set_fuzzy(&self, fuzzy: FuzzyConfig) {
+        self.syllabify_opts
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .fuzzy = fuzzy;
+    }
+
+    pub fn set_page_size(&self, page_size: usize) {
+        *self.page_size.write().unwrap_or_else(|e| e.into_inner()) = page_size.clamp(1, 10);
+    }
+
+    /// 轻量热重载辅助资产（`custom_phrase.txt`、英文词典、符号表等），免重编 `.hdict`。
+    pub fn reload_aux(&self) -> Arc<AuxAssets> {
+        let new_aux = Arc::new(AuxAssets::load(
+            self.shared_data_dir.as_deref(),
+            Some(&self.user_data_dir),
+        ));
+        *self.aux.write().unwrap_or_else(|e| e.into_inner()) = new_aux.clone();
+        new_aux
+    }
+
     /// 热更新运行时参数（方案 / 页大小 / 快捷键 / 中英切换 / 纠错开关），供设置页重部署时调用。
     pub fn update_runtime_config(
         &self,

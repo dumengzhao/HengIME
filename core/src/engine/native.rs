@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use heng_engine::{
-    AsciiComposerConfig, AsciiSwitchStyle, InputScheme, KeyBinding, NativeEngine,
+    AsciiComposerConfig, AsciiSwitchStyle, FuzzyConfig, InputScheme, KeyBinding, NativeEngine,
     NativeEngineConfig, Session as NativeSession,
 };
 
-use super::rime_ffi::{RimeConfig, RimeConfigIterator, RimeSessionId};
-use super::{Candidate, ContextSnapshot, EngineConfig, EngineError, StatusSnapshot};
+use super::{
+    Candidate, ContextSnapshot, EngineConfig, EngineError, RimeConfig, RimeConfigIterator,
+    RimeSessionId, StatusSnapshot,
+};
 use crate::LockExt;
 
 pub(super) struct NativeBackend {
@@ -184,6 +186,7 @@ fn sync_feature_flags(sess: &mut NativeSession) {
     let en = crate::global::english_priority_enabled();
     let em = crate::global::emoji_candidates_enabled();
     let typo = crate::global::typo_correction_enabled();
+    let fuzzy = crate::global::fuzzy_config();
     if sess.get_option("english_priority") != en {
         sess.set_option("english_priority", en);
     }
@@ -192,6 +195,9 @@ fn sync_feature_flags(sess: &mut NativeSession) {
     }
     if sess.enable_typo() != typo {
         sess.set_enable_typo(typo);
+    }
+    if sess.fuzzy() != fuzzy {
+        sess.set_fuzzy(fuzzy);
     }
 }
 
@@ -204,6 +210,7 @@ impl NativeBackend {
         ncfg.scheme = parsed.active_scheme;
         ncfg.key_bindings = parsed.key_bindings;
         ncfg.ascii_composer = parsed.ascii_composer;
+        ncfg.fuzzy = crate::global::fuzzy_config();
 
         let engine = NativeEngine::open(ncfg).map_err(EngineError::Io)?;
         Ok(Self {
@@ -266,16 +273,6 @@ impl NativeBackend {
         id
     }
 
-    /// 确保外部已有会话 ID（如从 Rime 热切而来）在原生后端拥有对应会话。
-    pub(super) fn ensure_session(&self, id: RimeSessionId) {
-        let mut map = self.sessions.lock_unpoisoned();
-        map.entry(id).or_insert_with(|| {
-            let mut s = self.engine.create_session();
-            sync_feature_flags(&mut s);
-            s
-        });
-    }
-
     pub(super) fn destroy_session(&self, id: RimeSessionId) {
         self.sessions.lock_unpoisoned().remove(&id);
     }
@@ -310,12 +307,40 @@ impl NativeBackend {
         let _ = self.engine.redeploy();
         let bindings = self.engine.key_bindings_arc();
         let ascii_composer = self.engine.ascii_composer_arc();
+        let new_aux = self.engine.aux();
         let mut map = self.sessions.lock_unpoisoned();
         for sess in map.values_mut() {
             sess.set_scheme(active_scheme);
+            sess.set_page_size(parsed.page_size);
             sess.set_key_bindings(bindings.clone());
             sess.set_ascii_composer(ascii_composer.clone());
+            sess.set_aux(new_aux.clone());
             sync_feature_flags(sess);
+        }
+    }
+
+    pub(super) fn reload_aux(&self) {
+        let new_aux = self.engine.reload_aux();
+        let mut map = self.sessions.lock_unpoisoned();
+        for sess in map.values_mut() {
+            sess.set_aux(new_aux.clone());
+        }
+    }
+
+    pub(super) fn set_fuzzy(&self, fuzzy: FuzzyConfig) {
+        self.engine.set_fuzzy(fuzzy);
+        let mut map = self.sessions.lock_unpoisoned();
+        for sess in map.values_mut() {
+            sess.set_fuzzy(fuzzy);
+        }
+    }
+
+    pub(super) fn set_page_size(&self, page_size: usize) {
+        let ps = page_size.clamp(1, 10);
+        self.engine.set_page_size(ps);
+        let mut map = self.sessions.lock_unpoisoned();
+        for sess in map.values_mut() {
+            sess.set_page_size(ps);
         }
     }
 

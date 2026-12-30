@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use heng_core::{Engine, EngineConfig};
 
-const USAGE: &str = "用法: heng-cli [--native|--rime] <version|cand|commit|bench|compare|serve|sync|settings|tools|dict-import|dict-list|abitest> [参数]\n       heng-cli compare       同词库对比 librime 与纯 Rust 引擎 120 句选词质量与耗时\n       heng-cli sync <status|login|now|on|off>  用户词库同步\n       heng-cli tools [tab]  工具窗口真机调试（0=最近 1=表情 2=符号，保持 120 秒）\n       heng-cli dict-import <文件.scel|.qcel> [-o 输出] [--format phrase|dict] [--name 词库名]\n                             [--min-weight N] [--max N] [--keep-single]";
+const USAGE: &str = "用法: heng-cli <version|cand|commit|bench|serve|sync|settings|tools|dict-import|dict-list|abitest> [参数]\n       heng-cli sync <status|login|now|on|off>  用户词库同步\n       heng-cli tools [tab]  工具窗口真机调试（0=最近 1=表情 2=符号，保持 120 秒）\n       heng-cli dict-import <文件.scel|.qcel> [-o 输出] [--format phrase|dict] [--name 词库名]\n                             [--min-weight N] [--max N] [--keep-single]";
 const DEFAULT_PORT: u16 = 9371;
 
 fn runtime_dir() -> PathBuf {
@@ -63,7 +63,7 @@ fn print_context(ctx: &heng_core::ContextSnapshot) {
 }
 
 fn cmd_version(engine: &Engine) {
-    println!("librime : {}", engine.version().unwrap_or_else(|| "?".into()));
+    println!("engine  : {}", engine.version().unwrap_or_else(|| "?".into()));
     println!("已装方案:");
     for (id, name) in engine.schema_list() {
         println!("  {id:<28} {name}");
@@ -1041,321 +1041,14 @@ fn cmd_abitest() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-#[cfg(not(feature = "librime"))]
-fn cmd_compare() -> Result<(), Box<dyn std::error::Error>> {
-    Err("compare 需要同时启用 librime feature（请不要加 --no-default-features）".into())
-}
-
-#[cfg(feature = "librime")]
-fn cmd_compare() -> Result<(), Box<dyn std::error::Error>> {
-    use heng_core::EngineBackend;
-
-    let base = runtime_dir();
-    let shared = base.join("rime-shared");
-    let root = std::env::temp_dir().join(format!("heng_compare_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let rime_user = root.join("rime-user");
-    let native_user = root.join("native-user");
-    std::fs::create_dir_all(&rime_user)?;
-    std::fs::create_dir_all(native_user.join("build"))?;
-    // 复用现成 .hdict（若存在）跳过 1s 编译
-    let cached_hdict = base.join("rime-user/build/rime_ice.hdict");
-    if cached_hdict.is_file() {
-        let _ = std::fs::copy(&cached_hdict, native_user.join("build/rime_ice.hdict"));
-    }
-
-    let rime = Engine::new_with_backend(
-        EngineConfig {
-            shared_data_dir: Some(shared.clone()),
-            user_data_dir: rime_user,
-            min_log_level: 2,
-        },
-        EngineBackend::Rime,
-    )?;
-    let native = Engine::new_with_backend(
-        EngineConfig {
-            shared_data_dir: Some(shared),
-            user_data_dir: native_user,
-            min_log_level: 2,
-        },
-        EngineBackend::Native,
-    )?;
-
-    // (分类, 方案, 键盘序列)
-    let cases: &[(&str, &str, &str)] = &[
-        // 1. 常用词与成语 (30)
-        ("常用词", "rime_ice", "nihao"),
-        ("常用词", "rime_ice", "zhongguo"),
-        ("常用词", "rime_ice", "shurufa"),
-        ("常用词", "rime_ice", "chengxuyuan"),
-        ("常用词", "rime_ice", "rengongzhineng"),
-        ("常用词", "rime_ice", "kexuejishu"),
-        ("常用词", "rime_ice", "hulianwang"),
-        ("常用词", "rime_ice", "shujuku"),
-        ("常用词", "rime_ice", "caozuoxitong"),
-        ("常用词", "rime_ice", "shejimoshi"),
-        ("常用词", "rime_ice", "yifanchuangye"),
-        ("常用词", "rime_ice", "xinxingxiangrong"),
-        ("常用词", "rime_ice", "bujiqishu"),
-        ("常用词", "rime_ice", "shishiquishi"),
-        ("常用词", "rime_ice", "yixinyiyi"),
-        ("常用词", "rime_ice", "shiquanshimei"),
-        ("常用词", "rime_ice", "momingqimiao"),
-        ("常用词", "rime_ice", "buchiyuxia"),
-        ("常用词", "rime_ice", "fengheqili"),
-        ("常用词", "rime_ice", "yishunshunli"),
-        ("常用词", "rime_ice", "beijing"),
-        ("常用词", "rime_ice", "shanghai"),
-        ("常用词", "rime_ice", "shenzhen"),
-        ("常用词", "rime_ice", "hangzhou"),
-        ("常用词", "rime_ice", "gongzuo"),
-        ("常用词", "rime_ice", "xuexi"),
-        ("常用词", "rime_ice", "pengyou"),
-        ("常用词", "rime_ice", "shenghuo"),
-        ("常用词", "rime_ice", "jiating"),
-        ("常用词", "rime_ice", "jiejue"),
-        // 2. 日常与技术整句 (35)
-        ("整句", "rime_ice", "jintiantianqizhenhao"),
-        ("整句", "rime_ice", "woshizhongguoren"),
-        ("整句", "rime_ice", "zhegeshurufazhenhaoyong"),
-        ("整句", "rime_ice", "woxianzaizaiyongshurufa"),
-        ("整句", "rime_ice", "nimenzaijiaganshenme"),
-        ("整句", "rime_ice", "mingtianwanshangyiqichifan"),
-        ("整句", "rime_ice", "qingbangwojianchayixiazhegewenti"),
-        ("整句", "rime_ice", "zhegedaimaweishimebaocuole"),
-        ("整句", "rime_ice", "womenxuyaoyouhuayixiaxingneng"),
-        ("整句", "rime_ice", "ruguoyoushenmewentisuishilianxiwo"),
-        ("整句", "rime_ice", "dajiahaowoshixinxiaobai"),
-        ("整句", "rime_ice", "xianzaiyijingwanshangjiudianle"),
-        ("整句", "rime_ice", "zhoumoxiangqugongyuanzouzou"),
-        ("整句", "rime_ice", "zhegedianyingfeichanghaokan"),
-        ("整句", "rime_ice", "woxihuanyongrustxiedaima"),
-        ("整句", "rime_ice", "zhegegongnengyijingkaifawanchengle"),
-        ("整句", "rime_ice", "qingshaodengyixiamashangjiuhao"),
-        ("整句", "rime_ice", "zuijinyoumeiyoushenmexindejishu"),
-        ("整句", "rime_ice", "nishishenmeshihouhuilaide"),
-        ("整句", "rime_ice", "womeiyoukandaonifandexiaoxi"),
-        ("整句", "rime_ice", "xiexienidebangzhu"),
-        ("整句", "rime_ice", "duibuqiwolaiwanle"),
-        ("整句", "rime_ice", "meiguanxixiaciyaozhuyi"),
-        ("整句", "rime_ice", "tashuomingtianbuyongshangban"),
-        ("整句", "rime_ice", "womendouhenxihuanzhegechanpin"),
-        ("整句", "rime_ice", "xianzaidesudukuaiyiduole"),
-        ("整句", "rime_ice", "neicunzhanyongjiangdilebushao"),
-        ("整句", "rime_ice", "bushushijiancongshijimiaosuoduan"),
-        ("整句", "rime_ice", "danyuangceshiquanbutongguole"),
-        ("整句", "rime_ice", "qingzaibendihuanjingchongxinyanzheng"),
-        ("整句", "rime_ice", "zhichiquanpinheshuangpinfangan"),
-        ("整句", "rime_ice", "keyizidongtongbuyonghuciku"),
-        ("整句", "rime_ice", "buyongchongqijiukeyiqiehuan"),
-        ("整句", "rime_ice", "woshishuozenmeganjueyoudianman"),
-        ("整句", "rime_ice", "kanyixiahouxuyaozuoshenme"),
-        // 3. 切分歧义词 (15)
-        ("歧义切分", "rime_ice", "xian"),
-        ("歧义切分", "rime_ice", "fangan"),
-        ("歧义切分", "rime_ice", "jianan"),
-        ("歧义切分", "rime_ice", "changan"),
-        ("歧义切分", "rime_ice", "nver"),
-        ("歧义切分", "rime_ice", "qie"),
-        ("歧义切分", "rime_ice", "bingan"),
-        ("歧义切分", "rime_ice", "tiane"),
-        ("歧义切分", "rime_ice", "jiang"),
-        ("歧义切分", "rime_ice", "shian"),
-        ("歧义切分", "rime_ice", "fanganguanli"),
-        ("歧义切分", "rime_ice", "xianshi"),
-        ("歧义切分", "rime_ice", "xinan"),
-        ("歧义切分", "rime_ice", "pingan"),
-        ("歧义切分", "rime_ice", "yinan"),
-        // 4. 简拼与半拼 (10)
-        ("简拼半拼", "rime_ice", "zgr"),
-        ("简拼半拼", "rime_ice", "nh"),
-        ("简拼半拼", "rime_ice", "srf"),
-        ("简拼半拼", "rime_ice", "woshizgr"),
-        ("简拼半拼", "rime_ice", "jintiantianqizhenh"),
-        ("简拼半拼", "rime_ice", "woshizhongg"),
-        ("简拼半拼", "rime_ice", "bjd"),
-        ("简拼半拼", "rime_ice", "gjj"),
-        ("简拼半拼", "rime_ice", "rmb"),
-        ("简拼半拼", "rime_ice", "cxy"),
-        // 5. 模糊音 (8)
-        ("模糊音", "rime_ice", "zongguo"),
-        ("模糊音", "rime_ice", "sijian"),
-        ("模糊音", "rime_ice", "cenggong"),
-        ("模糊音", "rime_ice", "shenghu"),
-        ("模糊音", "rime_ice", "lanhai"),
-        ("模糊音", "rime_ice", "niunai"),
-        ("模糊音", "rime_ice", "fanzhan"),
-        ("模糊音", "rime_ice", "jintian"),
-        // 6. 中英混输、农历、拆字与特殊 (17)
-        ("中英特殊", "rime_ice", "hello"),
-        ("中英特殊", "rime_ice", "python"),
-        ("中英特殊", "rime_ice", "github"),
-        ("中英特殊", "rime_ice", "ok"),
-        ("中英特殊", "rime_ice", "man"),
-        ("中英特殊", "rime_ice", "bus"),
-        ("中英特殊", "rime_ice", "what"),
-        ("中英特殊", "rime_ice", "txu"),
-        ("中英特殊", "rime_ice", "bzhan"),
-        ("中英特殊", "rime_ice", "upzhu"),
-        ("中英特殊", "rime_ice", "R123.45"),
-        ("中英特殊", "rime_ice", "U4e2d"),
-        ("中英特殊", "rime_ice", "N20240210"),
-        ("中英特殊", "rime_ice", "N20250725"),
-        ("中英特殊", "rime_ice", "N20260217"),
-        ("中英特殊", "rime_ice", "uUmumumu"),
-        ("中英特殊", "rime_ice", "uUkoukoukou"),
-        // 7. 小鹤双拼 (10)
-        ("小鹤双拼", "double_pinyin_flypy", "nihc"),
-        ("小鹤双拼", "double_pinyin_flypy", "vsgo"),
-        ("小鹤双拼", "double_pinyin_flypy", "woui"),
-        ("小鹤双拼", "double_pinyin_flypy", "jbtm"),
-        ("小鹤双拼", "double_pinyin_flypy", "uuru"),
-        ("小鹤双拼", "double_pinyin_flypy", "jbtmtqvfhc"),
-        ("小鹤双拼", "double_pinyin_flypy", "wouivsgorf"),
-        ("小鹤双拼", "double_pinyin_flypy", "ifxuyr"),
-        ("小鹤双拼", "double_pinyin_flypy", "rfgsibng"),
-        ("小鹤双拼", "double_pinyin_flypy", "uuju"),
-    ];
-
-    let r_sess = rime.create_session()?;
-    let n_sess = native.create_session()?;
-
-    // 预热
-    r_sess.simulate("nihao");
-    r_sess.clear();
-    n_sess.simulate("nihao");
-    n_sess.clear();
-
-    let mut cur_schema = "rime_ice";
-    let mut total = 0usize;
-    let mut top1_same = 0usize;
-    let mut top5_hit = 0usize;
-    let mut rime_us = 0.0f64;
-    let mut native_us = 0.0f64;
-    let mut cat_stats: std::collections::BTreeMap<&str, (usize, usize, usize)> =
-        std::collections::BTreeMap::new();
-    let mut diffs: Vec<(&str, &str, String, String, Vec<String>)> = Vec::new();
-
-    for &(cat, schema, seq) in cases {
-        if schema != cur_schema {
-            let _ = rime.select_schema(r_sess.rime_id(), schema);
-            let _ = native.select_schema(n_sess.rime_id(), schema);
-            cur_schema = schema;
-        }
-        r_sess.clear();
-        let t0 = Instant::now();
-        r_sess.simulate(seq);
-        let r_ctx = r_sess.context().unwrap_or_default();
-        rime_us += t0.elapsed().as_nanos() as f64 / 1000.0;
-
-        n_sess.clear();
-        let t1 = Instant::now();
-        n_sess.simulate(seq);
-        let n_ctx = n_sess.context().unwrap_or_default();
-        native_us += t1.elapsed().as_nanos() as f64 / 1000.0;
-
-        let r1 = r_ctx
-            .candidates
-            .first()
-            .map(|c| c.text.clone())
-            .unwrap_or_default();
-        let n1 = n_ctx
-            .candidates
-            .first()
-            .map(|c| c.text.clone())
-            .unwrap_or_default();
-        let n_top5: Vec<String> = n_ctx
-            .candidates
-            .iter()
-            .take(5)
-            .map(|c| c.text.clone())
-            .collect();
-        let r_top5: Vec<String> = r_ctx
-            .candidates
-            .iter()
-            .take(5)
-            .map(|c| c.text.clone())
-            .collect();
-
-        total += 1;
-        let same1 = r1 == n1;
-        let hit5 = same1 || n_top5.contains(&r1) || r_top5.contains(&n1);
-        if same1 {
-            top1_same += 1;
-        }
-        if hit5 {
-            top5_hit += 1;
-        }
-        let e = cat_stats.entry(cat).or_insert((0, 0, 0));
-        e.0 += 1;
-        if same1 {
-            e.1 += 1;
-        }
-        if hit5 {
-            e.2 += 1;
-        }
-        if !same1 {
-            diffs.push((cat, seq, r1, n1, n_top5));
-        }
-    }
-
-    println!("=== librime vs heng-engine (Native) 选词与延迟对比（共 {total} 例） ===");
-    println!(
-        "总计 Top-1 一致: {top1_same}/{total} ({:.1}%), Top-5 覆盖: {top5_hit}/{total} ({:.1}%)",
-        top1_same as f64 * 100.0 / total as f64,
-        top5_hit as f64 * 100.0 / total as f64
-    );
-    println!(
-        "平均耗时: librime = {:.1} µs/例, Native = {:.1} µs/例 (加速 {:.2}×)",
-        rime_us / total as f64,
-        native_us / total as f64,
-        rime_us / native_us.max(1.0)
-    );
-    println!("\n按分类统计:");
-    for (cat, (n, s1, h5)) in &cat_stats {
-        println!(
-            "  {cat:<10} Top-1={s1:>2}/{n:<2} ({:5.1}%)   Top-5={h5:>2}/{n:<2} ({:5.1}%)",
-            *s1 as f64 * 100.0 / *n as f64,
-            *h5 as f64 * 100.0 / *n as f64
-        );
-    }
-    if !diffs.is_empty() {
-        println!("\nTop-1 差异明细 ({} 条):", diffs.len());
-        for (cat, seq, r1, n1, n5) in diffs {
-            println!("  [{cat}] {seq:<28} rime={r1:<14} native={n1:<14} native5={n5:?}");
-        }
-    }
-
-    drop(r_sess);
-    drop(n_sess);
-    rime.finalize();
-    native.finalize();
-    let _ = std::fs::remove_dir_all(&root);
-    Ok(())
-}
-
 fn main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // 支持全局前缀选项 `--native` / `--rime` 动态切换引擎后端
-    while let Some(first) = args.first() {
-        match first.as_str() {
-            "--native" => {
-                std::env::set_var("HENG_ENGINE", "native");
-                args.remove(0);
-            }
-            "--rime" => {
-                std::env::set_var("HENG_ENGINE", "rime");
-                args.remove(0);
-            }
-            _ => break,
-        }
-    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
 
-    // serve / abitest / uitest / settings / sync / compare 走独立生命周期，不能用 make_engine 重复初始化 librime
+    // serve / abitest / uitest / settings / sync 走独立生命周期，不能用 make_engine 重复初始化引擎
     if args[0] == "serve"
         || args[0] == "abitest"
         || args[0] == "uitest"
@@ -1365,7 +1058,6 @@ fn main() -> ExitCode {
         || args[0] == "tools"
         || args[0] == "dict-import"
         || args[0] == "sync"
-        || args[0] == "compare"
     {
         let result: Result<(), Box<dyn std::error::Error>> = match args[0].as_str() {
             "serve" => {
@@ -1382,7 +1074,6 @@ fn main() -> ExitCode {
             "tools" => cmd_tools(args.get(1)),
             "dict-import" => cmd_dict_import(&args[1..]),
             "sync" => cmd_sync(&args[1..]),
-            "compare" => cmd_compare(),
             _ => cmd_abitest(),
         };
         return match result {

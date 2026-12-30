@@ -38,10 +38,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: 安装系统依赖（librime-dev / fontconfig）
+      - name: 安装系统依赖（fontconfig）
         run: |
           sudo apt-get update
-          sudo apt-get install -y librime-dev pkg-config libfontconfig1-dev
+          sudo apt-get install -y pkg-config libfontconfig1-dev
 
       - name: 安装 Rust toolchain（含 clippy）
         uses: dtolnay/rust-toolchain@stable
@@ -51,28 +51,21 @@ jobs:
       - name: 纯 Rust 引擎单测（heng-engine）
         run: cargo test -p heng-engine
 
-      - name: 核心单测与 ABI 一致性（双引擎默认配置）
+      - name: 桌面端核心单测与 ABI 一致性（ui,http）
         run: cargo test -p heng-core --lib
 
-      - name: 移动端裁剪构建与单测（--no-default-features，零 librime/Slint/HTTP）
+      - name: 移动端裁剪构建与单测（--no-default-features，零 Slint/HTTP）
         run: cargo test -p heng-core --no-default-features --lib
-
-      - name: 桌面端纯 Rust 构建与单测（--no-default-features --features ui,http）
-        run: cargo test -p heng-core --no-default-features --features ui,http --lib
 
       - name: 其余 workspace crate 测试与 CLI 检查
         run: |
           cargo test -p heng-dict -p heng-settings-core -p heng-server
           cargo check -p heng-cli
-          cargo check -p heng-cli --no-default-features
 
       - name: clippy 静态检查
         run: cargo clippy -p heng-engine -p heng-core -p heng-dict -p heng-settings-core -p heng-server --tests
 
-  # 三平台共用：编 core、跑单测、过 ABI 全链路。
-  # 各job 唯一的差别是「librime 从哪来」——core 的 build.rs 按 target_os 分三条路：
-  #   Windows/macOS 强制要求 third_party/librime/dist/lib 里有官方预编译产物；
-  #   Linux 有本地产物就用，没有则链发行版包 librime-dev。
+  # 三平台共用：编纯 Rust core、跑单测、过 ABI 全链路（零 librime 依赖）。
   core:
     if: github.event_name == 'workflow_dispatch'
     name: core (${{ matrix.name }})
@@ -100,61 +93,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: 安装 librime（Windows）
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          # 7-Zip 预装在 windows-2022 上但不在 PATH 里，必须用完整路径。
-          # 内置的 tar.exe 不支持 7z 的 LZMA 编码，替代不了。
-          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
-          if (-not (Test-Path $sevenZip)) { throw "runner 上找不到 7z.exe" }
-          $url = 'https://github.com/rime/librime/releases/download/1.17.0/rime-33e7814-Windows-msvc-x64.7z'
-          Invoke-WebRequest -Uri $url -OutFile rime.7z
-          & $sevenZip x rime.7z "-othird_party/librime" -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "7z 解压失败，退出码 $LASTEXITCODE" }
-          if (-not (Test-Path third_party/librime/dist/lib/rime.lib)) {
-            throw "rime.lib 缺失，官方包结构与预期不符"
-          }
-          # core 链的是 rime.lib（导入库），产物 heng_core.dll 与单测 exe 运行时
-          # 仍要加载 rime.dll。测试 exe 落在 target/release/deps/，那里没有 rime.dll，
-          # 只能在 PATH 里补一份，否则 cargo test 报「找不到依赖」。
-          "$env:GITHUB_WORKSPACE\third_party\librime\dist\lib" | Out-File -Append $env:GITHUB_PATH
-
-      - name: 安装 librime（macOS）
-        if: runner.os == 'macOS'
-        run: |
-          curl -fL --retry 3 -o rime.tar.bz2 \
-            "https://github.com/rime/librime/releases/download/1.17.0/rime-33e7814-macOS-universal.tar.bz2"
-          mkdir -p third_party/librime
-          # 不用 set -e：出错时要自己给消息。bzip2 支持在 runner 上是有的，
-          # 但留python3 兜底以防镜像差异。
-          if ! tar xjf rime.tar.bz2 -C third_party/librime; then
-            echo "tar xjf 失败，改用 python3"
-            python3 -c "import tarfile; tarfile.open('rime.tar.bz2').extractall('third_party/librime')"
-          fi
-          LIB=third_party/librime/dist/lib
-          ls -l "$LIB"
-          # 包里 librime.dylib 与 librime.1.dylib 是指向 librime.<版本>.dylib 的符号链接。
-          # core/build.rs 检查 librime.dylib，缺符号链接时 cargo build 直接 panic。
-          REAL=$(cd "$LIB" && ls librime.1.*.dylib | head -1)
-          echo "实体库: $REAL"
-          [ -e "$LIB/librime.1.dylib" ] || ln -s "$REAL" "$LIB/librime.1.dylib"
-          [ -e "$LIB/librime.dylib" ] || ln -s librime.1.dylib "$LIB/librime.dylib"
-          test -f "$LIB/librime.dylib"
-          # 官方包的 dylib install_name 不是 @rpath，测试二进制与 heng-cli 运行时
-          # 找不到它就会 dyld 报错。写进 GITHUB_ENV 让后续步骤都带上。
-          echo "DYLD_LIBRARY_PATH=$GITHUB_WORKSPACE/third_party/librime/dist/lib:${DYLD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-          echo "DYLD_FALLBACK_LIBRARY_PATH=$GITHUB_WORKSPACE/third_party/librime/dist/lib" >> "$GITHUB_ENV"
-
-      - name: 安装 librime（Linux）
+      - name: 安装系统依赖（Linux）
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          # librime-dev 提供 librime.so 与头文件；
           # libfontconfig1-dev 是 yeslogic-fontconfig-sys 的构建期依赖，
-          # 由 slint 的 software-renderer-systemfonts feature 引入，缺它 cargo build 会失败。
-          # x11rb 是纯 Rust，不需要额外的 X11 开发包。
-          sudo apt-get install -y librime-dev cmake pkg-config libfontconfig1-dev
+          # 由 slint 的 software-renderer-systemfonts feature 引入。
+          sudo apt-get install -y cmake pkg-config libfontconfig1-dev
 
       - name: 安装 Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -1082,7 +1027,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake pkg-config librime-dev libfontconfig1-dev \
+            cmake pkg-config libfontconfig1-dev \
             libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev
 
       - uses: dtolnay/rust-toolchain@stable

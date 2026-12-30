@@ -124,7 +124,7 @@ pub fn prefix_range(prefix: &str) -> Option<Range<SyllableId>> {
 }
 
 /// 模糊音配置（按需开关，零成本）。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FuzzyConfig {
     /// 平翘舌：z↔zh, c↔ch, s↔sh
     pub zh_z: bool,

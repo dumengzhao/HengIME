@@ -111,7 +111,7 @@ async fn describe() -> Json<Value> {
         "name": "heng-server",
         "version": env!("CARGO_PKG_VERSION"),
         "abi_version": crate::capi::HENG_ABI_VERSION,
-        "engine": "librime",
+        "engine": "heng-engine",
         "listen": "127.0.0.1",
     }))
 }

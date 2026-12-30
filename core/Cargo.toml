@@ -13,14 +13,12 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # ui：Slint 自绘候选窗与设置窗，桌面三端需要。
 # http：本机 HTTP 诊断服务（heng-cli serve 与设置窗的进程级动作依赖它）。
 #
-# 移动三端改用宿主原生框架绘制键盘与候选窗，且纯 Rust 引擎无需交叉编译 C++ librime：
+# 移动三端改用宿主原生框架绘制键盘与候选窗：
 #   cargo build --release --no-default-features -p heng-core
-# 这样 slint（含软件渲染器）、axum、tokio、librime 都不会进 aarch64 产物。
-# 关闭 ui 时 ui 模块替换为 ui_stub.rs；关闭 librime 时仅编译纯 Rust heng-engine；
+# 这样 slint（含软件渲染器）、axum、tokio 都不会进 aarch64 产物。
+# 关闭 ui 时 ui 模块替换为 ui_stub.rs；引擎始终为 100% 纯 Rust heng-engine；
 # C ABI 符号集合完全不变。
-default = ["ui", "http", "librime"]
-# 传统 C++ librime 后端（关闭后 100% 纯 Rust，零 C++ 依赖，适合移动端与轻量分发）
-librime = []
+default = ["ui", "http"]
 # feature 名与依赖名不同名（slint → ui），所以只能显式声明。
 # 斗图搜索走 HTTPS（ureq/tls 只在桌面 UI 打开，移动端 --no-default-features 不启用）
 ui = ["dep:slint", "dep:image", "ureq/tls"]

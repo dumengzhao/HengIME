@@ -3,10 +3,6 @@ name = "heng-cli"
 version.workspace = true
 edition.workspace = true
 
-[features]
-default = ["librime"]
-librime = ["heng-core/librime"]
-
 [dependencies]
-heng-core = { path = "../../core", default-features = false, features = ["ui", "http"] }
+heng-core = { path = "../../core" }
 tokio = { version = "1", features = ["rt-multi-thread"] }

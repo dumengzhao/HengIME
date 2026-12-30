@@ -49,8 +49,7 @@ pub mod ui;
 pub mod server;
 
 pub use engine::{
-    Candidate, ContextSnapshot, Engine, EngineBackend, EngineConfig, EngineError, Session,
-    StatusSnapshot,
+    Candidate, ContextSnapshot, Engine, EngineConfig, EngineError, Session, StatusSnapshot,
 };
 
 /// 容忍中毒的加锁。

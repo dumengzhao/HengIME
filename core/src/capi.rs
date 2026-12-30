@@ -284,7 +284,7 @@ pub extern "C" fn heng_describe() -> *const c_char {
             "abi_version": HENG_ABI_VERSION,
             "min_abi_version": HENG_MIN_ABI_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
-            "engine": "librime",
+            "engine": "heng-engine",
             "commands": [
                 "heng_create", "heng_destroy", "heng_version", "heng_describe",
                 "heng_hello",
@@ -3124,25 +3124,32 @@ fn ui_nav_key(
                     _ => {}
                 }
             } else {
+                let vertical = crate::ui::UI_BAR_VERTICAL.load(Ordering::Relaxed);
                 match keysym {
                     XK_DOWN => {
-                        crate::ui::ui_toggle();
+                        if vertical {
+                            if hl >= bar_last {
+                                crate::ui::ui_toggle();
+                            } else {
+                                crate::ui::ui_move_hl(1);
+                            }
+                        } else {
+                            crate::ui::ui_toggle();
+                        }
                         ui_nav = true;
                     }
                     XK_UP => {
-                        // 单行不分页：↑ 不做任何事（吞掉）
+                        if vertical && hl > 0 {
+                            crate::ui::ui_move_hl(-1);
+                        }
                         ui_nav = true;
                     }
                     XK_RIGHT => {
                         if caret_mid {
-                            // 光标停在音节中间：自己往右挪一格。
-                            // 不能「不消费、交给 librime」——rime-ice 把 has_menu 下的
-                            // Right 绑成了 Down（default.yaml），放行只会移高亮/翻页，
-                            // 光标永远回不到末尾。
                             nav_caret(&engine, rime_id, 1);
                             ui_nav = true;
-                        } else if hl >= bar_last {
-                            // 末词再 → = 直接展开面板（不经过图标焦点）
+                        } else if vertical || hl >= bar_last {
+                            // 竖排按 → 或横排末词再 → = 直接展开面板
                             crate::ui::ui_toggle();
                             ui_nav = true;
                         } else {
@@ -3151,13 +3158,10 @@ fn ui_nav_key(
                         }
                     }
                     XK_LEFT => {
-                        if hl > 0 {
+                        if !vertical && hl > 0 {
                             crate::ui::ui_move_hl(-1);
                             ui_nav = true;
                         } else {
-                            // 首词再 ←：回到拼音串里移光标（同样不能放行给 librime，
-                            // rime-ice 把它绑成了 Up）。光标已在最前就吞掉，
-                            // 免得翻走候选。
                             nav_caret(&engine, rime_id, -1);
                             ui_nav = true;
                         }

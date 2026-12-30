@@ -65,6 +65,7 @@ pub static UI_EXPANDED: AtomicBool = AtomicBool::new(false);
 pub static UI_HL: AtomicI32 = AtomicI32::new(-1);
 pub static UI_TOTAL: AtomicI32 = AtomicI32::new(0);
 pub static UI_BAR_COUNT: AtomicI32 = AtomicI32::new(0);
+pub static UI_BAR_VERTICAL: AtomicBool = AtomicBool::new(false);
 pub static UI_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// UI 后端未编入。`capi.rs` 据此让候选窗相关导出返回失败。

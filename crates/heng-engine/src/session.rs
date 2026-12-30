@@ -417,6 +417,43 @@ impl Session {
         }
     }
 
+    pub fn fuzzy(&self) -> crate::syllable::FuzzyConfig {
+        self.syllabify_opts.fuzzy
+    }
+
+    pub fn set_fuzzy(&mut self, fuzzy: crate::syllable::FuzzyConfig) {
+        if self.syllabify_opts.fuzzy != fuzzy {
+            self.syllabify_opts.fuzzy = fuzzy;
+            if self.is_composing() {
+                self.recompute();
+            }
+        }
+    }
+
+    pub fn set_page_size(&mut self, page_size: usize) {
+        let ps = page_size.clamp(1, 10);
+        if self.options.page_size != ps {
+            self.options.page_size = ps;
+            let total_pages = self.candidates.len().div_ceil(ps).max(1);
+            if self.page_no >= total_pages {
+                self.page_no = total_pages - 1;
+            }
+            let page_len = self.page_candidates_slice().len();
+            if page_len == 0 {
+                self.highlighted = 0;
+            } else if self.highlighted >= page_len {
+                self.highlighted = page_len - 1;
+            }
+        }
+    }
+
+    pub fn set_aux(&mut self, aux: Arc<AuxAssets>) {
+        self.aux = aux;
+        if self.is_composing() {
+            self.recompute();
+        }
+    }
+
     pub fn is_composing(&self) -> bool {
         !self.raw_input.is_empty()
     }

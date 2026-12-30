@@ -43,13 +43,51 @@ pub const FEATURE_ENGLISH_PRIORITY: &str = "heng/english_priority";
 pub const FEATURE_EMOJI_CANDIDATES: &str = "heng/emoji_candidates";
 /// 原生引擎邻键换位纠错开关（默认关；开启后纠正 `wozneme` → `我怎么` 等快打手误，即时生效）
 pub const FEATURE_TYPO_CORRECTION: &str = "heng/typo_correction";
-/// 纯 Rust 原生引擎开关（默认关 = librime；开 = heng-engine，支持热切换并跨重启持久化）
-pub const FEATURE_NATIVE_ENGINE: &str = "heng/native_engine";
+/// 模糊音 8 组开关（存进 `heng_options.yaml`，改动即时生效）
+pub const FEATURE_FUZZY_ZH_Z: &str = "heng/fuzzy_zh_z";
+pub const FEATURE_FUZZY_CH_C: &str = "heng/fuzzy_ch_c";
+pub const FEATURE_FUZZY_SH_S: &str = "heng/fuzzy_sh_s";
+pub const FEATURE_FUZZY_L_N: &str = "heng/fuzzy_l_n";
+pub const FEATURE_FUZZY_F_H: &str = "heng/fuzzy_f_h";
+pub const FEATURE_FUZZY_AN_ANG: &str = "heng/fuzzy_an_ang";
+pub const FEATURE_FUZZY_EN_ENG: &str = "heng/fuzzy_en_eng";
+pub const FEATURE_FUZZY_IN_ING: &str = "heng/fuzzy_in_ing";
 
 /// 热路径无锁缓存：供 NativeBackend / display override 每键零锁读取。
 static CACHED_ENGLISH_PRIORITY: AtomicBool = AtomicBool::new(true);
 static CACHED_EMOJI_CANDIDATES: AtomicBool = AtomicBool::new(true);
 static CACHED_TYPO_CORRECTION: AtomicBool = AtomicBool::new(false);
+/// 8 组模糊音位图（默认与 `FuzzyConfig::heng_default()` 一致：除 f_h 外全开 = 0b1110_1111）
+static CACHED_FUZZY_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0b1110_1111);
+
+fn fuzzy_bit(key: &str) -> Option<u8> {
+    match key {
+        FEATURE_FUZZY_ZH_Z => Some(1 << 0),
+        FEATURE_FUZZY_CH_C => Some(1 << 1),
+        FEATURE_FUZZY_SH_S => Some(1 << 2),
+        FEATURE_FUZZY_L_N => Some(1 << 3),
+        FEATURE_FUZZY_F_H => Some(1 << 4),
+        FEATURE_FUZZY_AN_ANG => Some(1 << 5),
+        FEATURE_FUZZY_EN_ENG => Some(1 << 6),
+        FEATURE_FUZZY_IN_ING => Some(1 << 7),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn fuzzy_config() -> heng_engine::FuzzyConfig {
+    let bits = CACHED_FUZZY_BITS.load(Ordering::Relaxed);
+    heng_engine::FuzzyConfig {
+        zh_z: (bits & (1 << 0)) != 0,
+        ch_c: (bits & (1 << 1)) != 0,
+        sh_s: (bits & (1 << 2)) != 0,
+        l_n: (bits & (1 << 3)) != 0,
+        f_h: (bits & (1 << 4)) != 0,
+        an_ang: (bits & (1 << 5)) != 0,
+        en_eng: (bits & (1 << 6)) != 0,
+        in_ing: (bits & (1 << 7)) != 0,
+    }
+}
 
 fn is_feature_key(key: &str) -> bool {
     key.starts_with("heng/")
@@ -77,37 +115,23 @@ fn sync_cached_feature(key: &str, value: bool) {
         CACHED_EMOJI_CANDIDATES.store(value, Ordering::Relaxed);
     } else if key == FEATURE_TYPO_CORRECTION {
         CACHED_TYPO_CORRECTION.store(value, Ordering::Relaxed);
+    } else if let Some(bit) = fuzzy_bit(key) {
+        if value {
+            CACHED_FUZZY_BITS.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            CACHED_FUZZY_BITS.fetch_and(!bit, Ordering::Relaxed);
+        }
     }
 }
 
-/// 功能开关取值（`heng/native_engine` 在启用 librime 时默认关、`heng/typo_correction` 默认关；其余功能位默认开）
+/// 功能开关取值（`heng/typo_correction` 与 `heng/fuzzy_f_h` 默认关；其余功能位默认开）
 pub fn feature_enabled(key: &str) -> bool {
-    #[cfg(not(feature = "librime"))]
-    if key == FEATURE_NATIVE_ENGINE {
-        return true;
-    }
-    let default_val = key != FEATURE_NATIVE_ENGINE && key != FEATURE_TYPO_CORRECTION;
+    let default_val = key != FEATURE_TYPO_CORRECTION && key != FEATURE_FUZZY_F_H;
     PERSISTED_OPTIONS
         .lock_unpoisoned()
         .get(key)
         .copied()
         .unwrap_or(default_val)
-}
-
-/// 运行时热切换原生 Rust 引擎并持久化到 `heng_options.yaml` + `state.json`。
-pub fn set_native_engine(engine: &Engine, on: bool) -> Result<(), EngineError> {
-    let target = if on {
-        crate::engine::EngineBackend::Native
-    } else {
-        crate::engine::EngineBackend::Rime
-    };
-    {
-        let _guard = OP_LOCK.lock_unpoisoned();
-        engine.switch_backend(target)?;
-    }
-    record_option_change(engine, FEATURE_NATIVE_ENGINE, on);
-    write_state(engine);
-    Ok(())
 }
 
 /// 持久化选项存储：新会话创建时应用初值；文件 <user_data_dir>/heng_options.yaml。
@@ -139,6 +163,8 @@ pub fn init_behavior_layer(engine: &Engine) {
                 }
             }
         }
+        // 启动时把持久化模糊音立即同步到引擎
+        engine.set_fuzzy(fuzzy_config());
     }
     // 2. heng.yaml 的传播策略（config 组件只读 staging，Engine::new 已部署 heng.yaml）
     if let Ok(mut config) = engine.config_open("heng") {
@@ -660,11 +686,7 @@ fn run_cmds(eng: &Engine) {
             "option" => {
                 let (Some(name), Some(val)) = (it.next(), it.next()) else { continue };
                 let on = val == "1" || val.eq_ignore_ascii_case("true");
-                if name == FEATURE_NATIVE_ENGINE {
-                    let _ = set_native_engine(eng, on);
-                    continue;
-                }
-                // heng/ 前缀是 core 功能位（英文优先 / 表情候选），只记录不灌 rime
+                // heng/ 前缀是 core 功能位（英文优先 / 表情候选），只记录不灌引擎会话
                 if !is_feature_key(name) {
                     if let Some(id) = SESSIONS.active_handle().and_then(|h| SESSIONS.rime_id(h)) {
                         let _guard = OP_LOCK.lock_unpoisoned();
@@ -674,9 +696,29 @@ fn run_cmds(eng: &Engine) {
                 // 记进 heng_options.yaml：设置页改的选项要和快捷键路径（heng_set_option）
                 // 一样跨重启保留；没有活跃会话时也要记，新会话建起来才会按它初始化。
                 record_option_change(eng, name, on);
+                if fuzzy_bit(name).is_some() {
+                    let _guard = OP_LOCK.lock_unpoisoned();
+                    eng.set_fuzzy(fuzzy_config());
+                }
                 touched_option = true;
             }
-            // 助手改完 weasel.custom.yaml 的配色/粗细 → 让 UI 重读
+            // 自定义短语增删改 → 毫秒级热重载辅助资产（免重编 .hdict）
+            "phrases" => {
+                let _guard = OP_LOCK.lock_unpoisoned();
+                eng.reload_aux();
+            }
+            // 每页候选数改动 → 同步到引擎与候选窗（0 = 恢复自动，引擎用默认 5、横排按宽度铺满）
+            "page_size" => {
+                if let Some(n) = it.next().and_then(|s| s.parse::<usize>().ok()) {
+                    let eng_ps = if n == 0 { 5 } else { n.clamp(3, 9) };
+                    {
+                        let _guard = OP_LOCK.lock_unpoisoned();
+                        eng.set_page_size(eng_ps);
+                    }
+                    crate::ui::ui_theme_reload();
+                }
+            }
+            // 助手改完 weasel.custom.yaml 的配色/粗细/布局 → 让 UI 重读
             "theme" => crate::ui::ui_theme_reload(),
             "service" => match it.next().unwrap_or("") {
                 "redeploy" => {
@@ -819,11 +861,20 @@ fn write_state(eng: &Engine) {
         "simplification": simplification,
         "full_shape": full_shape,
         "ascii_mode": ascii_mode,
-        // 候选行为与核心引擎开关（core 功能位，设置页展示用）
+        // 候选行为开关（core 功能位，设置页展示用）
         "english_priority": feature_enabled(FEATURE_ENGLISH_PRIORITY),
         "emoji_candidates": feature_enabled(FEATURE_EMOJI_CANDIDATES),
         "typo_correction": feature_enabled(FEATURE_TYPO_CORRECTION),
-        "native_engine": eng.backend() == crate::engine::EngineBackend::Native,
+        "fuzzy": {
+            "zh_z": feature_enabled(FEATURE_FUZZY_ZH_Z),
+            "ch_c": feature_enabled(FEATURE_FUZZY_CH_C),
+            "sh_s": feature_enabled(FEATURE_FUZZY_SH_S),
+            "l_n": feature_enabled(FEATURE_FUZZY_L_N),
+            "f_h": feature_enabled(FEATURE_FUZZY_F_H),
+            "an_ang": feature_enabled(FEATURE_FUZZY_AN_ANG),
+            "en_eng": feature_enabled(FEATURE_FUZZY_EN_ENG),
+            "in_ing": feature_enabled(FEATURE_FUZZY_IN_ING),
+        },
         "sync": {
             "configured": sync.configured,
             "enabled": sync.enabled,
