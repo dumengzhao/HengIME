@@ -1,0 +1,135 @@
+name: Server Build (Linux)
+
+# 轻量构建 heng-server 全静态 Linux 二进制（x86_64 + aarch64，musl + bundled SQLite），
+# 产物可直接拷到任意 Linux 发行版运行，无需安装 Rust / SQLite / glibc 匹配。
+#
+# 触发方式：
+# - 推送修改 server/ 或本 workflow 到 main：自动构建并上传 Actions Artifact
+# - 手动触发 workflow_dispatch：随时重新构建
+# - 推送 server-v* 标签（如 server-v0.1.0）：额外自动创建 GitHub Release 附带两个压缩包
+on:
+  push:
+    branches: [main]
+    paths:
+      - "server/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/server.yml"
+    tags:
+      - "server-v*"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: heng-server (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 musl 工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: 安装 Rust 工具链（${{ matrix.target }}）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: 静态编译 heng-server（musl）
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CFLAGS_aarch64_unknown_linux_musl: -mno-outline-atomics
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p heng-server --bin heng-server
+
+      - name: 裁剪符号、验证静态链接与启动冒烟测试
+        run: |
+          BIN="target/${{ matrix.target }}/release/heng-server"
+          strip "$BIN"
+          ls -lh "$BIN"
+          INFO="$(file "$BIN")"
+          echo "$INFO"
+          echo "$INFO" | grep -qi "static" || { echo "错误：产物不是静态链接"; exit 1; }
+
+          # 原生架构直接启动冒烟：验证内嵌 SQLite + Tokio + Axum 路由正常
+          "$BIN" --help
+          rm -rf /tmp/heng-smoke
+          "$BIN" --bind 127.0.0.1:18787 --data /tmp/heng-smoke &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -sf http://127.0.0.1:18787/api/admin/init-status | grep -q '"initialized":false'; then
+              echo "冒烟通过：/api/admin/init-status 正常"
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:18787/api/admin/init-status | grep -q '"initialized":false'
+
+      - name: 打包产物与 SHA256
+        run: |
+          mkdir -p dist
+          PKG="heng-server-linux-${{ matrix.arch }}.tar.gz"
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/$PKG" heng-server
+          (cd dist && sha256sum "$PKG" > "$PKG.sha256")
+          ls -lh dist/
+          cat "dist/$PKG.sha256"
+
+      - name: 上传 Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: heng-server-linux-${{ matrix.arch }}
+          path: dist/
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/server-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: 下载两架构产物
+        uses: actions/download-artifact@v6
+        with:
+          pattern: heng-server-linux-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: 汇总校验文件并发布 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd release-assets
+          cat *.sha256 > SHA256SUMS.txt
+          ls -lh
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS.txt \
+              --title "heng-server $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
