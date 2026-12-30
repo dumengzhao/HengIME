@@ -27,14 +27,18 @@
 #include <fcntl.h>
 #include <gio/gio.h>
 #include <linux/uinput.h>
+#include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <cstdio>
@@ -623,7 +627,7 @@ bool ocrEnsureLoaded() {
     return true;
 }
 
-// 复制纯文本到剪贴板（优先 wl-copy，缺失退回 Gtk X11 常驻助手）
+// 复制纯文本到剪贴板（Wayland 优先 wl-copy，X11/XWayland 依次尝试 xclip / xsel / Gtk X11 助手）
 void copy_text_to_clipboard(const std::string &text) {
     static const char *kScript =
         "import os;os.environ['GDK_BACKEND']='x11';"
@@ -651,13 +655,335 @@ void copy_text_to_clipboard(const std::string &text) {
     ::close(fd);
     std::string cmd =
         "PATH=\"$HOME/.local/bin:$PATH\"; "
-        "if command -v wl-copy >/dev/null 2>&1; then wl-copy --type text/plain < '" +
-        std::string(tmpl) + "'; else python3 -c \"" + std::string(kScript) +
-        "\" '" + std::string(tmpl) + "'; fi; rm -f '" + std::string(tmpl) + "'";
+        "if [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-copy >/dev/null 2>&1; then "
+        "  wl-copy --type text/plain < '" + std::string(tmpl) + "' >/dev/null 2>&1; "
+        "elif [ -n \"$DISPLAY\" ] && command -v xclip >/dev/null 2>&1; then "
+        "  xclip -selection clipboard < '" + std::string(tmpl) + "' >/dev/null 2>&1; "
+        "elif [ -n \"$DISPLAY\" ] && command -v xsel >/dev/null 2>&1; then "
+        "  xsel --clipboard --input < '" + std::string(tmpl) + "' >/dev/null 2>&1; "
+        "else "
+        "  python3 -c \"" + std::string(kScript) + "\" '" + std::string(tmpl) + "' >/dev/null 2>&1; "
+        "fi; rm -f '" + std::string(tmpl) + "'";
     char *const argv[] = {const_cast<char *>("sh"), const_cast<char *>("-c"),
                           const_cast<char *>(cmd.c_str()), nullptr};
     spawn_detached(argv);
 }
+
+// ===== 跨设备端到端加密剪贴板桥接（Linux / Fcitx5）=====
+//
+// - 接收方向（手机/Mac/Web → Linux）：注册 heng_set_clipboard_handler，收到远端
+//   明文后先登记防回环指纹，再调用 copy_text_to_clipboard 写入系统剪贴板。
+// - 发送方向（Linux → 手机/Mac/Web）：仅当 core 已登录且开启剪贴板同步并设置了
+//   本地口令时，后台线程以 1.2s 间隔读取剪贴板（优先 Wayland wl-paste，不可用时
+//   回退 X11/XWayland xclip / xsel / python3-gi Gtk）；跳过密码管理器敏感 MIME
+//   （x-kde-passwordManagerHint）与非纯文本，变更后经 heng_clipboard_push 加密上传。
+namespace {
+
+constexpr size_t kClipMaxBytes = 256 * 1024;
+constexpr int kClipCmdTimeoutMs = 1500;
+
+bool run_cmd_capture(const std::string &sh_cmd, size_t max_bytes, std::string &out) {
+    out.clear();
+    int fds[2];
+    if (::pipe(fds) != 0) {
+        return false;
+    }
+    int devnull = ::open("/dev/null", O_WRONLY);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, fds[0]);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions, fds[1]);
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&actions, devnull, STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, devnull);
+    }
+
+    char *const argv[] = {const_cast<char *>("sh"), const_cast<char *>("-c"),
+                          const_cast<char *>(sh_cmd.c_str()), nullptr};
+    pid_t pid = -1;
+    int rc = posix_spawnp(&pid, "sh", &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(fds[1]);
+    if (devnull >= 0) {
+        ::close(devnull);
+    }
+    if (rc != 0 || pid <= 0) {
+        ::close(fds[0]);
+        return false;
+    }
+
+    // 非阻塞读 + 总超时保护：防止卡死的 X11/Wayland 剪贴板持有者拖死监控线程
+    int flags = ::fcntl(fds[0], F_GETFL, 0);
+    if (flags >= 0) {
+        ::fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
+    }
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(kClipCmdTimeoutMs);
+    bool timed_out = false;
+    bool overflow = false;
+    char buf[4096];
+    for (;;) {
+        auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp >= deadline) {
+            timed_out = true;
+            break;
+        }
+        int remain_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now_tp)
+                .count());
+        struct pollfd pfd {};
+        pfd.fd = fds[0];
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, std::max(1, remain_ms));
+        if (pr == 0) {
+            timed_out = true;
+            break;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        ssize_t n = ::read(fds[0], buf, sizeof buf);
+        if (n > 0) {
+            if (out.size() + static_cast<size_t>(n) > max_bytes) {
+                overflow = true;
+                break;
+            }
+            out.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
+    }
+    ::close(fds[0]);
+
+    if (timed_out || overflow) {
+        ::kill(pid, SIGKILL);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (timed_out || overflow) {
+        out.clear();
+        return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool contains_icase(const std::string &haystack, const char *needle) {
+    size_t nlen = std::strlen(needle);
+    if (nlen == 0 || haystack.size() < nlen) {
+        return false;
+    }
+    for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_secret_mime(const std::string &types) {
+    return contains_icase(types, "x-kde-passwordManagerHint") ||
+           contains_icase(types, "password");
+}
+
+bool has_text_mime(const std::string &types) {
+    return contains_icase(types, "text/plain") ||
+           contains_icase(types, "UTF8_STRING") ||
+           contains_icase(types, "STRING");
+}
+
+enum class ClipReadStatus {
+    Ok,
+    SkipSensitiveOrNonText,
+    Unavailable,
+};
+
+ClipReadStatus read_local_clipboard(std::string &text_out) {
+    text_out.clear();
+    const char *wl = std::getenv("WAYLAND_DISPLAY");
+    const char *x11 = std::getenv("DISPLAY");
+
+    // 1. Wayland 原生路径（KDE / Sway / Hyprland / 支持 data-control 的合成器）
+    if (wl && wl[0] != '\0') {
+        std::string types;
+        if (run_cmd_capture(
+                "PATH=\"$HOME/.local/bin:$PATH\"; command -v wl-paste >/dev/null 2>&1 "
+                "&& wl-paste --list-types",
+                16 * 1024, types)) {
+            if (has_secret_mime(types) || !has_text_mime(types)) {
+                return ClipReadStatus::SkipSensitiveOrNonText;
+            }
+            if (run_cmd_capture(
+                    "PATH=\"$HOME/.local/bin:$PATH\"; wl-paste --no-newline --type text/plain",
+                    kClipMaxBytes, text_out)) {
+                return ClipReadStatus::Ok;
+            }
+        }
+    }
+
+    // 2. X11 / XWayland 路径（xclip → xsel → python3 Gtk3 回退）
+    if (x11 && x11[0] != '\0') {
+        std::string targets;
+        if (run_cmd_capture(
+                "command -v xclip >/dev/null 2>&1 && xclip -o -selection clipboard -t TARGETS",
+                16 * 1024, targets)) {
+            if (has_secret_mime(targets) || !has_text_mime(targets)) {
+                return ClipReadStatus::SkipSensitiveOrNonText;
+            }
+            if (run_cmd_capture(
+                    "xclip -o -selection clipboard -t UTF8_STRING "
+                    "|| xclip -o -selection clipboard -t text/plain",
+                    kClipMaxBytes, text_out)) {
+                return ClipReadStatus::Ok;
+            }
+        }
+        if (run_cmd_capture(
+                "command -v xsel >/dev/null 2>&1 && xsel -ob",
+                kClipMaxBytes, text_out)) {
+            return ClipReadStatus::Ok;
+        }
+        static const char *kGtkRead =
+            "python3 -c \""
+            "import os,sys;os.environ['GDK_BACKEND']='x11';"
+            "import gi;gi.require_version('Gtk','3.0');"
+            "from gi.repository import Gtk,Gdk;"
+            "Gtk.init([]);"
+            "c=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD);"
+            "ok,tgs=c.wait_for_targets();"
+            "names=[a.name() for a in tgs] if ok else [];"
+            "low='\\n'.join(names).lower();"
+            "sys.exit(2) if ('password' in low) else None;"
+            "t=c.wait_for_text();"
+            "sys.exit(1) if t is None else sys.stdout.write(t)\"";
+        if (run_cmd_capture(kGtkRead, kClipMaxBytes, text_out)) {
+            return ClipReadStatus::Ok;
+        }
+    }
+
+    return ClipReadStatus::Unavailable;
+}
+
+bool is_core_clipboard_active() {
+    char *json = nullptr;
+    if (heng_clipboard_config(&json) != HENG_TRUE || !json) {
+        return false;
+    }
+    std::string s(json);
+    heng_free_string(json);
+    return s.find("\"enabled\":true") != std::string::npos &&
+           s.find("\"has_passphrase\":true") != std::string::npos &&
+           s.find("\"sync_ready\":true") != std::string::npos;
+}
+
+class LinuxClipboardBridge {
+public:
+    void start() {
+        stop_ = false;
+        heng_set_clipboard_handler(&LinuxClipboardBridge::onRemote, this);
+        worker_ = std::thread([this] { monitorLoop(); });
+    }
+
+    void stop() {
+        heng_set_clipboard_handler(nullptr, nullptr);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+private:
+    static void onRemote(void *ctx, const char *text, const char *dev, const char *plat) {
+        if (!ctx || !text || text[0] == '\0') {
+            return;
+        }
+        auto *self = static_cast<LinuxClipboardBridge *>(ctx);
+        std::string payload(text);
+        {
+            std::lock_guard<std::mutex> lk(self->mu_);
+            // 先记防回环基准再写入系统剪贴板，避免后台线程刚读出来又反推上云
+            self->last_remote_ = payload;
+            self->last_seen_ = payload;
+            self->has_baseline_ = true;
+        }
+        std::fprintf(stderr, "[heng] 剪贴板同步：收到来自 %s (%s) 的文本 (%zu 字节)\n",
+                     dev ? dev : "远端设备", plat ? plat : "", payload.size());
+        copy_text_to_clipboard(payload);
+    }
+
+    void monitorLoop() {
+        for (;;) {
+            bool active = is_core_clipboard_active();
+            if (!active) {
+                std::unique_lock<std::mutex> lk(mu_);
+                has_baseline_ = false;
+                if (cv_.wait_for(lk, std::chrono::milliseconds(2500),
+                                 [this] { return stop_; })) {
+                    return;
+                }
+                continue;
+            }
+
+            std::string current;
+            auto st = read_local_clipboard(current);
+            int sleep_ms = 1200;
+            if (st == ClipReadStatus::Ok && !current.empty()) {
+                bool should_push = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (!has_baseline_) {
+                        // 刚启动或刚开启开关时只建立基线，不把旧剪贴板偷偷推上云
+                        last_seen_ = current;
+                        has_baseline_ = true;
+                    } else if (current != last_seen_) {
+                        last_seen_ = current;
+                        if (current != last_remote_) {
+                            last_remote_.clear();
+                            should_push = true;
+                        }
+                    }
+                }
+                if (should_push) {
+                    heng_clipboard_push(current.c_str());
+                }
+            } else if (st == ClipReadStatus::Unavailable) {
+                sleep_ms = 2500;
+            }
+
+            std::unique_lock<std::mutex> lk(mu_);
+            if (cv_.wait_for(lk, std::chrono::milliseconds(sleep_ms),
+                             [this] { return stop_; })) {
+                return;
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    bool has_baseline_ = false;
+    std::string last_seen_;
+    std::string last_remote_;
+    std::thread worker_;
+};
+
+} // namespace
 
 // 图片复制：核心把原图下载到本地缓存后，把路径交过来。
 // wl-copy 按 MIME 保留 GIF 动图；没有 wl-copy 时退回 GTK 剪贴板（静态首帧）。
@@ -1086,6 +1412,7 @@ private:
     MenuItemAction screenshotAction_;
     MenuItemAction aboutAction_;
     MenuItemAction updateAction_;
+    LinuxClipboardBridge clipboardBridge_;
 };
 
 HengEngine::HengEngine(Instance *instance)
@@ -1137,6 +1464,7 @@ HengEngine::HengEngine(Instance *instance)
     // 截图取字：core 请求识别 → 这边 dlopen libheng_ocr.so；识别完回填结果
     heng_set_ocr_handler(on_ocr_request, nullptr);
     heng_set_text_handler(on_text_action, nullptr);
+    clipboardBridge_.start();
     heng_set_key_handler(
         [](void *ctx, heng_session_t session, int keysym, int mask) {
             static_cast<HengEngine *>(ctx)->handleSoftKey(session, keysym, mask);
@@ -1171,6 +1499,7 @@ HengEngine::HengEngine(Instance *instance)
 }
 
 HengEngine::~HengEngine() {
+    clipboardBridge_.stop();
     heng_ui_hide();
     for (auto &[id, session] : sessions_) {
         heng_end_session(session);
