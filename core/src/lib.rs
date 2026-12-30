@@ -25,6 +25,7 @@
 
 pub mod capi;
 pub mod clip_crypto;
+pub mod clip_win;
 /// 细胞词库与词库包（实现见 heng-dict；这里转出以保持 core::dict_* 的调用路径）
 pub use heng_dict::dict_import;
 pub use heng_dict::dict_pack;

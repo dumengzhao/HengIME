@@ -244,6 +244,8 @@ pub extern "C" fn heng_create(
 pub extern "C" fn heng_destroy() {
     ffi_guard!((), {
         clear_err();
+        #[cfg(all(target_os = "windows", not(test)))]
+        crate::clip_win::shutdown();
         if let Ok(engine) = engine_with(default_config()) {
             // ids() 快照后再逐个移除，避免遍历中修改自身；gapped ID 也不会漏
             for id in SESSIONS.ids() {

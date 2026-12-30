@@ -526,6 +526,8 @@ pub fn init(user_dir: &Path) {
     if ready && enabled {
         start_timer(shared);
     }
+    #[cfg(all(target_os = "windows", not(test)))]
+    crate::clip_win::ensure_started();
     maybe_start_clip_poller(shared);
     // 上次因活动会话留下的未合并快照：启动即补
     if shared.pending_path().exists() {
@@ -1202,6 +1204,28 @@ pub fn set_clipboard_handler(cb: Option<ClipboardHandler>, ctx: *mut core::ffi::
         maybe_start_clip_poller(s);
         wake_clip_poller(s);
     }
+}
+
+/// 仅在宿主尚未注册自定义回调时设置默认回调（供 Windows 内置剪贴板桥接使用）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn set_default_clipboard_handler(cb: ClipboardHandler, ctx: *mut core::ffi::c_void) {
+    let mut g = CLIPBOARD_HANDLER.lock_unpoisoned();
+    if g.is_none() {
+        *g = Some((cb, ctx as usize));
+    }
+    drop(g);
+    if let Some(s) = shared() {
+        maybe_start_clip_poller(s);
+        wake_clip_poller(s);
+    }
+}
+
+/// 剪贴板同步当前是否处于有效激活态（已登录 + 开关打开 + 已设本地口令）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn is_clipboard_sync_active() -> bool {
+    let Some(s) = shared() else { return false };
+    let cfg = s.config.lock_unpoisoned();
+    cfg.is_ready() && cfg.clipboard_enabled && !cfg.clipboard_passphrase.is_empty()
 }
 
 fn has_clipboard_handler() -> bool {
