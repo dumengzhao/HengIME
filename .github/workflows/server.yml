@@ -27,8 +27,22 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Generate Build Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: 生成统一时间戳版本号（UTC+8，YYYYMMDDHHMMSS）
+        id: ver
+        run: |
+          VER="$(TZ=Asia/Shanghai date +%Y%m%d%H%M%S)"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "本次构建版本号: $VER"
+
   build:
     name: heng-server (${{ matrix.arch }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -91,7 +105,8 @@ jobs:
       - name: 打包产物与 SHA256
         run: |
           mkdir -p dist
-          PKG="heng-server-linux-${{ matrix.arch }}.tar.gz"
+          VER="${{ needs.prepare.outputs.version }}"
+          PKG="heng-server-linux-${{ matrix.arch }}-${VER}.tar.gz"
           tar -C "target/${{ matrix.target }}/release" -czf "dist/$PKG" heng-server
           (cd dist && sha256sum "$PKG" > "$PKG.sha256")
           ls -lh dist/
@@ -100,7 +115,7 @@ jobs:
       - name: 上传 Artifact
         uses: actions/upload-artifact@v6
         with:
-          name: heng-server-linux-${{ matrix.arch }}
+          name: heng-server-linux-${{ matrix.arch }}-${{ needs.prepare.outputs.version }}
           path: dist/
           retention-days: 30
 
