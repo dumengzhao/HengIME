@@ -110,6 +110,32 @@ function el(tag, cls, text) {
   return n;
 }
 
+function copyText(text, okMsg) {
+  if (!text) return;
+  const fallback = () => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      setToast(okMsg || "已复制", false);
+    } catch {
+      setToast("复制失败，请手动选中复制", true);
+    }
+    ta.remove();
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text)
+      .then(() => setToast(okMsg || "已复制", false))
+      .catch(fallback);
+  } else {
+    fallback();
+  }
+}
+
 function row(title, sub, opts) {
   opts = opts || {};
   const r = el("div", "row" + (opts.click ? " click" : ""));
@@ -691,6 +717,17 @@ function pageProfile() {
   card.appendChild(btn);
   rows.appendChild(card);
 
+  // 本机设备 ID（基于硬件稳定派生，未登录同样展示，支持一键复制核对）
+  const deviceId = s.installation_id || S.deviceId || "";
+  if (deviceId) {
+    const wrap = el("div", "dev-id-wrap");
+    wrap.appendChild(el("code", "dev-id-code", deviceId));
+    const cp = el("button", "dev-id-copy", "复制");
+    cp.onclick = () => copyText(deviceId, "已复制设备 ID");
+    wrap.appendChild(cp);
+    rows.appendChild(row("本机设备 ID", "", { extra: wrap }));
+  }
+
   // 同步状态
   // 未知状态原样透出（与 core 一致）：写错值要看得见，而不是一律显示「未配置」
   rows.appendChild(row("同步状态", SYNC_LABEL[s.state] || s.state || "未配置", {}));
@@ -912,12 +949,16 @@ function pageAbout() {
   head("关于");
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
-  const kv = el("div", "kv");
-  kv.innerHTML = [
+  const s = (S.runtime && S.runtime.sync) || {};
+  const deviceId = s.installation_id || S.deviceId || "";
+  const lines = [
     "衡输入法 · HengIME",
     "设置助手版本：" + S.version,
     "用户目录：" + S.user,
-  ].map((s) => "<div>" + s + "</div>").join("");
+  ];
+  if (deviceId) lines.push("本机设备 ID：" + deviceId);
+  const kv = el("div", "kv");
+  for (const line of lines) kv.appendChild(el("div", "", line));
   rows.appendChild(kv);
   actions([]);
 }

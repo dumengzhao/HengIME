@@ -1,9 +1,12 @@
 package im.heng.ime
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -46,6 +49,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusSelectBadge: TextView
     private lateinit var schemaValueView: TextView
     private lateinit var engineInfoView: TextView
+    private lateinit var deviceIdView: TextView
     private lateinit var syncStatusView: TextView
     private lateinit var serverInput: EditText
     private lateinit var userInput: EditText
@@ -281,6 +285,49 @@ class MainActivity : AppCompatActivity() {
 
         // Card 4: Cloud Sync & E2EE Clipboard Sync
         val syncCard = makeCard("云同步（词库 & 剪贴板）")
+        val devIdRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(color(R.color.brand_surface))
+                cornerRadius = dp(8).toFloat()
+            }
+        }
+        devIdRow.addView(TextView(this).apply {
+            text = "本机设备 ID"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            typeface = HengFonts.medium()
+            setTextColor(color(R.color.brand_text_secondary))
+        })
+        deviceIdView = TextView(this).apply {
+            text = "—"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            typeface = Typeface.MONOSPACE
+            setTextColor(color(R.color.brand_text_primary))
+            gravity = Gravity.END
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        devIdRow.addView(deviceIdView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        devIdRow.addView(TextView(this).apply {
+            text = "复制"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            typeface = HengFonts.medium()
+            setTextColor(color(R.color.brand_primary))
+        })
+        devIdRow.setOnClickListener {
+            val id = deviceIdView.text?.toString().orEmpty()
+            if (id.isNotEmpty() && id != "—") {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("device_id", id))
+                Toast.makeText(this, "已复制设备 ID", Toast.LENGTH_SHORT).show()
+            }
+        }
+        syncCard.addView(devIdRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
         serverInput = makeField("中继服务器地址（如 http://192.168.1.10:8787）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         userInput = makeField("用户名", InputType.TYPE_CLASS_TEXT)
         passInput = makeField("密码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
@@ -426,12 +473,10 @@ class MainActivity : AppCompatActivity() {
             userInput.setText(cfg.username)
         }
         val st = HengEngine.syncStatus()
+        deviceIdView.text = st.installationId.ifEmpty { "—" }
         syncStatusView.text = buildString {
             append("同步状态：")
             append(if (!st.configured) "未配置" else if (st.enabled) st.state else "已停用")
-            if (st.installationId.isNotEmpty()) {
-                append(" · 设备 ").append(st.installationId)
-            }
             if (st.lastError.isNotEmpty()) {
                 append("\n最近错误：").append(st.lastError)
             }

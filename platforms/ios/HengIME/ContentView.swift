@@ -20,6 +20,8 @@ struct ContentView: View {
     @State private var syncServer = ""
     @State private var syncUser = ""
     @State private var syncPassword = ""
+    @State private var installationId = ""
+    @State private var copiedDeviceId = false
     @State private var syncMessage = "未配置"
     @State private var syncBusy = false
 
@@ -119,6 +121,23 @@ struct ContentView: View {
                 }
 
                 Section(header: Text("云词库同步")) {
+                    if !installationId.isEmpty {
+                        HStack {
+                            Text("本机设备 ID")
+                            Spacer()
+                            Text(installationId)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundColor(.secondary)
+                            Button(copiedDeviceId ? "已复制" : "复制") {
+                                UIPasteboard.general.string = installationId
+                                copiedDeviceId = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                    copiedDeviceId = false
+                                }
+                            }
+                            .font(.caption)
+                        }
+                    }
                     TextField("中继服务器地址（如 http://192.168.1.10:8787）", text: $syncServer)
                         .keyboardType(.URL)
                         .autocapitalization(.none)
@@ -183,12 +202,13 @@ struct ContentView: View {
         if syncServer.isEmpty { syncServer = cfg.serverUrl }
         if syncUser.isEmpty { syncUser = cfg.username }
         let st = HengBridge.shared.syncStatus()
+        installationId = st.installationId
         if !st.configured {
             syncMessage = "未配置"
         } else if !st.lastError.isEmpty {
             syncMessage = "\(st.state)（错误：\(st.lastError)）"
         } else {
-            syncMessage = "\(st.enabled ? st.state : "已停用") · \(st.installationId)"
+            syncMessage = st.enabled ? st.state : "已停用"
         }
     }
 

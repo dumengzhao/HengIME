@@ -458,6 +458,7 @@ fn state_json(user: &Path, shared: Option<&Path>, cfg: &Config) -> Value {
     json!({
         "openMode": read_open_mode(user),
         "runtime": runtime,
+        "deviceId": crate::profile::installation_id(user).unwrap_or_default(),
         "version": env!("CARGO_PKG_VERSION"),
         "user": user.display().to_string(),
         "packs": packs,

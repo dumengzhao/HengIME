@@ -78,7 +78,7 @@ fn valid_installation_id(id: &str) -> bool {
 }
 
 /// `installation.yaml` 里的 `installation_id`（core 维护）。
-fn installation_id(user: &Path) -> Option<String> {
+pub fn installation_id(user: &Path) -> Option<String> {
     let text = std::fs::read_to_string(user.join("installation.yaml")).ok()?;
     let v: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
     let id = v
