@@ -741,6 +741,9 @@ final class SquirrelInputController: IMKInputController {
     let color = NSMenuItem(title: NSLocalizedString("Color", comment: "Menu item"),
                            action: #selector(toggleColor), keyEquivalent: "")
     color.target = self
+    let clipboard = NSMenuItem(title: NSLocalizedString("Clipboard", comment: "Menu item"),
+                               action: #selector(toggleClipboard), keyEquivalent: "")
+    clipboard.target = self
     let tradItem = NSMenuItem(title: NSLocalizedString("Switch to Traditional", comment: "Menu item"),
                               action: #selector(toggleTraditional), keyEquivalent: "")
     tradItem.target = self
@@ -772,6 +775,7 @@ final class SquirrelInputController: IMKInputController {
     menu.addItem(handwriting)
     menu.addItem(.separator())
     menu.addItem(color)
+    menu.addItem(clipboard)
     menu.addItem(.separator())
     menu.addItem(tradItem)
     menu.addItem(.separator())
@@ -889,6 +893,11 @@ final class SquirrelInputController: IMKInputController {
   /// 颜色面板（外壳自绘，不走 core）
   @objc func toggleColor() {
     ColorPanel.shared.toggle()
+  }
+
+  /// 云剪贴板历史面板（外壳自绘，不走 core；亦可 Ctrl+Shift+V 随时呼出）
+  @objc func toggleClipboard() {
+    ClipboardPanel.shared.toggle()
   }
 
   @objc func toggleHandwriting() {

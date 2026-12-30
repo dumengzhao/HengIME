@@ -127,10 +127,6 @@ data_files=(
     $(for file in data/plum/*; do basename "$file"; done)
 )
 
-lib_files=(
-    $(for file in lib/rime-plugins/*; do basename "$file"; done)
-)
-
 for file in "${data_files[@]}"
 do
     if grep -Fq " ${file} " "${project_file}"
@@ -140,15 +136,4 @@ do
     fi
     echo "adding ${file} to ${project_file}"
     add_file "${file}"
-done
-
-for lib in "${lib_files[@]}"
-do
-    if grep -Fq " ${lib} " "${project_file}"
-    then
-        echo "found ${lib}"
-        continue
-    fi
-    echo "adding ${lib} to ${project_file}"
-    add_lib "${lib}"
 done

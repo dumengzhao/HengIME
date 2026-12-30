@@ -23,7 +23,7 @@ OPENCC_DATA = data/opencc/TSCharacters.ocd2 \
 	data/opencc/t2s.json
 SPARKLE_FRAMEWORK = Frameworks/Sparkle.framework
 PACKAGE = package/Squirrel.pkg
-DEPS_CHECK = $(RIME_LIBRARY) $(PLUM_DATA) $(OPENCC_DATA) $(SPARKLE_FRAMEWORK)
+DEPS_CHECK = $(PLUM_DATA) $(OPENCC_DATA)
 
 OPENCC_DATA_OUTPUT = librime/share/opencc/*.*
 PLUM_DATA_OUTPUT = plum/output/*.*
@@ -84,7 +84,7 @@ copy-opencc-data:
 	cp $(OPENCC_DATA_OUTPUT) data/opencc/
 	cp $(PLUM_OPENCC_OUTPUT) data/opencc/ > /dev/null 2>&1 || true
 
-deps: librime data
+deps: data
 
 ifdef ARCHS
 BUILD_SETTINGS += ARCHS="$(ARCHS)"

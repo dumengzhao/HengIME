@@ -257,6 +257,106 @@ function pageLook() {
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
   const a = S.appearance;
+  const pick = (obj, camel, snake, def) =>
+    (obj[camel] != null ? obj[camel] : (obj[snake] != null ? obj[snake] : def));
+
+  // 1. 内置主题预设
+  const presets = a.presets || [];
+  if (presets.length) {
+    const sbar = el("div", "section-bar");
+    sbar.style.marginTop = "0";
+    sbar.appendChild(el("span", "", "内置主题预设"));
+    rows.appendChild(sbar);
+
+    const grid = el("div", "theme-grid");
+    for (const p of presets) {
+      const same = Array.isArray(p.colors) && p.colors.length === 4 &&
+        p.colors.every((c, idx) => (a.colors[idx] || "").toLowerCase() === c.toLowerCase());
+      const card = el("div", "theme-card" + (same ? " active" : ""));
+      const prev = el("div", "theme-preview");
+      prev.style.background = p.colors[0];
+      const hi = el("span", "hi", "衡");
+      hi.style.background = p.colors[1];
+      hi.style.color = p.colors[2];
+      const tx = el("span", "", "字");
+      tx.style.color = p.colors[3];
+      prev.appendChild(hi);
+      prev.appendChild(tx);
+      card.appendChild(prev);
+      card.appendChild(el("span", "theme-name", p.name));
+      card.onclick = async () => {
+        const r = await ipc("appearance.preset", { id: p.id });
+        if (!r.ok) return setToast("切换主题失败：" + r.error, true);
+        setToast("已应用主题「" + p.name + "」", false);
+        load({ quiet: true });
+      };
+      grid.appendChild(card);
+    }
+    rows.appendChild(grid);
+  }
+
+  // 2. 跟随系统深浅色
+  const followSys = !!pick(a, "followSystem", "follow_system", false);
+  rows.appendChild(row("跟随系统深浅色",
+    followSys ? "随系统浅色/深色自动切换底色与字色（保留强调色）" : "固定使用下方自定义配色", {
+    pill: followSys,
+    onPill: async () => {
+      const r = await ipc("appearance.followSystem", { on: !followSys });
+      if (!r.ok) return setToast("保存失败：" + r.error, true);
+      setToast(!followSys ? "已开启跟随系统深浅色" : "已关闭跟随系统深浅色", false);
+      load({ quiet: true });
+    },
+  }));
+
+  // 3. 候选窗排布（默认横排最优兼容，竖排按需切换）
+  const horizontal = pick(a, "horizontal", "horizontal", true) !== false;
+  rows.appendChild(row("候选窗横排显示",
+    horizontal ? "当前：横排候选条（默认推荐）" : "当前：竖排候选列表", {
+    pill: horizontal,
+    onPill: async () => {
+      const r = await ipc("appearance.horizontal", { on: !horizontal });
+      if (!r.ok) return setToast("保存失败：" + r.error, true);
+      setToast(!horizontal ? "已切换为横排候选窗" : "已切换为竖排候选窗", false);
+      load({ quiet: true });
+    },
+  }));
+
+  // 4. 每页候选数（0 = 自动铺满 / 3–9 = 固定条数）
+  const rawPageSize = Number(pick(a, "pageSize", "page_size", 0));
+  const psBox = sliderBlock({
+    title: "每页候选数",
+    min: 3, max: 9, step: 1, value: rawPageSize >= 3 ? rawPageSize : 5,
+    format: (v) => v + " 个",
+    labels: [
+      { at: 0, text: "3" },
+      { at: 2 / 6, text: "5" },
+      { at: 1, text: "9" },
+    ],
+    onChange: async (v) => {
+      const r = await ipc("appearance.pageSize", { n: v });
+      if (!r.ok) return setToast("保存失败：" + r.error, true);
+      setToast("每页候选数已设为 " + v + " 个", false);
+      load({ quiet: true });
+    },
+  });
+  if (rawPageSize <= 0) {
+    const valSpan = psBox.querySelector(".val");
+    if (valSpan) valSpan.textContent = "自动（横排铺满）";
+  } else {
+    const headEl = psBox.querySelector(".shead");
+    if (headEl) {
+      const autoBtn = el("button", "mini-btn", "恢复自动");
+      autoBtn.style.marginLeft = "8px";
+      autoBtn.onclick = async () => {
+        const r = await ipc("appearance.pageSize", { n: 0 });
+        if (!r.ok) return setToast("保存失败：" + r.error, true);
+        setToast("已恢复自动（横排按宽度铺满）", false);
+        load({ quiet: true });
+      };
+      headEl.appendChild(autoBtn);
+    }
+  }
+  rows.appendChild(psBox);
 
   rows.appendChild(row("内嵌编码（inline preedit）", a.inline ? "候选直接显示在输入框内" : "候选在浮窗显示", {
     pill: a.inline,
@@ -306,9 +406,6 @@ function pageLook() {
       },
     }));
   };
-  // 容错：兼容 snake_case 字段（历史上踩过序列化命名不一致）
-  const pick = (obj, camel, snake, def) =>
-    (obj[camel] != null ? obj[camel] : (obj[snake] != null ? obj[snake] : def));
   weightRow("默认文字粗细", "text", pick(a, "weightText", "weight_text", 400));
   weightRow("选中文字粗细", "hilite", pick(a, "weightHilite", "weight_hilite", 600));
 
@@ -382,18 +479,18 @@ function pagePunct() {
 }
 
 function pageCand() {
-  head("候选 · 英文与表情的显示策略，改完立即生效");
+  head("候选 · 显示策略与模糊音，改完立即生效");
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
   // [显示名, state.json 里的键, 默认值, 开启时的说明, 关闭时的说明]
   const defs = [
     ["英文词优先", "english_priority", true,
-      "整串是英文单词时排到第一个候选", "按 rime 原始顺序（英文可能在后几页）"],
+      "整串是英文单词时排到第一个候选", "按原始拼音词序（英文可能在后几页）"],
     ["表情候选", "emoji_candidates", true,
       "命中的候选词后面跟一个对应表情", "不插入表情候选"],
     ["快打拼写纠错", "typo_correction", false,
-      "原生引擎自动纠正相邻字母误敲（如 wozneme → 我怎么）",
-      "仅保留雾凇内置纠错（如 qui→qiu、hoa→hao）"],
+      "自动纠正相邻字母误敲（如 wozneme → 我怎么）",
+      "仅保留常规纠错（如 qui→qiu、hoa→hao）"],
   ];
   for (const [name, key, defOn, onText, offText] of defs) {
     const on = runtimeOn(key, defOn);
@@ -402,20 +499,100 @@ function pageCand() {
       onPill: async () => {
         const r = await ipc("feature.set", { key, on: !on });
         if (!r.ok) return setToast("切换失败：" + r.error, true);
-        // 先本地翻一下，避免等轮询时胶囊闪回旧值。
-        // 不动 lastRuntime：1 秒内轮询读到新值时会以它为准（读到还没落盘也不闪回）。
         if (!S.runtime) S.runtime = {};
         S.runtime[key] = !on;
         render();
         setToast(name + (on ? "已关闭" : "已开启"), false);
-        // 输入法进程若没在跑，命令会一直没人消费；1.5 秒后重新读一次真实状态，
-        // 避免胶囊一直停在没生效的位置
         setTimeout(() => load({ quiet: true }), 1500);
       },
     }));
   }
+
+  // ---- 模糊音配置（8 组即时生效） ----
+  const FUZZY_ITEMS = [
+    ["zh_z", "z ↔ zh", "平翘舌", true],
+    ["ch_c", "c ↔ ch", "平翘舌", true],
+    ["sh_s", "s ↔ sh", "平翘舌", true],
+    ["l_n", "l ↔ n", "鼻边音", true],
+    ["f_h", "f ↔ h", "唇齿/舌根", false],
+    ["an_ang", "an ↔ ang", "前后鼻音", true],
+    ["en_eng", "en ↔ eng", "前后鼻音", true],
+    ["in_ing", "in ↔ ing", "前后鼻音", true],
+  ];
+  const fuzzyState = (key, defOn) => {
+    if (S.runtime && S.runtime.fuzzy && typeof S.runtime.fuzzy[key] === "boolean") {
+      return S.runtime.fuzzy[key];
+    }
+    if (S.fuzzy && typeof S.fuzzy[key] === "boolean") return S.fuzzy[key];
+    return defOn;
+  };
+  const applyFuzzyAll = async (map, msg) => {
+    const r = await ipc("fuzzy.set", { all: map });
+    if (!r.ok) return setToast("保存失败：" + r.error, true);
+    if (!S.runtime) S.runtime = {};
+    S.runtime.fuzzy = Object.assign({}, S.runtime.fuzzy || {}, map);
+    S.fuzzy = Object.assign({}, S.fuzzy || {}, map);
+    render();
+    setToast(msg, false);
+    setTimeout(() => load({ quiet: true }), 1200);
+  };
+
+  const sbar = el("div", "section-bar");
+  sbar.appendChild(el("span", "", "模糊音（即时生效，无需重新部署）"));
+  const mbtns = el("div", "mini-btns");
+  const btnAllOn = el("button", "mini-btn", "全开");
+  btnAllOn.onclick = () => {
+    const m = {};
+    FUZZY_ITEMS.forEach(([k]) => { m[k] = true; });
+    applyFuzzyAll(m, "已开启全部模糊音");
+  };
+  const btnAllOff = el("button", "mini-btn", "全关");
+  btnAllOff.onclick = () => {
+    const m = {};
+    FUZZY_ITEMS.forEach(([k]) => { m[k] = false; });
+    applyFuzzyAll(m, "已关闭全部模糊音");
+  };
+  const btnDef = el("button", "mini-btn", "恢复默认");
+  btnDef.onclick = () => {
+    const m = {};
+    FUZZY_ITEMS.forEach(([k, , , d]) => { m[k] = d; });
+    applyFuzzyAll(m, "已恢复默认模糊音");
+  };
+  mbtns.appendChild(btnAllOn);
+  mbtns.appendChild(btnAllOff);
+  mbtns.appendChild(btnDef);
+  sbar.appendChild(mbtns);
+  rows.appendChild(sbar);
+
+  const fgrid = el("div", "fuzzy-grid");
+  for (const [key, pair, desc, defOn] of FUZZY_ITEMS) {
+    const on = fuzzyState(key, defOn);
+    const item = el("div", "fuzzy-item");
+    const left = el("div");
+    left.appendChild(el("span", "fuzzy-pair", pair));
+    left.appendChild(el("span", "fuzzy-sub", desc));
+    const pill = el("div", "pill" + (on ? " on" : ""), on ? "已开启" : "已关闭");
+    item.appendChild(left);
+    item.appendChild(pill);
+    item.onclick = async () => {
+      const next = !on;
+      const r = await ipc("fuzzy.set", { key, on: next });
+      if (!r.ok) return setToast("保存失败：" + r.error, true);
+      if (!S.runtime) S.runtime = {};
+      if (!S.runtime.fuzzy) S.runtime.fuzzy = {};
+      S.runtime.fuzzy[key] = next;
+      if (!S.fuzzy) S.fuzzy = {};
+      S.fuzzy[key] = next;
+      render();
+      setToast("模糊音 " + pair + (next ? " 已开启" : " 已关闭"), false);
+      setTimeout(() => load({ quiet: true }), 1200);
+    };
+    fgrid.appendChild(item);
+  }
+  rows.appendChild(fgrid);
+
   rows.appendChild(el("div", "hint",
-    "只影响候选的显示顺序，不改词库、不需要重新部署；下一个按键起按新规则显示。"));
+    "以上选项与模糊音全部即时生效，并随账号自动备份同步。"));
   actions([]);
 }
 
@@ -426,11 +603,50 @@ function runtimeOn(key, fallback) {
   return !!fallback;
 }
 
+let dictTab = "packs"; // "packs" | "phrases"
+let phraseListCache = null;
+let phraseQuery = "";
+let phraseEditing = null; // null | { id: number|null, code, text, weight }
+
+async function loadPhrases() {
+  const r = await ipc("phrase.list", {});
+  if (r.ok && r.data && Array.isArray(r.data.phrases)) {
+    phraseListCache = r.data.phrases;
+    if (pageId === "dict" && dictTab === "phrases") pageDict();
+  }
+}
+
 function pageDict() {
   const enabled = S.packs.filter((p) => p.enabled).length;
-  head("词库 · " + enabled + " 个行业词库，点击胶囊启用/停用");
+  const pCount = phraseListCache != null
+    ? phraseListCache.length
+    : (S.phrase ? S.phrase.entries : 0);
+  head(dictTab === "packs"
+    ? "词库 · " + enabled + " 个行业词库，点击胶囊启用/停用"
+    : "自定义短语 · 共 " + pCount + " 条（custom_phrase.txt，增删改毫秒级生效）");
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
+
+  // 分段切换：行业词库 | 自定义短语
+  const tabs = el("div", "seg-tabs");
+  const tPacks = el("div", "seg-tab" + (dictTab === "packs" ? " active" : ""),
+    "行业词库 (" + S.packs.length + ")");
+  tPacks.onclick = () => { dictTab = "packs"; phraseEditing = null; pageDict(); };
+  const tPhrases = el("div", "seg-tab" + (dictTab === "phrases" ? " active" : ""),
+    "自定义短语 (" + pCount + ")");
+  tPhrases.onclick = () => {
+    dictTab = "phrases";
+    pageDict();
+    loadPhrases();
+  };
+  tabs.appendChild(tPacks);
+  tabs.appendChild(tPhrases);
+  rows.appendChild(tabs);
+
+  if (dictTab === "phrases") {
+    renderPhrasesTab(rows);
+    return;
+  }
 
   if (!S.packs.length) rows.appendChild(el("div", "empty", "还没有行业词库，点下方「导入词库」添加"));
 
@@ -472,6 +688,125 @@ function pageDict() {
   }
 
   actions([{ text: "导入词库", onClick: pickAndImportDict }]);
+}
+
+function renderPhrasesTab(rows) {
+  actions([]);
+  if (phraseListCache === null) {
+    rows.appendChild(el("div", "empty", "正在加载自定义短语…"));
+    loadPhrases();
+    return;
+  }
+
+  // 搜索栏 + 新增按钮
+  const bar = el("div", "phrase-bar");
+  const search = document.createElement("input");
+  search.placeholder = "搜索编码或短语内容…";
+  search.value = phraseQuery;
+  search.oninput = () => {
+    phraseQuery = search.value;
+    renderPhraseRows(listWrap);
+  };
+  const addBtn = el("button", "primary", "+ 新增短语");
+  addBtn.onclick = () => {
+    phraseEditing = { id: null, code: "", text: "", weight: 100 };
+    pageDict();
+  };
+  bar.appendChild(search);
+  bar.appendChild(addBtn);
+  rows.appendChild(bar);
+
+  // 新增/编辑表单
+  if (phraseEditing) {
+    const form = el("div", "phrase-form");
+    const grid = el("div", "phrase-form-grid");
+
+    const mkField = (label, val, placeholder, type) => {
+      const lab = el("label", "", label);
+      const inp = document.createElement("input");
+      inp.type = type || "text";
+      inp.value = String(val ?? "");
+      inp.placeholder = placeholder || "";
+      lab.appendChild(inp);
+      return { lab, inp };
+    };
+    const fCode = mkField("输入编码", phraseEditing.code, "如 yx / dz");
+    const fText = mkField("短语内容", phraseEditing.text, "如 name@example.com");
+    const fWeight = mkField("权重", phraseEditing.weight, "100", "number");
+    grid.appendChild(fCode.lab);
+    grid.appendChild(fText.lab);
+    grid.appendChild(fWeight.lab);
+    form.appendChild(grid);
+
+    const foot = el("div", "phrase-form-foot");
+    const btnCancel = el("button", "", "取消");
+    btnCancel.onclick = () => { phraseEditing = null; pageDict(); };
+    const btnSave = el("button", "primary", phraseEditing.id === null ? "添加" : "保存");
+    const doSave = async () => {
+      const code = fCode.inp.value.trim();
+      const text = fText.inp.value.trim();
+      const weight = parseInt(fWeight.inp.value, 10) || 100;
+      if (!code || !text) return setToast("编码和短语内容都要填写", true);
+      const payload = { code, text, weight };
+      if (phraseEditing.id !== null) payload.id = phraseEditing.id;
+      const r = await ipc("phrase.save", payload);
+      if (!r.ok) return setToast("保存失败：" + r.error, true);
+      phraseListCache = (r.data && r.data.phrases) || [];
+      phraseEditing = null;
+      setToast("自定义短语已保存并即时生效", false);
+      pageDict();
+    };
+    btnSave.onclick = doSave;
+    fText.inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); doSave(); } };
+    fCode.inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); fText.inp.focus(); } };
+    foot.appendChild(btnCancel);
+    foot.appendChild(btnSave);
+    form.appendChild(foot);
+    rows.appendChild(form);
+    setTimeout(() => fCode.inp.focus(), 0);
+  }
+
+  const listWrap = el("div");
+  rows.appendChild(listWrap);
+  renderPhraseRows(listWrap);
+}
+
+function renderPhraseRows(wrap) {
+  wrap.innerHTML = "";
+  const q = phraseQuery.trim().toLowerCase();
+  const list = (phraseListCache || []).filter((item) =>
+    !q || item.code.toLowerCase().includes(q) || item.text.toLowerCase().includes(q)
+  );
+  if (!list.length) {
+    wrap.appendChild(el("div", "empty",
+      q ? "没有匹配的自定义短语" : "还没有自定义短语。点右上角「+ 新增短语」可添加邮箱、地址、常用模板等。"));
+    return;
+  }
+  for (const item of list) {
+    const r = el("div", "row");
+    r.appendChild(el("span", "phrase-code", item.code));
+    const txt = el("span", "phrase-text", item.text);
+    txt.title = item.text;
+    r.appendChild(txt);
+    r.appendChild(el("span", "phrase-w", "权重 " + item.weight));
+    const btnEdit = el("button", "row-del", "编辑");
+    btnEdit.onclick = () => {
+      phraseEditing = { id: item.id, code: item.code, text: item.text, weight: item.weight };
+      pageDict();
+    };
+    const btnDel = el("button", "row-del", "删除");
+    btnDel.onclick = async () => {
+      if (!(await confirmDialog("删除短语", "确定删除「" + item.code + " → " + item.text + "」？", "删除"))) return;
+      const r2 = await ipc("phrase.delete", { id: item.id });
+      if (!r2.ok) return setToast("删除失败：" + r2.error, true);
+      phraseListCache = (r2.data && r2.data.phrases) || [];
+      setToast("已删除短语", false);
+      pageDict();
+    };
+    r.appendChild(btnEdit);
+    r.appendChild(btnDel);
+    wrap.appendChild(r);
+  }
 }
 
 /// 行内改名（窗口里没有 window.prompt，wry 没实现），回车提交、Esc 取消
@@ -577,25 +912,11 @@ function pickAndImportDict() {
 }
 
 function pageService() {
-  head("服务 · 引擎切换与运维动作");
+  head("服务 · 进程运维与数据部署");
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
-  // 核心引擎切换：librime C++ ↔ 纯 Rust heng-engine（即时热切换、免重启）
-  const nativeOn = runtimeOn("native_engine", false);
-  rows.appendChild(row("原生 Rust 引擎", nativeOn
-    ? "当前：纯 Rust heng-engine（零 C++/Lua 依赖，即时生效）"
-    : "当前：librime C++ 引擎（点击切换至纯 Rust 引擎，免重启）", {
-    pill: nativeOn,
-    onPill: async () => {
-      const next = !nativeOn;
-      const r = await ipc("feature.set", { key: "native_engine", on: next });
-      if (!r.ok) return setToast("引擎切换失败：" + r.error, true);
-      if (!S.runtime) S.runtime = {};
-      S.runtime.native_engine = next;
-      render();
-      setToast(next ? "已切换至原生 Rust 引擎（即时生效）" : "已切回 librime 引擎（即时生效）", false);
-      setTimeout(() => load({ quiet: true }), 1500);
-    },
+  rows.appendChild(row("核心引擎", "纯 Rust heng-engine（零 C++ 依赖）", {
+    tag: "已启用",
   }));
   // 设置窗口的打开方式：默认自有窗口，窗口起不来时无论开关都会退回浏览器
   const browser = (S && S.openMode) === "browser";

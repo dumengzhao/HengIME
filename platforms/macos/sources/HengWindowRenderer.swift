@@ -619,6 +619,8 @@ final class HengWindowRenderer: NSObject, NSSearchFieldDelegate {
        HandwritingPanel.shared.frame.contains(p) { return true }
     if ColorPanel.exists, ColorPanel.shared.isVisible,
        ColorPanel.shared.frame.contains(p) { return true }
+    if ClipboardPanel.exists, ClipboardPanel.shared.isVisible,
+       ClipboardPanel.shared.frame.contains(p) { return true }
     return panels.values.contains { $0.isVisible && $0.frame.contains(p) }
   }
 

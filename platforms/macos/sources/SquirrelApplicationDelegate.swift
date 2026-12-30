@@ -9,15 +9,14 @@
 //
 
 import UserNotifications
-import Sparkle
 import AppKit
 import InputMethodKit
 import UniformTypeIdentifiers
 import Carbon
 
-final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegate, UNUserNotificationCenterDelegate {
-  static let rimeWikiURL = URL(string: "https://github.com/rime/home/wiki")!
-  static let updateNotificationIdentifier = "SquirrelUpdateNotification"
+final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+  static let repoReleasesAPI = URL(string: "https://api.github.com/repos/dumengzhao/HengIME/releases/latest")!
+  static let repoReleasesPage = URL(string: "https://github.com/dumengzhao/HengIME/releases")!
   static let notificationIdentifier = "SquirrelNotification"
 
   var config: SquirrelConfig?
@@ -25,43 +24,10 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   var enableNotifications = false
   var showStatusIcon: Bool = true
   var statusItem: NSStatusItem?
-  /// dev 包（bundle id 以 .dev 结尾）不启动更新器：
-  /// Info.plist 里的 SUFeedURL 指向 rime 官方的 appcast，dev 版不该去查它
-  /// —— 既免掉周期性网络请求，也避免「提示更新到上游版本」把人带沟里。
   static let isDevBuild = (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
-  let updateController = SPUStandardUpdaterController(
-    startingUpdater: !SquirrelApplicationDelegate.isDevBuild,
-    updaterDelegate: nil, userDriverDelegate: nil)
-  var supportsGentleScheduledUpdateReminders: Bool {
-    true
-  }
-
-  func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
-    NSApp.setActivationPolicy(.regular)
-    if !state.userInitiated {
-      NSApp.dockTile.badgeLabel = "1"
-      let content = UNMutableNotificationContent()
-      content.title = NSLocalizedString("A new update is available", comment: "Update")
-      content.body = NSLocalizedString("Version [version] is now available", comment: "Update").replacingOccurrences(of: "[version]", with: update.displayVersionString)
-      let request = UNNotificationRequest(identifier: Self.updateNotificationIdentifier, content: content, trigger: nil)
-      UNUserNotificationCenter.current().add(request)
-    }
-  }
-
-  func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
-    NSApp.dockTile.badgeLabel = ""
-    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.updateNotificationIdentifier])
-  }
-
-  func standardUserDriverWillFinishUpdateSession() {
-    NSApp.setActivationPolicy(.accessory)
-  }
+  private var isCheckingUpdates = false
 
   func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
-    if response.notification.request.identifier == Self.updateNotificationIdentifier && response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-      updateController.updater.checkForUpdates()
-    }
-
     completionHandler()
   }
 
@@ -69,48 +35,63 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     panel = SquirrelPanel(position: .zero)
     refreshStatusItem()
     addObservers()
-    installScreenshotHotKeys()
+    installGlobalHotKeys()
   }
 
-  // MARK: - 全局截图快捷键
+  // MARK: - 全局快捷键（截图 + 云剪贴板面板）
   //
-  // 之前热键只在 core 的 heng_process_key 里判定，而输入法只有在「当前有文本输入
-  // 上下文、宿主把 keyDown 交给 IMK」时才收得到键 —— 桌面、Finder、菜单这类没有
-  // 输入框的地方按 Ctrl+Shift+A 根本到不了 core（表现就是「只有正在打字时才触发」）。
-  // 这里用 Carbon 注册系统级热键：由本进程直接吃掉（不会漏给宿主），再开截图窗。
-  private var shotHotKeys: [EventHotKeyRef] = []
-  private var shotHotKeyHandler: EventHandlerRef?
+  // 使用 Carbon 注册系统级热键：即使当前没有文本框焦点（桌面 / Finder / 菜单），
+  // 按 Ctrl+Shift+A 截图或 Ctrl+Shift+V 打开云剪贴板面板都能即时响应。
+  private var globalHotKeys: [EventHotKeyRef] = []
+  private var globalHotKeyHandler: EventHandlerRef?
 
-  private func installScreenshotHotKeys() {
-    guard shotHotKeyHandler == nil else { return }
+  private func installGlobalHotKeys() {
+    guard globalHotKeyHandler == nil else { return }
     var spec = EventTypeSpec(
       eventClass: OSType(kEventClassKeyboard),
       eventKind: UInt32(kEventHotKeyPressed))
     InstallEventHandler(
       GetApplicationEventTarget(),
-      { _, _, _ in
+      { _, event, _ in
+        var hkID = EventHotKeyID()
+        let status = GetEventParameter(
+          event,
+          EventParamName(kEventParamDirectObject),
+          EventParamType(typeEventHotKeyID),
+          nil,
+          MemoryLayout<EventHotKeyID>.size,
+          nil,
+          &hkID
+        )
+        let id = status == noErr ? hkID.id : 1
         DispatchQueue.main.async {
-          ScreenshotOverlay.shared.begin()
+          if id == 100 {
+            ClipboardPanel.shared.toggle()
+          } else {
+            ScreenshotOverlay.shared.begin()
+          }
         }
         return noErr
       },
-      1, &spec, nil, &shotHotKeyHandler)
+      1, &spec, nil, &globalHotKeyHandler)
 
-    // 与 core 的判定保持一致：Ctrl+Shift+A / Ctrl+Alt+A / Ctrl+Alt+Shift+A
-    let combos: [(UInt32, UInt32)] = [
-      (UInt32(kVK_ANSI_A), UInt32(controlKey | shiftKey)),
-      (UInt32(kVK_ANSI_A), UInt32(controlKey | optionKey)),
-      (UInt32(kVK_ANSI_A), UInt32(controlKey | optionKey | shiftKey)),
+    // 1..3: 截图热键 Ctrl+Shift+A / Ctrl+Alt+A / Ctrl+Alt+Shift+A
+    // 100:  云剪贴板历史面板 Ctrl+Shift+V
+    let combos: [(UInt32, UInt32, UInt32)] = [
+      (1, UInt32(kVK_ANSI_A), UInt32(controlKey | shiftKey)),
+      (2, UInt32(kVK_ANSI_A), UInt32(controlKey | optionKey)),
+      (3, UInt32(kVK_ANSI_A), UInt32(controlKey | optionKey | shiftKey)),
+      (100, UInt32(kVK_ANSI_V), UInt32(controlKey | shiftKey)),
     ]
-    for (i, combo) in combos.enumerated() {
+    for (hid, vk, mods) in combos {
       var ref: EventHotKeyRef?
-      let id = EventHotKeyID(signature: OSType(0x48454E47), id: UInt32(i + 1)) // 'HENG'
-      if RegisterEventHotKey(combo.0, combo.1, id, GetApplicationEventTarget(), 0, &ref) == noErr,
+      let id = EventHotKeyID(signature: OSType(0x48454E47), id: hid) // 'HENG'
+      if RegisterEventHotKey(vk, mods, id, GetApplicationEventTarget(), 0, &ref) == noErr,
          let ref {
-        shotHotKeys.append(ref)
+        globalHotKeys.append(ref)
       }
     }
-    HengWindowRenderer.log("SHOT hotkeys registered=\(shotHotKeys.count)")
+    HengWindowRenderer.log("HOTKEYS registered=\(globalHotKeys.count)")
   }
 
   func applicationWillTerminate(_ notification: Notification) {
@@ -151,16 +132,99 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   }
 
   func checkForUpdates() {
-    if updateController.updater.canCheckForUpdates {
-      print("Checking for updates")
-      updateController.updater.checkForUpdates()
-    } else {
-      print("Cannot check for updates")
+    guard !isCheckingUpdates else { return }
+    isCheckingUpdates = true
+
+    let currentVersion =
+      (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+      ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+      ?? "0.1.0"
+
+    var req = URLRequest(url: Self.repoReleasesAPI)
+    req.timeoutInterval = 10
+    req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    req.setValue("HengIME-macOS/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+    URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.isCheckingUpdates = false
+
+        let presentAlert: (String, String, URL?) -> Void = { title, msg, openURL in
+          NSApp.activate(ignoringOtherApps: true)
+          let alert = NSAlert()
+          alert.messageText = title
+          alert.informativeText = msg
+          alert.alertStyle = .informational
+          if openURL != nil {
+            alert.addButton(withTitle: "前往下载")
+            alert.addButton(withTitle: "关闭")
+          } else {
+            alert.addButton(withTitle: "好")
+          }
+          alert.window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 1)
+          let resp = alert.runModal()
+          if resp == .alertFirstButtonReturn, let url = openURL {
+            NSWorkspace.shared.open(url)
+          }
+        }
+
+        if let error {
+          presentAlert("检查更新失败", "无法连接到 GitHub：\(error.localizedDescription)", nil)
+          return
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 404 {
+          presentAlert("暂无新版本", "当前版本：v\(currentVersion)\n仓库尚未发布正式 Release 版本。", Self.repoReleasesPage)
+          return
+        }
+        guard status == 200,
+              let data,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let tagName = json["tag_name"] as? String else {
+          presentAlert("检查更新失败", "服务器返回异常（HTTP \(status)），请稍后再试。", nil)
+          return
+        }
+
+        let latest = tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+        let htmlURL = (json["html_url"] as? String).flatMap(URL.init(string:)) ?? Self.repoReleasesPage
+        let releaseTitle = (json["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes = (json["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if Self.isVersionNewer(latest, than: currentVersion) {
+          var detail = "发现新版本：v\(latest)（当前：v\(currentVersion)）"
+          if let t = releaseTitle, !t.isEmpty, t != tagName {
+            detail += "\n\(t)"
+          }
+          if !notes.isEmpty {
+            let shortNotes = notes.count > 240 ? String(notes.prefix(240)) + "…" : notes
+            detail += "\n\n\(shortNotes)"
+          }
+          presentAlert("发现衡输入法新版本", detail, htmlURL)
+        } else {
+          presentAlert("已是最新版本", "当前版本 v\(currentVersion) 已是最新（最新发布：\(tagName)）。", nil)
+        }
+      }
+    }.resume()
+  }
+
+  private static func isVersionNewer(_ remote: String, than local: String) -> Bool {
+    let parse: (String) -> [Int] = { s in
+      s.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
     }
+    let r = parse(remote)
+    let l = parse(local)
+    let n = max(r.count, l.count)
+    for i in 0..<n {
+      let rv = i < r.count ? r[i] : 0
+      let lv = i < l.count ? l[i] : 0
+      if rv != lv { return rv > lv }
+    }
+    return false
   }
 
   func openWiki() {
-    NSWorkspace.shared.open(Self.rimeWikiURL)
+    NSWorkspace.shared.open(Self.repoReleasesPage)
   }
 
   static func showMessage(msgText: String?) {
@@ -278,6 +342,37 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     NSPasteboard.PasteboardType("com.agilebits.onepassword"),
   ]
 
+  /// 同步更新本地观察到的剪贴板 changeCount（供 ClipboardPanel 写入系统剪贴板后防回环）
+  static func markPasteboardObserved(_ count: Int) {
+    lastObservedPasteboardCount = count
+  }
+
+  /// 将当前 macOS 系统深浅色写入 `<user_dir>/.heng/system_dark`，供 core 跟随系统配色使用。
+  static func syncSystemAppearanceToCore(reloadTheme: Bool) {
+    let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") ?? ""
+    let isDark = style.caseInsensitiveCompare("Dark") == .orderedSame
+    let dir = SquirrelApp.userDir.appendingPathComponent(".heng")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try? (isDark ? "1\n" : "0\n").write(
+      to: dir.appendingPathComponent("system_dark"),
+      atomically: true,
+      encoding: .utf8
+    )
+    if reloadTheme {
+      let cmdURL = dir.appendingPathComponent("cmd")
+      if let data = "theme\n".data(using: .utf8) {
+        if let fh = try? FileHandle(forWritingTo: cmdURL) {
+          _ = try? fh.seekToEnd()
+          try? fh.write(contentsOf: data)
+          try? fh.close()
+        } else {
+          try? data.write(to: cmdURL, options: .atomic)
+        }
+      }
+      HengWindowRenderer.log("THEME system dark=\(isDark) -> theme reload")
+    }
+  }
+
   fileprivate static func startClipboardSyncBridge() {
     // 1. 注册远程到达回调：手机/Web 复制后自动写入本机系统剪贴板，用户直接 Cmd+V 即可
     heng_set_clipboard_handler({ _, textPtr, devPtr, platPtr in
@@ -292,6 +387,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
         pb.setString(text, forType: .string)
         // 立刻记录写入后的 changeCount，避免下一次轮询把刚收到的远程内容反向推回云端
         SquirrelApplicationDelegate.lastObservedPasteboardCount = pb.changeCount
+        NotificationCenter.default.post(name: .hengClipboardDidReceive, object: nil)
         HengWindowRenderer.log("CLIP received from \(dev) (\(plat)) chars=\(text.count)")
       }
     }, nil)
@@ -343,6 +439,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   func startRime(fullCheck: Bool) {
     print("Initializing heng-core...")
+    Self.syncSystemAppearanceToCore(reloadTheme: false)
     probeEventTapAccess()
     // M-P4：注册窗口后端。core 只做slint 渲染，窗口贴帧由外壳在主线程执行。
     // 必须在 heng_create 之前—— core 启动 UI 线程后会立刻回调要窗口。
@@ -546,6 +643,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     center.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: nil, using: workspaceWillPowerOff)
 
     let notifCenter = DistributedNotificationCenter.default()
+    notifCenter.addObserver(forName: .init("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main) { _ in
+      SquirrelApplicationDelegate.syncSystemAppearanceToCore(reloadTheme: true)
+    }
     notifCenter.addObserver(forName: .init("SquirrelReloadNotification"), object: nil, queue: nil, using: rimeNeedsReload)
     notifCenter.addObserver(forName: .init("SquirrelSyncNotification"), object: nil, queue: nil, using: rimeNeedsSync)
     notifCenter.addObserver(forName: .init("SquirrelToggleASCIIModeNotification"), object: nil, queue: nil, using: rimeToggleASCIIMode)

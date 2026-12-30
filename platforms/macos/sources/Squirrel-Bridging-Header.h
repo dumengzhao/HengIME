@@ -4,4 +4,4 @@
 //
 
 #import <heng.h>
-#import <rime/key_table.h>
+#import <heng_key_table.h>
