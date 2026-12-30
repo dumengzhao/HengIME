@@ -50,10 +50,7 @@ impl UserEntry {
         self.dee * (-DECAY_LAMBDA * dt).exp()
     }
 
-    /// 供解码器使用的对数概率加分（用于已有词典词条的个性化提权）。
-    /// - 1 次选词：`+1.14`（权重约 ×3.1，足以把「你好」332k 顶过「女孩」500k /「你会」450k）
-    /// - 5 次选词：`+2.96`（约 ×19）
-    /// - 上限封顶 `+4.8`，防止单次高频旧词永久锁死其它候选。
+    /// 供解码器使用的对数概率加分（保留供单测与诊断观测）。
     #[inline]
     pub fn log_boost(&self, now_tick: u64) -> f32 {
         if self.deleted {
@@ -66,15 +63,43 @@ impl UserEntry {
         (((1.0 + d).ln() * 1.65) as f32).min(4.8)
     }
 
+    /// 融合静态词频与个人动态词频的有效权重（静态平滑倍增 + 加性个人先验质量）。
+    ///
+    /// 静态词典中首页高频词多在 `200k~600k`（如 `一是 500k`、`意识 500k`），而大量日常/专业词
+    /// 权重仅 `100~30k`（如 `医师 8.6k`、`ext`/`tencent` 词条 `100`）。纯乘法单次 `×3` 根本无法
+    /// 把中低频静态词顶入首页，却把不在静态词典的自造词直接赋 `550k` 顶到第一位。
+    /// 统一为加性个人权重后：
+    /// - 词组（`syl_count >= 2`）：单次选词叠加 `520k` 个人先验，使 `医师 (8.6k)` 等中低频词选过
+    ///   1 次即立刻上浮到前列；同时不会一次压垮百万级热词（如 `中国 1.5M`），且与自造词曲线连续无断层；
+    /// - 单字（`syl_count <= 1`）：单次选词叠加 `2.5M` 个人先验，可让 `医 (448k)`、`师 (1.58M)`
+    ///   或生僻字立刻浮到首页，又不会单次顶掉 `的 (77M)`、`一 (35M)`、`是 (31M)` 等超高频虚词；
+    /// - 随逻辑时钟按 `DECAY_LAMBDA` 指数衰减，长期不用会自然回落。
+    #[inline]
+    pub fn effective_weight(&self, static_weight: u32, syl_count: usize, now_tick: u64) -> u32 {
+        if self.deleted {
+            return 0;
+        }
+        let d = self.effective_dee(now_tick);
+        if d <= 1e-6 {
+            return static_weight;
+        }
+        let mult = (1.0 + 0.8 * d.ln_1p()).min(4.0);
+        let personal_mass = if syl_count <= 1 {
+            (2_500_000.0 * d.powf(0.85)).min(35_000_000.0)
+        } else {
+            (520_000.0 * d.powf(0.85)).min(40_000_000.0)
+        };
+        let eff = (static_weight as f64) * mult + personal_mass;
+        eff.clamp(static_weight.max(1) as f64, 300_000_000.0).round() as u32
+    }
+
     /// 用户自造新词（不在静态词典中）的等效基础权重。
     #[inline]
     pub fn virtual_weight(&self, now_tick: u64) -> u32 {
         if self.deleted {
             return 0;
         }
-        let d = self.effective_dee(now_tick);
-        let w = 220_000.0 * (1.0 + d * 1.5);
-        w.clamp(1_000.0, 40_000_000.0) as u32
+        self.effective_weight(0, 2, now_tick).max(1_000)
     }
 }
 

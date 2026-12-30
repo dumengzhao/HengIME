@@ -385,12 +385,18 @@ pub fn decode_with_user(
             .unwrap_or(Ordering::Equal)
     });
 
-    let per_node_cap = if full_matches.len() <= 2 {
+    let non_exact_cap = if full_matches.len() <= 2 {
         opts.max_candidates
     } else {
         opts.max_candidates.min(24)
     };
     for m in &full_matches {
+        // 精确音节匹配始终享受完整候选上限，避免模糊音分支增多时把排在 24 位后的精确词提前截断
+        let node_cap = if m.edge_penalty == 0.0 {
+            opts.max_candidates
+        } else {
+            non_exact_cap
+        };
         let m_syls = &m.syls[..m.syl_count as usize];
         let mut taken = 0usize;
         for entry in dict.node_entries(m.node_idx) {
@@ -415,7 +421,7 @@ pub fn decode_with_user(
                 kind,
             });
             taken += 1;
-            if taken >= per_node_cap {
+            if taken >= node_cap {
                 break;
             }
         }
@@ -565,7 +571,7 @@ pub fn decode_with_user(
     }
 }
 
-/// 计算静态词条得分并叠加 `UserDb` 个人词频加分；若被用户标记删除墓碑则返回 `None`。
+/// 计算静态词条得分并融合 `UserDb` 个人动态词频；若被用户标记删除墓碑则返回 `None`。
 #[inline]
 fn score_dict_entry(
     dict: &Dict,
@@ -576,16 +582,19 @@ fn score_dict_entry(
     is_rare: bool,
     edge_penalty: f32,
 ) -> Option<f32> {
-    let base = dict.word_log_prob(weight, is_rare) + edge_penalty;
     if let Some(udb) = userdb {
         if let Some(ue) = udb.get_entry(syls, text) {
             if ue.deleted {
                 return None;
             }
-            return Some(base + ue.log_boost(udb.tick()));
+            let now_tick = udb.tick();
+            if ue.effective_dee(now_tick) > 1e-6 {
+                let eff_w = ue.effective_weight(weight, syls.len(), now_tick);
+                return Some(dict.word_log_prob(eff_w, false) + edge_penalty);
+            }
         }
     }
-    Some(base)
+    Some(dict.word_log_prob(weight, is_rare) + edge_penalty)
 }
 
 /// 判断是否存在无需中间简拼（仅用 Full / Fuzzy / Typo 以及串尾半拼 Prefix）即可到达 `interpreted_len` 的路径。
@@ -981,17 +990,22 @@ fn record_user_hit(
         if ue.deleted {
             continue;
         }
-        // 若词在静态词典中存在，沿用静态词典权重 + 动态加分；否则视为自造新词赋虚拟权重
+        // 与 `score_dict_entry` 使用同一套静态+个人融合权重公式，确保全词候选与 Viterbi 整句打分完全一致
         let score = if let Some(didx) = dict_node {
             if let Some(de) = dict.node_entries(didx).find(|e| e.text == ue.word) {
-                dict.word_log_prob(de.weight, de.is_rare())
-                    + ue.log_boost(now_tick)
-                    + state.edge_penalty
+                if ue.effective_dee(now_tick) > 1e-6 {
+                    let eff_w = ue.effective_weight(de.weight, sc, now_tick);
+                    dict.word_log_prob(eff_w, false) + state.edge_penalty
+                } else {
+                    dict.word_log_prob(de.weight, de.is_rare()) + state.edge_penalty
+                }
             } else {
-                dict.word_log_prob(ue.virtual_weight(now_tick), false) + state.edge_penalty
+                let eff_w = ue.effective_weight(0, sc, now_tick).max(1_000);
+                dict.word_log_prob(eff_w, false) + state.edge_penalty
             }
         } else {
-            dict.word_log_prob(ue.virtual_weight(now_tick), false) + state.edge_penalty
+            let eff_w = ue.effective_weight(0, sc, now_tick).max(1_000);
+            dict.word_log_prob(eff_w, false) + state.edge_penalty
         };
 
         if let Some(ref mut rc) = user_root_cands {
@@ -1421,5 +1435,93 @@ mod tests {
             decode_with_user(&dict, Some(&udb), &g_hsrf, DecodeOptions::default()).candidates[0].text,
             "衡输入法"
         );
+    }
+
+    #[test]
+    fn userdb_promotes_medium_and_low_freq_static_words_like_yishi() {
+        let mut b = DictBuilder::new();
+        let add = |b: &mut DictBuilder, py: &str, w: &str, weight: u32, flags: u8| {
+            let syls: Vec<_> = py
+                .split_whitespace()
+                .map(|s| lookup_syllable(s).unwrap())
+                .collect();
+            b.add_entry(&syls, w, weight, flags);
+        };
+        // 贴近真实 7.6B 词典总权重尺度 + 还原 rime_ice 真实权重
+        add(&mut b, "de", "的", 76_938_354, 0);
+        add(&mut b, "le", "了", 2_000_000_000, 0);
+        add(&mut b, "yi", "一", 35_278_860, 0);
+        add(&mut b, "yi", "以", 6_523_162, 0);
+        add(&mut b, "yi", "已", 3_720_796, 0);
+        add(&mut b, "yi", "意", 3_668_831, 0);
+        add(&mut b, "yi", "衣", 974_727, 0);
+        add(&mut b, "yi", "医", 448_630, 0);
+        add(&mut b, "shi", "是", 31_422_712, 0);
+        add(&mut b, "shi", "时", 8_207_119, 0);
+        add(&mut b, "shi", "师", 1_581_750, 0);
+        add(&mut b, "wo", "我", 25_000_000, 0);
+        add(&mut b, "zhao", "找", 5_000_000, 0);
+        add(&mut b, "zhong guo", "中国", 1_500_000, 0);
+        add(&mut b, "zhong guo", "忠国", 500, 0);
+        // 还原 base.dict.yaml 中 yi shi 的前排词与第 24 位「医师」
+        add(&mut b, "yi shi", "一是", 500_552, 0);
+        add(&mut b, "yi shi", "意识", 500_520, 0);
+        add(&mut b, "yi shi", "一时", 343_745, 0);
+        add(&mut b, "yi shi", "已是", 255_555, 0);
+        add(&mut b, "yi shi", "仪式", 239_870, 0);
+        add(&mut b, "yi shi", "一事", 101_910, 0);
+        add(&mut b, "yi shi", "医师", 8_630, 0);
+        add(&mut b, "yi shi", "蚁狮", 3, 0);
+        // 模拟 ext.dict.yaml 低权重词条（weight=100）
+        add(&mut b, "a ba te", "阿巴特", 100, 0);
+
+        let (bytes, _) = b.build_bytes();
+        let dict = Dict::from_bytes(bytes).unwrap();
+        let mut udb = UserDb::new_memory();
+
+        let g_yishi = SyllableGraph::build("yishi", SyllabifyOptions::default());
+        let before = decode_with_user(&dict, Some(&udb), &g_yishi, DecodeOptions::default());
+        assert_eq!(before.candidates[0].text, "一是");
+        let pos_before = before.candidates.iter().position(|c| c.text == "医师").unwrap();
+        assert!(pos_before >= 6, "static rank of 医师 should start behind top words");
+
+        // 选中 1 次「医师」后，下次输入 yishi 立即上浮到 #1；整句 wozhaoyishi 也同步识别出「我找医师」
+        let yi_shi = vec![lookup_syllable("yi").unwrap(), lookup_syllable("shi").unwrap()];
+        udb.record_commit(&yi_shi, "医师");
+        let after = decode_with_user(&dict, Some(&udb), &g_yishi, DecodeOptions::default());
+        assert_eq!(after.candidates[0].text, "医师");
+
+        let g_sent = SyllableGraph::build("wozhaoyishi", SyllabifyOptions::default());
+        let sent = decode_with_user(&dict, Some(&udb), &g_sent, DecodeOptions::default());
+        assert_eq!(sent.candidates[0].text, "我找医师");
+
+        // 若「意识」之前也选过 1 次，则「意识」仍排 #1，「医师」稳居 #2（前排可见）
+        udb.record_commit(&yi_shi, "意识");
+        let both = decode_with_user(&dict, Some(&udb), &g_yishi, DecodeOptions::default());
+        assert_eq!(both.candidates[0].text, "意识");
+        assert_eq!(both.candidates[1].text, "医师");
+
+        // 极低权静态词「蚁狮 (3)」选 1 次也能直接冲进前排（#2~#3，不落回末尾）
+        udb.record_commit(&yi_shi, "蚁狮");
+        let rare_word = decode_with_user(&dict, Some(&udb), &g_yishi, DecodeOptions::default());
+        let rare_pos = rare_word.candidates.iter().position(|c| c.text == "蚁狮").unwrap();
+        assert!(rare_pos <= 2, "蚁狮 should reach top 3 after 1 selection, got #{rare_pos}");
+
+        // 百万级热词「中国 (1.5M)」不会被单次选「忠国 (500)」顶掉 #1，但「忠国」会上浮到 #2
+        let zhong_guo = vec![lookup_syllable("zhong").unwrap(), lookup_syllable("guo").unwrap()];
+        udb.record_commit(&zhong_guo, "忠国");
+        let g_zg = SyllableGraph::build("zhongguo", SyllabifyOptions::default());
+        let zg = decode_with_user(&dict, Some(&udb), &g_zg, DecodeOptions::default());
+        assert_eq!(zg.candidates[0].text, "中国");
+        assert_eq!(zg.candidates[1].text, "忠国");
+
+        // 单字提权：「医 (448k)」选 1 次后进入首页前 5，但不顶掉超高频虚词「一 (35M)」
+        let yi = vec![lookup_syllable("yi").unwrap()];
+        udb.record_commit(&yi, "医");
+        let g_yi = SyllableGraph::build("yi", SyllabifyOptions::default());
+        let yi_res = decode_with_user(&dict, Some(&udb), &g_yi, DecodeOptions::default());
+        assert_eq!(yi_res.candidates[0].text, "一");
+        let yi_pos = yi_res.candidates.iter().position(|c| c.text == "医").unwrap();
+        assert!(yi_pos <= 4, "医 should rise into top 5 after 1 selection, got #{yi_pos}");
     }
 }
