@@ -46,7 +46,7 @@ public struct HengCandidateState: Equatable {
     public let t9Syllables: [String]
 
     public var isComposing: Bool {
-        !preedit.isEmpty || !input.isEmpty || !candidates.isEmpty
+        !preedit.isEmpty || !input.isEmpty
     }
 
     public static let empty = HengCandidateState(

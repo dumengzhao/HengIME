@@ -140,6 +140,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   private weak var client: IMKTextInput?
+  private lazy var personal = PersonalInput(owner: self)
   /// CGEventTap 回调里需要拿到当前 controller 才能用 IMK client 上屏。
   /// tap 回调是 C 函数指针，捕获不到实例，只能走这个静态弱引用。
   static weak var lastActive: SquirrelInputController?
@@ -199,6 +200,7 @@ final class SquirrelInputController: IMKInputController {
   ///
   /// 真实组字（preedit 非空）时不动 —— 那是用户正在输入的内容。
   func endCompositionBeforeClick() {
+    personal.reset()
     guard let client, preedit.isEmpty else { return }
     endComposition(client)
   }
@@ -218,6 +220,7 @@ final class SquirrelInputController: IMKInputController {
     guard session != 0 else { return }
     let ascii = hengGetOption(session, "ascii_mode")
     if let last = lastAsciiMode, last != ascii {
+      personal.reset()
       updateCaretAnchor()
       _ = heng_ui_mode_hint_ex(
         ascii ? 1 : 0, caretAnchorX, caretAnchorBottom, caretAnchorTop)
@@ -243,6 +246,9 @@ final class SquirrelInputController: IMKInputController {
   private var chordTimer: Timer?
   private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
+  private var allowsPersonalInput: Bool {
+    !currentApp.hasPrefix("im.heng.inputmethod.") && currentApp != Bundle.main.bundleIdentifier
+  }
 
   /// 最近一次真正在打字的宿主（bundle id）。斗图「点击直接填入输入框」要按它
   /// 把焦点还回去 —— 面板会把焦点抢过来，那时前台已经不是宿主了。
@@ -281,12 +287,28 @@ final class SquirrelInputController: IMKInputController {
       }
     }
 
-    self.client ?= sender as? IMKTextInput
+    if let target = sender as? IMKTextInput {
+      let sameClient: Bool
+      if let current = client {
+        sameClient = (current as AnyObject) === (target as AnyObject)
+          || (current as AnyObject).isEqual(target)
+      } else {
+        sameClient = false
+      }
+      if !sameClient {
+        personal.reset()
+      }
+      client = target
+    }
     if let app = client?.bundleIdentifier(), currentApp != app {
+      personal.reset()
       currentApp = app
       updateAppOptions()
     }
     if let app = client?.bundleIdentifier() { Self.noteClientApp(app) }
+    if !Self.isOwnClient(self), Self.lastActive !== self {
+      Self.lastActive = self
+    }
 
     switch event.type {
     case .flagsChanged:
@@ -331,6 +353,10 @@ final class SquirrelInputController: IMKInputController {
       rimeUpdate()
 
     case .keyDown:
+      if allowsPersonalInput, let client,
+         let result = personal.key(event, client: client, session: session) {
+        return result
+      }
       // ⌘ 组合键一律交回宿主。输入法只负责一件事：组字中被 ⌘ 打断时把组合态收干净。
       //
       // ⌘F/⌘S 依赖宿主用「当前输入源」的键盘布局数据建快捷键映射表，第三方输入法
@@ -443,6 +469,14 @@ final class SquirrelInputController: IMKInputController {
   // （Left→Up / Right→Down，when: has_menu）实现候选高亮切换；core 不消费时回退默认
   // （无候选时左右键仍为光标编辑，与 Windows 端语义一致）。
   override func didCommand(by aSelector: Selector, client sender: Any!) -> Bool {
+    if personal.visible, let target = (sender as? IMKTextInput) ?? client {
+      switch aSelector.description {
+      case "insertSpace:", "insertTab:": return personal.select(client: target, session: session)
+      case "pageUp:": return personal.navigate(0xff55, session: session)
+      case "pageDown:": return personal.navigate(0xff56, session: session)
+      default: break
+      }
+    }
     let arrows: [String: UInt32] = [
       "moveLeft:": UInt32(XK_Left),
       "moveRight:": UInt32(XK_Right),
@@ -450,6 +484,9 @@ final class SquirrelInputController: IMKInputController {
       "moveDown:": UInt32(XK_Down)
     ]
     if let rimeKeycode = arrows[aSelector.description], session != 0 {
+      if personal.visible {
+        return personal.navigate(Int32(bitPattern: rimeKeycode), session: session)
+      }
       if processKey(rimeKeycode, modifiers: 0) {
         rimeUpdate()
         return true
@@ -462,6 +499,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func activateServer(_ sender: Any!) {
+    personal.reset()
     Self.lastActive = self
     self.client ?= sender as? IMKTextInput
     // 工具窗（表情/符号）上屏按焦点会话投递：core 只认「最近用过的会话」，
@@ -550,6 +588,8 @@ final class SquirrelInputController: IMKInputController {
     } else {
       commitComposition(sender)
     }
+    // IMK 可能复用 controller，离开输入框时结束跨次搭配。
+    if session != 0 { heng_clear(session) }
     client = nil
     // 失活后事件层必须彻底撒手：tap 回调靠 lastActive 找 controller，
     // 置 nil 它就不会再接管任何按键（详见 handleTapKey 的 client 闸）。
@@ -559,6 +599,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func hidePalettes() {
+    personal.reset()
     NSApp.squirrelAppDelegate.panel?.hide()
     // 自绘候选窗也要收：宿主panel 藏了但 core 的win=0/2 还挂着会留残影。
     heng_ui_hide()
@@ -711,6 +752,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func commitComposition(_ sender: Any!) {
+    personal.reset()
     self.client ?= sender as? IMKTextInput
     if session != 0 {
       if let input = hengGetInput(session), !input.isEmpty {
@@ -769,6 +811,9 @@ final class SquirrelInputController: IMKInputController {
     // 分组：设置 | 表情/符号 | 繁体 | 软键盘 | 截图 | 关于/检查更新
     let menu = NSMenu()
     menu.addItem(setting)
+    let info = NSMenuItem(title: "个人信息补全…", action: #selector(openPersonalInfo), keyEquivalent: "")
+    info.target = self
+    menu.addItem(info)
     menu.addItem(.separator())
     menu.addItem(emoji)
     menu.addItem(symbols)
@@ -790,12 +835,53 @@ final class SquirrelInputController: IMKInputController {
   }
 
   @objc func openSettings() {
-    openSettingsPage(nil)
+    Self.openSettingsPage(nil)
+  }
+
+  @objc func openPersonalInfo() {
+    Self.openSettingsPage("personal")
+  }
+
+  func personalAnchor() -> (Int32, Int32, Int32) {
+    updateCaretAnchor()
+    return (caretAnchorX, caretAnchorBottom, caretAnchorTop)
+  }
+
+  func pickPersonal(_ target: UInt64, revision: UInt64, index: Int) {
+    guard target == session, let client else { return }
+    personal.click(index, revision: revision, client: client, session: session)
+  }
+
+  func selectGlobalCandidate(_ index: Int) -> Bool {
+    guard heng_select_candidate_global(session, Int32(index), nil) != 0 else { return false }
+    rimeUpdate()
+    return true
+  }
+
+  /// 不经过拼音上屏的学习、同步或正文日志。
+  func insertPersonal(_ text: String, range: NSRange) {
+    guard let client, session != 0 else { return }
+    let wasDirect = preedit.isEmpty
+    let forceMarkedText = hengGetOption(session, "force_marked_text_for_direct_commit")
+    heng_clear(session)
+    preedit = ""
+    preeditDirty = true
+    heng_ui_hide()
+    NSApp.squirrelAppDelegate.panel?.hide()
+    if forceMarkedText && wasDirect && range.location == NSNotFound && !text.isEmpty {
+      let markedText = NSMutableAttributedString(string: text)
+      client.setMarkedText(
+        markedText,
+        selectionRange: NSRange(location: markedText.length, length: 0),
+        replacementRange: .empty
+      )
+    }
+    client.insertText(text, replacementRange: range)
   }
 
   /// 打开设置：页面由输入法进程里的 HTTP 服务提供（懒启动、常驻）。
   /// 开关选窗口 → 拉起助手窗口；否则（或窗口起不来）→ 默认浏览器。
-  private func openSettingsPage(_ page: String?) {
+  static func openSettingsPage(_ page: String?) {
     guard let url = Self.settingsURL(page: page) else {
       Self.openFallbackPage(reason: "输入法进程里的设置服务没起来")
       return
@@ -976,7 +1062,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   @objc func openAbout() {
-    openSettingsPage("about")
+    Self.openSettingsPage("about")
   }
 
   @objc func checkForUpdates() {
@@ -1108,13 +1194,11 @@ private extension SquirrelInputController {
     // 未被消费（返回 false）才继续走普通按键流程。
     let navConsumed = heng_ui_nav_key(session, Int32(rimeKeycode), Int32(rimeModifiers)) != 0
     if navConsumed {
-      HengWindowRenderer.log("PROC keycode=\(rimeKeycode) nav=1")
       rimeUpdate()
       return true
     }
 
     let handled = heng_process_key(session, Int32(rimeKeycode), Int32(rimeModifiers)) != 0
-    HengWindowRenderer.log("PROC keycode=\(rimeKeycode) mask=\(rimeModifiers) nav=0 handled=\(handled)")
 
     if !handled {
       let isVimBackInCommandMode = rimeKeycode == XK_Escape || ((rimeModifiers & kControlMask.rawValue != 0) && (rimeKeycode == XK_c || rimeKeycode == XK_C || rimeKeycode == XK_bracketleft))
@@ -1187,7 +1271,6 @@ private extension SquirrelInputController {
     let ctxRet = heng_get_context(session, &ctx)
     if ctxRet != 0 {
       let preedit = ctx.preedit.map({ String(cString: $0) }) ?? ""
-      HengWindowRenderer.log("CTX ret=\(ctxRet) sess=\(session) preedit=\(preedit) cand=\(ctx.candidate_count)")
 
       let start = stringIndex(utf8Offset: Int(ctx.sel_start), in: preedit)
       let end = stringIndex(utf8Offset: Int(ctx.sel_end), in: preedit)
@@ -1267,10 +1350,19 @@ private extension SquirrelInputController {
       let lastPage = ctx.is_last_page != 0
 
       let selRange = NSRange(location: start.utf16Offset(in: preedit), length: preedit.utf16.distance(from: start, to: end))
-      // 自绘候选窗（M-P4）：候选内容由 core 自己从 session 取并渲染，
-      // 外壳只负责给光标锚点 —— 与 fcitx5 端 updateUI 尾部同构。
-      syncSelfDrawnUi()
-      _ = (candidates, comments, labels, page, lastPage, selRange)
+      // 个人信息和普通组词共用候选窗。直接输入时 Shift 等修饰键会触发
+      // 空的引擎快照，不能清掉已显示的列表或还未到触发长度的前缀。
+      var hasPersonalList = preedit.isEmpty && personal.showingDirect
+      if let client, allowsPersonalInput, !preedit.isEmpty, preedit.utf8.allSatisfy({ $0 < 128 }),
+         !noMarkedText, schemaId != "t9" {
+        hasPersonalList = personal.composing(client: client, session: session, candidates: candidates,
+                                             comments: comments, page: page, lastPage: lastPage)
+      }
+      if !hasPersonalList {
+        if !preedit.isEmpty || personal.visible { personal.reset() }
+        syncSelfDrawnUi()
+      }
+      _ = (labels, lastPage, selRange)
       heng_free_context(&ctx)
     } else {
       HengWindowRenderer.log("CTX ret=\(ctxRet) sess=\(session) FAILED")
@@ -1283,7 +1375,7 @@ private extension SquirrelInputController {
 
   func commit(string: String) {
     guard let client = client else { return }
-    HengWindowRenderer.log("COMMIT \(string)")
+    personal.reset()
 
     let forceMarkedText =
       session != 0 &&
@@ -1328,7 +1420,6 @@ private extension SquirrelInputController {
     //（早退在「commit 后 preedit 与入参同为 ""」时会吞掉 setMarkedText，
     //  导致 IMK marked range 不刷新 → core 判定无组合串 → 藏窗。）
     if !preeditDirty && self.preedit == preedit && self.caretPos == caretPos && self.selRange == selRange {
-      HengWindowRenderer.log("MT dedup-skip text=\(preedit) dirty=\(preeditDirty)")
       return
     }
     preeditDirty = false
@@ -1364,7 +1455,6 @@ private extension SquirrelInputController {
     self.caretPos = caretPos
     self.selRange = selRange
 
-    HengWindowRenderer.log("MT text=\(preedit) sel=\(selRange.location),\(selRange.length) caret=\(caretPos)")
     if noMarkedText {
       // HBuilderX 编辑器缺陷（DCloud 社区 ask.dcloud.net.cn/question/216975 等
       // 多例，鼠须管/落格同中招，Intel/ARM 多版本复现）：组字调用
@@ -1391,19 +1481,6 @@ private extension SquirrelInputController {
     let attrs = mark(forStyle: kTSMHiliteSelectedRawText, at: remainingRange)! as! [NSAttributedString.Key: Any]
     attrString.setAttributes(attrs, range: remainingRange)
     client.setMarkedText(attrString, selectionRange: NSRange(location: caretPos, length: 0), replacementRange: .empty)
-  }
-
-  // swiftlint:disable:next function_parameter_count
-  func showPanel(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
-    guard let client = client else { return }
-    var inputPos = NSRect()
-    client.attributes(forCharacterIndex: 0, lineHeightRectangle: &inputPos)
-    if let panel = NSApp.squirrelAppDelegate.panel {
-      panel.position = inputPos
-      panel.inputController = self
-      panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels,
-                   highlighted: highlighted, page: page, lastPage: lastPage, update: true)
-    }
   }
 
   private func handleASCIIModeToggle(_ notification: Notification) {

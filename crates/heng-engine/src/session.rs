@@ -2,14 +2,17 @@
 //! 分段自动造词、中英混输、简繁转换、Emoji 滤镜、特殊翻译器（日期/计算器/金额/Unicode/V模式）与标点。
 
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::aux_assets::{to_full_shape, AuxAssets, Punctuator};
-use crate::decoder::{decode_with_user, Candidate, CandidateKind, DecodeOptions};
+use crate::decoder::{decode_in_context, Candidate, CandidateKind, DecodeOptions};
 use crate::dict::Dict;
 use crate::fxhash::FxHashSet;
 use crate::shuangpin::InputScheme;
-use crate::syllable::{SyllableGraph, SyllabifyOptions, SyllableId};
-use crate::userdb::UserDb;
+use crate::syllable::{SyllabifyOptions, SyllableGraph, SyllableId};
+use crate::userdb::{LastSelection, UserDb};
+
+const CONTEXT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // X11 keysym 常量（与 librime / heng-core 完全一致）
 pub const XK_BACKSPACE: i32 = 0xff08;
@@ -239,6 +242,7 @@ pub struct SessionContext {
 /// 单个已确认的分段选词记录（支持退格撤销 + 上屏时写入 UserDb 自动造词）。
 #[derive(Debug, Clone)]
 struct ConfirmedSegment {
+    scheme: InputScheme,
     display_text: String,
     canonical_text: String,
     syls: Vec<SyllableId>,
@@ -263,6 +267,10 @@ pub struct Session {
     /// 光标在 `raw_input` 中的字节偏移（始终在 `confirmed_bytes..=raw_input.len()`）。
     caret_pos: usize,
     confirmed: Vec<ConfirmedSegment>,
+    /// 仅限本会话连续上屏的最后一个词。空闲联想不占用组词候选、预编辑或选词键。
+    previous_word: String,
+    previous_at: Option<Instant>,
+    predictions: Vec<LastSelection>,
     confirmed_bytes: usize,
     /// 上一次选词后新增输入的字符数（0 时按退格优先撤销上一段选词，对齐 Rime `express_editor`）
     typed_since_select: usize,
@@ -372,6 +380,9 @@ impl Session {
             raw_input: String::new(),
             caret_pos: 0,
             confirmed: Vec::new(),
+            previous_word: String::new(),
+            previous_at: None,
+            predictions: Vec::new(),
             confirmed_bytes: 0,
             typed_since_select: 0,
             preedit: String::new(),
@@ -385,6 +396,7 @@ impl Session {
 
     pub fn set_scheme(&mut self, scheme: InputScheme) {
         if self.options.scheme != scheme {
+            self.reset_context();
             self.options.scheme = scheme;
             if self.is_composing() {
                 self.recompute();
@@ -478,6 +490,9 @@ impl Session {
         let mut need_recompute = false;
         match name {
             "ascii_mode" => {
+                if self.options.ascii_mode != value {
+                    self.reset_context();
+                }
                 self.options.ascii_mode = value;
                 if !value {
                     self.caps_entered_ascii = false;
@@ -544,7 +559,11 @@ impl Session {
         if !self.accepts_input_char(ch) {
             return false;
         }
+        if !self.is_composing() {
+            self.expire_context();
+        }
         let pos = self.caret_pos.min(self.raw_input.len());
+        self.predictions.clear();
         self.raw_input.insert(pos, ch);
         self.caret_pos = pos + ch.len_utf8();
         if !self.confirmed.is_empty() {
@@ -600,6 +619,7 @@ impl Session {
     /// 退格：刚完成分段选词且光标在末尾时优先撤销上一段选词，否则删除光标前一字节。
     pub fn backspace(&mut self) -> bool {
         if !self.is_composing() {
+            self.reset_context();
             return false;
         }
         let mut t9_prev_preedit: Option<(String, char)> = None;
@@ -645,6 +665,10 @@ impl Session {
         self.page_no = 0;
         self.highlighted = 0;
         self.recompute();
+
+        if !self.is_composing() {
+            self.reset_context();
+        }
 
         // T9 退格稳定性：删除末尾数字时，若将退格前的预编辑串精确删去末尾 1 个字母后
         // 仍与剩余 T9 数字串逐位对应，则保留该逐字缩短的拼音展示，避免退格时前面的字母来回跳变。
@@ -803,7 +827,15 @@ impl Session {
 
     /// 处理单个 X11 keysym 按键事件，返回 `true` 表示已消费（不透传给宿主应用）。
     pub fn process_key(&mut self, keycode: i32, modifier: i32) -> bool {
-        self.process_key_inner(keycode, modifier, true)
+        let was_idle = !self.is_composing();
+        let handled = self.process_key_inner(keycode, modifier, true);
+        // 松键不打断搭配。空闲下的空格、数字、标点、光标移动等均切断连续输入。
+        if self.options.ascii_mode
+            || (was_idle && !self.is_composing() && modifier & MOD_RELEASE == 0)
+        {
+            self.reset_context();
+        }
+        handled
     }
 
     fn process_key_inner(&mut self, keycode: i32, modifier: i32, allow_bindings: bool) -> bool {
@@ -1186,6 +1218,7 @@ impl Session {
         } else {
             text.push(ch);
         }
+        self.reset_context();
         self.pending_commit.push_str(&text);
     }
 
@@ -1269,6 +1302,7 @@ impl Session {
         let rem_raw = &self.raw_input[self.confirmed_bytes..];
         let consumed = advance_raw_bytes(rem_raw, cand.consumed_bytes);
         self.confirmed.push(ConfirmedSegment {
+            scheme: self.options.scheme,
             display_text: cand.text,
             canonical_text: cand.canonical_text,
             syls: cand.syls,
@@ -1289,7 +1323,7 @@ impl Session {
                 .map(|s| s.display_text.as_str())
                 .collect();
             self.learn_confirmed_segments();
-            self.clear();
+            self.reset_composition();
             Some(committed)
         } else {
             self.caret_pos = self.raw_input.len();
@@ -1330,34 +1364,150 @@ impl Session {
         if cand.syls.is_empty() {
             return false;
         }
-        if let Some(ref udb_lock) = self.userdb {
-            if let Ok(mut udb) = udb_lock.write() {
-                udb.delete_entry(&cand.syls, &cand.canonical_text);
-            }
+        if let Ok(mut udb) = self.writable_userdb().write() {
+            udb.delete_entry(&cand.syls, &cand.canonical_text);
+        } else {
+            return false;
         }
         self.recompute();
         true
     }
 
-    fn learn_confirmed_segments(&self) {
-        let Some(ref udb_lock) = self.userdb else {
-            return;
-        };
+    /// 独立 Session 没有磁盘词库时，仍保留本次会话的选择和删除。
+    fn writable_userdb(&mut self) -> &Arc<RwLock<UserDb>> {
+        self.userdb
+            .get_or_insert_with(|| Arc::new(RwLock::new(UserDb::new_memory())))
+    }
+
+    fn learn_confirmed_segments(&mut self) {
         let segs: Vec<(Vec<SyllableId>, String)> = self
             .confirmed
             .iter()
             .filter(|s| !s.syls.is_empty() && !s.canonical_text.is_empty())
             .map(|s| (s.syls.clone(), s.canonical_text.clone()))
             .collect();
+        let previous = std::mem::take(&mut self.previous_word);
+        self.previous_at = None;
         if segs.is_empty() {
             return;
         }
-        if let Ok(mut udb) = udb_lock.write() {
-            udb.record_segments(&segs);
+        let continuous = segs.len() == self.confirmed.len()
+            && self
+                .confirmed
+                .iter()
+                .all(|s| s.scheme == self.options.scheme);
+        if continuous {
+            let (syls, word) = segs.last().unwrap();
+            if syls.len() <= 8 {
+                self.previous_word.clone_from(word);
+                self.previous_at = Some(Instant::now());
+            }
+        }
+        let db = Arc::clone(self.writable_userdb());
+        let Ok(mut udb) = db.write() else {
+            return;
+        };
+        udb.record_segments(&segs);
+        if continuous && !previous.is_empty() {
+            udb.remember_next(&previous, &segs[0].1, &segs[0].0);
+        }
+
+        // 按实际消费的编码记忆分段，不能把“选前缀”误记为整串的首选。
+        let mut offset = 0;
+        for seg in &self.confirmed {
+            let end = offset + seg.raw_bytes;
+            let mut code = &self.raw_input[offset..end];
+            if end < self.raw_input.len() {
+                code = code.trim_end_matches('\'');
+            }
+            udb.remember_selection(seg.scheme, code, &seg.syls, &seg.canonical_text);
+            offset = end;
+        }
+        // 纯拼音逐段选词后，整串也可以一次空格上屏。混入英文、表情等不拼接。
+        if segs.len() > 1 && continuous {
+            let syls: Vec<_> = segs.iter().flat_map(|(s, _)| s.iter().copied()).collect();
+            let word: String = segs.iter().map(|(_, text)| text.as_str()).collect();
+            udb.remember_selection(self.options.scheme, &self.raw_input, &syls, &word);
         }
     }
 
+    /// 宿主切换焦点时丢弃前词，保留正在编辑的拼音和输入方案。
+    pub fn reset_context(&mut self) {
+        self.previous_word.clear();
+        self.previous_at = None;
+        self.predictions.clear();
+    }
+
+    fn expire_context(&mut self) {
+        if self
+            .previous_at
+            .is_some_and(|at| at.elapsed() >= CONTEXT_TIMEOUT)
+        {
+            self.reset_context();
+        }
+    }
+
+    /// 触屏键盘主动请求空闲联想。保存这次展示的顺序，避免其他会话更新后点错词。
+    pub fn next_words(&mut self) -> Vec<String> {
+        self.expire_context();
+        if self.is_composing() || self.previous_word.is_empty() || self.options.ascii_mode {
+            return Vec::new();
+        }
+        let Some(db) = self.userdb.as_ref().and_then(|db| db.read().ok()) else {
+            return Vec::new();
+        };
+        self.predictions = db.predictions(&self.previous_word);
+        self.predictions
+            .iter()
+            .map(|p| self.display_word(&p.word))
+            .collect()
+    }
+
+    fn display_word(&self, word: &str) -> String {
+        if self.options.traditionalization {
+            self.aux.opencc.simp_to_trad(word)
+        } else {
+            word.to_owned()
+        }
+    }
+
+    /// 只响应显式点选。没有键入编码，不改写同码首选。
+    pub fn select_next_word(&mut self, idx: usize) -> bool {
+        let Some(choice) = self.predictions.get(idx) else {
+            return false;
+        };
+        let Some(mut db) = self.userdb.as_ref().and_then(|db| db.write().ok()) else {
+            return false;
+        };
+        if !db
+            .get_entry(&choice.syls, &choice.word)
+            .is_some_and(|e| !e.deleted)
+        {
+            return false;
+        }
+        db.record_commit(&choice.syls, &choice.word);
+        if self
+            .previous_at
+            .is_some_and(|at| at.elapsed() < CONTEXT_TIMEOUT)
+        {
+            db.remember_next(&self.previous_word, &choice.word, &choice.syls);
+        }
+        self.pending_commit
+            .push_str(&self.display_word(&choice.word));
+        self.previous_word.clone_from(&choice.word);
+        self.previous_at = Some(Instant::now());
+        self.predictions.clear();
+        true
+    }
+
     pub fn clear(&mut self) {
+        // 外壳接管组合（例如邮箱里的 Shift+2）或切走焦点后，松键不能再触发独按切换。
+        self.pending_switch_key = None;
+        self.reset_context();
+        self.reset_composition();
+    }
+
+    fn reset_composition(&mut self) {
         self.raw_input.clear();
         self.caret_pos = 0;
         self.confirmed.clear();
@@ -1650,12 +1800,28 @@ impl Session {
             InputScheme::T9 => SyllableGraph::build_t9(rem, self.syllabify_opts),
             InputScheme::Shuangpin(sp) => SyllableGraph::build_shuangpin(rem, sp, self.syllabify_opts),
         };
-        let decoded = match &self.userdb {
-            Some(lock) => {
-                let guard = lock.read().ok();
-                decode_with_user(&self.dict, guard.as_deref(), &graph, self.decode_opts)
-            }
-            None => decode_with_user(&self.dict, None, &graph, self.decode_opts),
+        let (decoded, preferred) = {
+            let guard = self.userdb.as_ref().and_then(|lock| lock.read().ok());
+            let previous = match self.confirmed.last() {
+                Some(s) if !s.syls.is_empty() && s.scheme == self.options.scheme => {
+                    s.canonical_text.as_str()
+                }
+                Some(_) => "",
+                None => &self.previous_word,
+            };
+            let mut result = decode_in_context(
+                &self.dict,
+                guard.as_deref(),
+                &graph,
+                self.decode_opts,
+                previous,
+            );
+            let preferred = guard
+                .as_deref()
+                .and_then(|db| db.last_selection(self.options.scheme, rem))
+                .filter(|choice| result.prefer_selection(&graph, choice, self.decode_opts))
+                .map(|choice| choice.word.clone());
+            (result, preferred)
         };
         let pinyin_full_covered =
             decoded.interpreted_len == graph.len() && !decoded.candidates.is_empty();
@@ -1788,6 +1954,16 @@ impl Session {
             }
         }
 
+        // 同码最近选词优先于固定置顶和英文。精确的自定义短语在最终去重前单独置顶。
+        if let Some(word) = preferred {
+            if let Some(i) = cands
+                .iter()
+                .position(|c| !c.syls.is_empty() && c.canonical_text == word)
+            {
+                cands[..=i].rotate_right(1);
+            }
+        }
+
         // 7. 简繁转换（OpenCC 最大正向匹配，保留 `canonical_text` 供 UserDb 学习）
         if self.options.traditionalization {
             for c in &mut cands {
@@ -1824,6 +2000,19 @@ impl Session {
                     }
                 }
                 i += 1;
+            }
+        }
+
+        // 精确短语按设置里的权重排序。即使和拼音同文，也保留不学习的短语候选。
+        if let Some(phrases) = self.aux.custom_phrases.get(rem) {
+            let mut front = 0;
+            for (text, _) in phrases {
+                if let Some(i) = cands[front..].iter().position(|c| {
+                    c.comment.as_deref() == Some("自定义短语") && c.canonical_text == *text
+                }) {
+                    cands[front..=front + i].rotate_right(1);
+                    front += 1;
+                }
             }
         }
 
@@ -1907,6 +2096,13 @@ fn apply_long_word_filter(cands: &mut Vec<Candidate>, count: usize, insert_idx: 
         return;
     }
     let first_consumed = cands[0].consumed_bytes;
+    // 解码器对双声母简拼已提前保留的长词也占用提位名额。
+    let count = count.saturating_sub(
+        cands[..insert_idx]
+            .iter()
+            .filter(|c| c.consumed_bytes == first_consumed && c.text.chars().count() >= 2)
+            .count(),
+    );
     let mut promoted = Vec::with_capacity(count);
     let mut i = insert_idx;
     while i < cands.len() && promoted.len() < count {
@@ -2054,6 +2250,25 @@ mod tests {
         add("shu ru fa", "输入法", 500_000);
         let (bytes, _) = b.build_bytes();
         Arc::new(Dict::from_bytes(bytes).unwrap())
+    }
+
+    #[test]
+    fn idle_timeout_breaks_learning_without_clearing_the_last_choice() {
+        let mut s = Session::new(test_dict());
+        s.push_str("nihao");
+        assert_eq!(s.select_candidate(0).as_deref(), Some("你好"));
+        s.previous_at = Some(Instant::now() - Duration::from_secs(31));
+        s.push_str("wo");
+        assert!(s.previous_word.is_empty());
+        assert_eq!(s.select_candidate(0).as_deref(), Some("我"));
+        let db = s.userdb.as_ref().unwrap().read().unwrap();
+        assert_eq!(db.bigram_bonus("你好", "我"), 0.0);
+        assert_eq!(
+            db.last_selection(InputScheme::Quanpin, "nihao")
+                .unwrap()
+                .word,
+            "你好"
+        );
     }
 
     #[test]
@@ -2409,6 +2624,14 @@ mod tests {
         assert!(!sess.process_key(XK_SHIFT_L, MOD_RELEASE));
         assert!(!sess.get_option("ascii_mode"));
         sess.clear();
+
+        // 外壳接管 Shift 组合键后，松键不切换模式。
+        sess.push_str("test");
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_SHIFT));
+        sess.clear(); // 外壳直接提交邮箱前缀及 @
+        assert!(!sess.process_key(XK_SHIFT_L, MOD_RELEASE));
+        assert!(!sess.get_option("ascii_mode"));
+        assert!(sess.take_commit().is_none());
 
         // 3. 组词中途独按 Left Shift（commit_code）：上屏原始拼音并切入英文模式
         sess.push_str("nihao");

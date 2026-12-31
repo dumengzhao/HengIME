@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -24,6 +25,9 @@ import im.heng.ime.engine.HengEngine
 import im.heng.ime.engine.HengFeatures
 import im.heng.ime.engine.HengOptions
 import im.heng.ime.engine.Keysym
+import im.heng.ime.engine.PersonalBook
+import im.heng.ime.engine.PersonalInfoStore
+import im.heng.ime.engine.PersonalMatch
 
 class HengImeService : InputMethodService(), KeyboardListener {
 
@@ -39,6 +43,12 @@ class HengImeService : InputMethodService(), KeyboardListener {
     private var schemaName: String = "26键全拼（雾凇）"
     private var currentImeAction: Int = EditorInfo.IME_ACTION_NONE
     private var isComposing: Boolean = false
+    private var allowPersonalInfo: Boolean = true
+    private var activePersonalMatches: List<PersonalMatch> = emptyList()
+    private var activePersonalQuery: String = ""
+    private var activePersonalIsDirect: Boolean = false
+    private var activeOrdinaryIndices: List<Int> = emptyList()
+    private val directPersonalBuf = StringBuilder()
 
     private val recentClips = ArrayDeque<String>()
     private val clipExecutor = Executors.newSingleThreadExecutor()
@@ -96,8 +106,10 @@ class HengImeService : InputMethodService(), KeyboardListener {
             refreshEngineFlags()
         }
         currentImeAction = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+        allowPersonalInfo = !isPasswordEditor(info)
         shiftState = ShiftState.OFF
         isComposing = false
+        resetPersonalState()
         captureCurrentClipboard(pushToCloud = true)
         rootView?.apply {
             hapticEnabled = HengEngine.isHapticEnabled(this@HengImeService)
@@ -116,6 +128,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
             HengEngine.flushUserData()
         }
         isComposing = false
+        resetPersonalState()
         rootView?.updateCandidates(CandidateState())
     }
 
@@ -181,13 +194,34 @@ class HengImeService : InputMethodService(), KeyboardListener {
 
     override fun onDirectCommit(text: String) {
         val ic = currentInputConnection ?: return
-        commitPendingIfAny()
+        val wasComposing = isComposing
+        if (wasComposing) {
+            commitPendingIfAny()
+        } else if (sessionId != 0L && !activePersonalIsDirect) {
+            HengEngine.clear(sessionId)
+            rootView?.updateCandidates(CandidateState())
+        }
         ic.commitText(text, 1)
+        if (!wasComposing && text.length == 1 && PersonalBook.isTokenChar(text[0])) {
+            onDirectTokenCommitted(text[0])
+        } else {
+            resetPersonalState()
+        }
     }
 
     override fun onCandidateSelected(index: Int) {
+        if (index in activePersonalMatches.indices) {
+            commitPersonalMatch(activePersonalMatches[index])
+            return
+        }
         if (sessionId == 0L) return
-        val commit = HengEngine.selectCandidateGlobal(sessionId, index)
+        val engineIndex = if (activePersonalMatches.isNotEmpty()) {
+            activeOrdinaryIndices.getOrNull(index - activePersonalMatches.size) ?: return
+        } else {
+            index
+        }
+        resetPersonalState()
+        val commit = HengEngine.selectCandidateGlobal(sessionId, engineIndex)
         if (!commit.isNullOrEmpty()) {
             currentInputConnection?.commitText(commit, 1)
         }
@@ -204,6 +238,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
     override fun onMoveCursor(delta: Int): Boolean {
         if (isComposing || delta == 0) return false
         val ic = currentInputConnection ?: return false
+        handleClearInput()
         val clampedSteps = delta.coerceIn(-12, 12)
 
         // Path 1: Focus-safe grapheme-aware setSelection via ExtractedText
@@ -321,7 +356,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
             HengEngine.setOption(sessionId, HengOptions.TRADITIONALIZATION, tradMode)
         }
         syncToolbarUi()
-        if (isComposing) refreshComposition()
+        refreshComposition()
     }
 
     override fun onToggleTypoCorrection() {
@@ -613,6 +648,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
     }
 
     private fun handleClearInput() {
+        resetPersonalState()
         if (sessionId == 0L) return
         HengEngine.clear(sessionId)
         isComposing = false
@@ -628,6 +664,11 @@ class HengImeService : InputMethodService(), KeyboardListener {
             }
             ic.commitText(out.toString(), 1)
             consumeSingleShift()
+            if (PersonalBook.isTokenChar(out)) {
+                onDirectTokenCommitted(out)
+            } else {
+                resetPersonalState()
+            }
             return
         }
 
@@ -674,9 +715,14 @@ class HengImeService : InputMethodService(), KeyboardListener {
             refreshComposition()
             return
         }
+        val hadDirectPersonal = directPersonalBuf.isNotEmpty()
+        if (!hadDirectPersonal) {
+            handleClearInput()
+        }
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
+            if (hadDirectPersonal) handleClearInput()
             return
         }
         val before = ic.getTextBeforeCursor(2, 0)
@@ -685,17 +731,26 @@ class HengImeService : InputMethodService(), KeyboardListener {
         } else {
             ic.deleteSurroundingText(1, 0)
         }
+        if (hadDirectPersonal) {
+            directPersonalBuf.deleteCharAt(directPersonalBuf.length - 1)
+            updateDirectPersonalCandidates()
+        }
     }
 
     private fun handleSpace() {
         val ic = currentInputConnection ?: return
         if (isComposing && sessionId != 0L) {
+            if (activePersonalMatches.isNotEmpty()) {
+                onCandidateSelected(0)
+                return
+            }
             val res = HengEngine.processKey(sessionId, Keysym.SPACE, 0)
             if (!res.commitText.isNullOrEmpty()) {
                 ic.commitText(res.commitText, 1)
             }
             refreshComposition()
         } else {
+            handleClearInput()
             ic.commitText(" ", 1)
         }
     }
@@ -713,6 +768,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
             refreshComposition()
             return
         }
+        handleClearInput()
         when (currentImeAction) {
             EditorInfo.IME_ACTION_SEARCH,
             EditorInfo.IME_ACTION_SEND,
@@ -724,23 +780,175 @@ class HengImeService : InputMethodService(), KeyboardListener {
     }
 
     private fun commitPendingIfAny() {
-        if (!isComposing || sessionId == 0L) return
-        val commit = HengEngine.commitComposition(sessionId)
-        if (!commit.isNullOrEmpty()) {
-            currentInputConnection?.commitText(commit, 1)
+        if (sessionId == 0L) return
+        if (isComposing) {
+            val commit = HengEngine.commitComposition(sessionId)
+            if (!commit.isNullOrEmpty()) currentInputConnection?.commitText(commit, 1)
         }
-        HengEngine.clear(sessionId)
-        isComposing = false
-        rootView?.updateCandidates(CandidateState())
+        handleClearInput()
     }
 
     private fun refreshComposition() {
         if (sessionId == 0L) return
         val state = HengEngine.getCandidates(sessionId, 60)
         isComposing = state.isComposing
+        if (isComposing) {
+            directPersonalBuf.setLength(0)
+            if (allowPersonalInfo && !isT9Schema && state.input.isNotEmpty() && PersonalInfoStore.isActive(this)) {
+                val book = PersonalInfoStore.get(this)
+                val matches = book.matches(state.input)
+                if (matches.isNotEmpty()) {
+                    activePersonalMatches = matches
+                    activePersonalQuery = state.input
+                    activePersonalIsDirect = false
+                    val matchedValues = matches.mapTo(HashSet()) { it.entry.value }
+                    val merged = ArrayList<String>(matches.size + state.candidates.size)
+                    val ordinaryMap = ArrayList<Int>(state.candidates.size)
+                    for (m in matches) merged.add(m.candidateLabel(book.options.mask))
+                    state.candidates.forEachIndexed { idx, cand ->
+                        if (cand !in matchedValues) {
+                            merged.add(cand)
+                            ordinaryMap.add(idx)
+                        }
+                    }
+                    activeOrdinaryIndices = ordinaryMap
+                    rootView?.updateCandidates(state.copy(candidates = merged, highlighted = 0))
+                    return
+                }
+            }
+            activePersonalMatches = emptyList()
+            activePersonalQuery = ""
+            activePersonalIsDirect = false
+            activeOrdinaryIndices = emptyList()
+            rootView?.updateCandidates(state)
+            return
+        }
+        if (activePersonalIsDirect && activePersonalMatches.isNotEmpty()) {
+            return
+        }
+        activePersonalMatches = emptyList()
+        activePersonalQuery = ""
+        activePersonalIsDirect = false
+        activeOrdinaryIndices = emptyList()
         // Keep pinyin preedit exclusively inside the keyboard candidate bar;
         // do NOT push composing pinyin into the host app's text box.
         rootView?.updateCandidates(state)
+    }
+
+    private fun isPasswordEditor(info: EditorInfo?): Boolean {
+        val inputType = info?.inputType ?: return false
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return when (cls) {
+            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+    }
+
+    private fun resetPersonalState() {
+        activePersonalMatches = emptyList()
+        activePersonalQuery = ""
+        activePersonalIsDirect = false
+        activeOrdinaryIndices = emptyList()
+        directPersonalBuf.setLength(0)
+    }
+
+    private fun onDirectTokenCommitted(ch: Char) {
+        if (!allowPersonalInfo || isComposing || !PersonalInfoStore.isActive(this)) {
+            resetPersonalState()
+            return
+        }
+        val book = PersonalInfoStore.get(this)
+        if (directPersonalBuf.isEmpty()) {
+            val okStart = (PersonalBook.isAsciiDigit(ch) && book.options.suffix) ||
+                book.canContinue(ch.toString())
+            if (!okStart) return
+            // 不从一串已有数字中间开始触发（如点按光标后继续输入验证码）
+            val before = currentInputConnection?.getTextBeforeCursor(2, 0)?.toString()
+            if (before != null && before.length >= 2) {
+                val prev = before[before.length - 2]
+                if (PersonalBook.isAsciiDigit(prev) || (asciiMode && PersonalBook.isAsciiAlphaNum(prev))) {
+                    return
+                }
+            }
+        }
+        if (directPersonalBuf.length >= 128) {
+            resetPersonalState()
+            rootView?.updateCandidates(CandidateState())
+            return
+        }
+        directPersonalBuf.append(ch)
+        updateDirectPersonalCandidates()
+    }
+
+    private fun updateDirectPersonalCandidates() {
+        val raw = directPersonalBuf.toString()
+        if (!allowPersonalInfo || raw.isEmpty() || !PersonalInfoStore.isActive(this)) {
+            val wasDirect = activePersonalIsDirect
+            activePersonalMatches = emptyList()
+            activePersonalQuery = ""
+            activePersonalIsDirect = false
+            activeOrdinaryIndices = emptyList()
+            if (wasDirect) rootView?.updateCandidates(CandidateState())
+            return
+        }
+        val book = PersonalInfoStore.get(this)
+        val matches = book.matches(raw)
+        if (matches.isNotEmpty()) {
+            activePersonalMatches = matches
+            activePersonalQuery = raw
+            activePersonalIsDirect = true
+            activeOrdinaryIndices = emptyList()
+            rootView?.updateCandidates(
+                CandidateState(candidates = matches.map { it.candidateLabel(book.options.mask) })
+            )
+        } else if (activePersonalIsDirect) {
+            activePersonalMatches = emptyList()
+            activePersonalQuery = ""
+            activePersonalIsDirect = false
+            activeOrdinaryIndices = emptyList()
+            rootView?.updateCandidates(CandidateState())
+        }
+    }
+
+    private fun commitPersonalMatch(match: PersonalMatch) {
+        val ic = currentInputConnection
+        val query = activePersonalQuery
+        val isDirect = activePersonalIsDirect
+        var committed = false
+        if (ic != null) {
+            if (isDirect) {
+                val before = ic.getTextBeforeCursor(query.length, 0)?.toString()
+                if (!match.suffix && match.entry.value.startsWith(query)) {
+                    if (before == null || before == query) {
+                        ic.commitText(match.entry.value.substring(query.length), 1)
+                        committed = true
+                    }
+                } else if (before == query) {
+                    ic.beginBatchEdit()
+                    ic.deleteSurroundingText(query.length, 0)
+                    ic.commitText(match.entry.value, 1)
+                    ic.endBatchEdit()
+                    committed = true
+                }
+            } else {
+                if (sessionId != 0L) HengEngine.clear(sessionId)
+                ic.commitText(match.entry.value, 1)
+                committed = true
+            }
+        }
+        resetPersonalState()
+        isComposing = false
+        rootView?.updateCandidates(CandidateState())
+        if (committed && query.isNotEmpty()) {
+            val appCtx = applicationContext
+            clipExecutor.execute {
+                PersonalInfoStore.recordSelected(appCtx, match, query)
+            }
+        }
     }
 
     private fun refreshEngineFlags() {

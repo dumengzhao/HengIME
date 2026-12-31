@@ -359,6 +359,8 @@ pub struct Dict {
     bigrams_off: usize,
     bigram_bonuses_off: usize,
     bigram_count: usize,
+    /// 搭配检索的负向过滤器。每条约 8 bit，上限 256 KiB，命中仍检索原表。
+    bigram_filter: Vec<u64>,
     /// `ln(total_weight.max(1))`，预计算避免解码热路径反复求对数。
     log_total_weight: f32,
     /// 根节点第一层音节直查表（416 个音节 → 子节点索引，`NO_NODE` 表示不存在），O(1) 启动首跳。
@@ -402,6 +404,15 @@ impl Dict {
         let bigrams_off = header.bigrams_off() as usize;
         let bigram_bonuses_off = header.bigram_bonuses_off() as usize;
         let bigram_count = header.bigram_count as usize;
+        let mut bigram_filter = Vec::new();
+        if bigram_count > 0 {
+            let slots = bigram_count.div_ceil(8).min(32768).next_power_of_two();
+            bigram_filter.resize(slots, 0);
+            for bytes in storage.as_slice()[bigrams_off..bigram_bonuses_off].chunks_exact(8) {
+                let key = u64::from_le_bytes(bytes.try_into().unwrap());
+                bigram_filter[key as usize & (slots - 1)] |= Self::bigram_mask(key);
+            }
+        }
         let log_total_weight = (header.total_weight.max(1) as f64).ln() as f32;
 
         let mut dict = Self {
@@ -414,6 +425,7 @@ impl Dict {
             bigrams_off,
             bigram_bonuses_off,
             bigram_count,
+            bigram_filter,
             log_total_weight,
             root_children: vec![NO_NODE; SYLLABLES.len()],
             char_pinyins_cache: OnceLock::new(),
@@ -631,13 +643,23 @@ impl Dict {
         Some(self.read_entry(n.entry_start))
     }
 
-    /// 零拷贝二分查询静态二元搭配加分（O(log N) ≈ 40ns，无堆分配）。
+    #[inline]
+    fn bigram_mask(key: u64) -> u64 {
+        (1 << ((key >> 32) & 63)) | (1 << (key >> 58))
+    }
+
+    /// 先用位图跳过大部分不存在的搭配，再对可能命中的哈希执行零拷贝二分查询。
     #[inline]
     pub fn static_bigram_bonus(&self, prev: &str, next: &str) -> f32 {
         if self.bigram_count == 0 || prev.is_empty() || next.is_empty() {
             return 0.0;
         }
         let target = bigram_key_hash(prev, next);
+        let slot = target as usize & (self.bigram_filter.len() - 1);
+        let mask = Self::bigram_mask(target);
+        if self.bigram_filter[slot] & mask != mask {
+            return 0.0;
+        }
         let data = self.storage.as_slice();
         let mut lo = 0usize;
         let mut hi = self.bigram_count;

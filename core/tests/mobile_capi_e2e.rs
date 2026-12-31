@@ -248,6 +248,38 @@ fn mobile_prebuilt_hdict_and_v18_capi_end_to_end() {
     let back_val: serde_json::Value = serde_json::from_str(&back_json).unwrap();
     assert_eq!(back_val["candidates"][0].as_str(), Some("你好"));
 
+    // 9. 两次连续选词后，空闲横条可以点选联想，拼音串与预编辑仍为空。
+    let choose_first = |code: &str| {
+        for ch in code.bytes() {
+            assert_eq!(
+                heng_process_key_ex(sid, ch as i32, 0, ptr::null_mut(), ptr::null_mut()),
+                HENG_TRUE
+            );
+        }
+        let mut text = ptr::null_mut();
+        assert_eq!(heng_select_candidate_global(sid, 0, &mut text), HENG_TRUE);
+        assert!(!text.is_null());
+        let committed = unsafe { CStr::from_ptr(text).to_string_lossy().into_owned() };
+        heng_free_string(text);
+        committed
+    };
+    for _ in 0..2 {
+        heng_core::capi::heng_clear(sid);
+        assert_eq!(choose_first("nihao"), "你好");
+        assert_eq!(choose_first("zhongguo"), "中国");
+    }
+    heng_core::capi::heng_clear(sid);
+    assert_eq!(choose_first("nihao"), "你好");
+    let mut prediction = ptr::null_mut();
+    assert_eq!(heng_get_candidates(sid, 10, &mut prediction), HENG_TRUE);
+    let state: serde_json::Value =
+        unsafe { serde_json::from_slice(CStr::from_ptr(prediction).to_bytes()).unwrap() };
+    heng_free_string(prediction);
+    assert_eq!(state["input"], "");
+    assert_eq!(state["preedit"], "");
+    assert_eq!(state["candidates"][0], "中国");
+    assert_eq!(choose_first(""), "中国");
+
     heng_end_session(sid);
     let _ = std::fs::remove_dir_all(&user_dir);
 }

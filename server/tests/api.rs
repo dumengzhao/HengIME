@@ -1337,3 +1337,135 @@ async fn security_and_session_hardening() {
         "连续输错 5 次旧密码后必须触发 429 退避"
     );
 }
+
+/// 跨设备自定义短语 & 个人信息补全接口全流程：
+/// - 控制台增删改 + 改编码写旧键墓碑 + 客户端批量 LWW 同步
+/// - 个人信息明文 JSON & E2EE v1 密文存储 + 校验 + 账号隔离
+#[tokio::test(flavor = "multi_thread")]
+async fn account_phrases_and_personal_sync_flow() {
+    let srv = spawn_server().await;
+    admin_init(&srv, "admin", "admin-root-pass");
+    seed_account(&srv, "alice", "pw-alice");
+    seed_account(&srv, "bob", "pw-bob");
+    let ta = login(&srv, "alice", "pw-alice").unwrap();
+    let tb = login(&srv, "bob", "pw-bob").unwrap();
+
+    // 1. 控制台新增自定义短语
+    let created: serde_json::Value = ureq::post(&format!("{}/api/account/phrases", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .send_json(serde_json::json!({
+            "code": "YX",
+            "text": "alice@example.com",
+            "weight": 120
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(created["item"]["code"], "yx");
+    let ts1 = created["item"]["updated_at"].as_i64().unwrap();
+
+    // 账号隔离：bob 看不到 alice 的短语
+    let bob_list = api_json(&srv, &tb, "/api/account/phrases");
+    assert_eq!(bob_list["items"].as_array().unwrap().len(), 0);
+
+    // 2. 控制台编辑编码 yx -> mail（应自动给 yx 留墓碑）
+    let renamed: serde_json::Value = ureq::post(&format!("{}/api/account/phrases", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .send_json(serde_json::json!({
+            "code": "mail",
+            "text": "alice@example.com",
+            "weight": 200,
+            "old_code": "yx",
+            "old_text": "alice@example.com"
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let ts2 = renamed["item"]["updated_at"].as_i64().unwrap();
+    assert!(ts2 > ts1);
+
+    // 3. 客户端批量 LWW 同步：携带较旧的 yx（不应复活）+ 新增 dz
+    let synced: serde_json::Value = ureq::post(&format!("{}/api/account/phrases/sync", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .send_json(serde_json::json!({
+            "items": [
+                { "code": "yx", "text": "alice@example.com", "weight": 100, "updated_at": ts1, "deleted": false },
+                { "code": "dz", "text": "上海市浦东新区", "weight": 100, "updated_at": ts2 + 5, "deleted": false }
+            ]
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let arr = synced["items"].as_array().unwrap();
+    assert!(arr.iter().any(|x| x["code"] == "yx" && x["deleted"] == true));
+    assert!(arr.iter().any(|x| x["code"] == "mail" && x["deleted"] == false && x["weight"] == 200));
+    assert!(arr.iter().any(|x| x["code"] == "dz" && x["deleted"] == false));
+
+    // 4. 控制台删除 dz → 写墓碑，普通 GET 列表仅剩 mail
+    assert_eq!(
+        code(ureq::delete(&format!("{}/api/account/phrases", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_json(serde_json::json!({ "code": "dz", "text": "上海市浦东新区" }))),
+        200
+    );
+    let active_list = api_json(&srv, &ta, "/api/account/phrases");
+    assert_eq!(active_list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(active_list["items"][0]["code"], "mail");
+
+    // 5. 个人信息：初始 exists=false
+    let p0 = api_json(&srv, &ta, "/api/account/personal");
+    assert_eq!(p0["exists"], false);
+
+    // 非法明文 JSON / 非法密文格式均拒收 400
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/personal", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_json(serde_json::json!({ "payload": "not-json", "encrypted": false, "updated_at": 100 }))),
+        400
+    );
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/personal", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_json(serde_json::json!({ "payload": "plain", "encrypted": true, "updated_at": 100 }))),
+        400
+    );
+
+    // 写入明文 JSON 并读回
+    let plain_payload = serde_json::json!({
+        "entries": [{ "id": "550E8400-E29B-41D4-A716-446655440000", "kind": "phone", "value": "13600001234", "updatedAtMs": 1000, "deleted": false }],
+        "options": { "enabled": true },
+        "optionsUpdatedAtMs": 1000
+    })
+    .to_string();
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/personal", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_json(serde_json::json!({ "payload": plain_payload, "encrypted": false, "updated_at": 1000 }))),
+        200
+    );
+    let p1 = api_json(&srv, &ta, "/api/account/personal");
+    assert_eq!(p1["exists"], true);
+    assert_eq!(p1["encrypted"], false);
+    assert_eq!(p1["updated_at"], 1000);
+    assert_eq!(p1["payload"], plain_payload);
+
+    // 升级写入 E2EE 密文
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/personal", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .send_json(serde_json::json!({ "payload": "e2ee:v1:ZmFrZS1jaXBoZXI=", "encrypted": true, "updated_at": 2000 }))),
+        200
+    );
+    let p2 = api_json(&srv, &ta, "/api/account/personal");
+    assert_eq!(p2["encrypted"], true);
+    assert_eq!(p2["payload"], "e2ee:v1:ZmFrZS1jaXBoZXI=");
+
+    // bob 隔离看不到 alice 的个人信息
+    let pb = api_json(&srv, &tb, "/api/account/personal");
+    assert_eq!(pb["exists"], false);
+
+    // account/stats 返回 phrase_count 与 personal_exists
+    let st = api_json(&srv, &ta, "/api/account/stats");
+    assert_eq!(st["phrase_count"], 1);
+    assert_eq!(st["personal_exists"], true);
+}

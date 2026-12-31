@@ -383,11 +383,28 @@ echo "staging ok"
 echo "  icns    : $(stat -f%z "$STAGING/Contents/Resources/Rime.icns") bytes"
 echo "  rime.pdf: $(stat -f%z "$STAGING/Contents/Resources/rime.pdf") bytes"
 
+# 只匹配开发版主程序，避免误伤命令参数里提到 SquirrelDev 的终端或脚本。
+dev_input_method_pids() {
+  /bin/ps -axww -o pid=,comm= | /usr/bin/awk -v exe="$APP_DST/Contents/MacOS/Squirrel" '
+    { pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($0 == exe) print pid }'
+}
+
+# 路径相同不代表文件相同。lsof 按设备和 inode 对照进程实际映射的文件。
+dev_input_method_is_current() {
+  local pid="$1" binary
+  for binary in MacOS/Squirrel Frameworks/libheng_core.dylib MacOS/Squirrel.debug.dylib; do
+    if [ "$binary" = MacOS/Squirrel.debug.dylib ] && [ ! -f "$APP_SRC/Contents/$binary" ]; then
+      continue
+    fi
+    /usr/sbin/lsof -an -p "$pid" -d txt -t "$APP_DST/Contents/$binary" >/dev/null 2>&1 || return 1
+  done
+}
+
 # 2. 停旧 + 原地 ditto 覆盖安装
 "$APP_DST/Contents/MacOS/Squirrel" --quit 2>/dev/null || true
-pkill -f SquirrelDev 2>/dev/null || true
 sleep 1
-/usr/bin/ditto "$STAGING" "$APP_DST" && echo "installed"
+/usr/bin/ditto "$STAGING" "$APP_DST"
+echo "installed"
 
 # ditto 是「合并覆盖」：旧包里存在、staging 里没有的文件会被留下
 # （实测 SharedSupport/runtime/rime-user/installation.yaml），而它不在新封条里，
@@ -461,19 +478,33 @@ if [ -f "$PROBE_SRC" ]; then
   fi
 fi
 
-# 收尾必须把进程拉起来：脚本中途 pkill 过，输入法进程不在时菜单栏的
-# 输入源会整个消失（要手动切换输入法或重启才会回来）。
-if ! pgrep -f "SquirrelDev.app/Contents/MacOS/Squirrel" >/dev/null 2>&1; then
-  for _ in 1 2 3; do
-    open "$APP_DST" >/dev/null 2>&1 || true
-    sleep 0.6
-    pgrep -f "SquirrelDev.app/Contents/MacOS/Squirrel" >/dev/null 2>&1 && break
-  done
-  if pgrep -f "SquirrelDev.app/Contents/MacOS/Squirrel" >/dev/null 2>&1; then
-    echo "  已重新拉起输入法进程"
-  else
-    echo "  ⚠️ 输入法进程未起来，手动: open "$APP_DST""
+# 当前输入源仍是衡时，macOS 会在 ditto 完成前自动拉起旧程序。
+# 等签名和注册全部结束再检查，避免把旧设置页和旧菜单误判为更新成功。
+for pid in $(dev_input_method_pids); do
+  if ! dev_input_method_is_current "$pid"; then
+    echo "  检测到安装期间启动的旧进程 $pid，重新加载衡 Dev"
+    # 避开 Main.swift 的两秒连续启动保护。
+    sleep 2.1
+    "$APP_DST/Contents/MacOS/Squirrel" --quit
+    sleep 1
+    break
   fi
+done
+current_pid=""
+for _ in {1..12}; do
+  pids=$(dev_input_method_pids)
+  if [ -z "$pids" ]; then
+    open "$APP_DST" >/dev/null 2>&1 || true
+  elif dev_input_method_is_current "$pids"; then
+    current_pid="$pids"
+    break
+  fi
+  sleep 0.5
+done
+if [ -z "$current_pid" ]; then
+  echo "❌ 未能确认衡 Dev 已加载新程序和核心库，请检查进程及签名。" >&2
+  exit 1
 fi
+echo "  已确认衡 Dev 进程 $current_pid 加载本次安装的程序和核心库"
 
 echo "✅ HengDev ready ($DEV_ID)"

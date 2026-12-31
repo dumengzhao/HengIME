@@ -19,6 +19,33 @@ object HengFeatures {
     const val ENGLISH_PRIORITY = "heng/english_priority"
     const val EMOJI_CANDIDATES = "heng/emoji_candidates"
     const val TYPO_CORRECTION = "heng/typo_correction"
+
+    const val FUZZY_ZH_Z = "heng/fuzzy_zh_z"
+    const val FUZZY_CH_C = "heng/fuzzy_ch_c"
+    const val FUZZY_SH_S = "heng/fuzzy_sh_s"
+    const val FUZZY_L_N = "heng/fuzzy_l_n"
+    const val FUZZY_F_H = "heng/fuzzy_f_h"
+    const val FUZZY_AN_ANG = "heng/fuzzy_an_ang"
+    const val FUZZY_EN_ENG = "heng/fuzzy_en_eng"
+    const val FUZZY_IN_ING = "heng/fuzzy_in_ing"
+
+    data class FuzzySpec(
+        val key: String,
+        val pair: String,
+        val desc: String,
+        val defaultOn: Boolean
+    )
+
+    val FUZZY_SPECS: List<FuzzySpec> = listOf(
+        FuzzySpec(FUZZY_ZH_Z, "z ↔ zh", "平翘舌", true),
+        FuzzySpec(FUZZY_CH_C, "c ↔ ch", "平翘舌", true),
+        FuzzySpec(FUZZY_SH_S, "s ↔ sh", "平翘舌", true),
+        FuzzySpec(FUZZY_L_N, "l ↔ n", "鼻边音", true),
+        FuzzySpec(FUZZY_F_H, "f ↔ h", "唇齿/舌根", false),
+        FuzzySpec(FUZZY_AN_ANG, "an ↔ ang", "前后鼻音", true),
+        FuzzySpec(FUZZY_EN_ENG, "en ↔ eng", "前后鼻音", true),
+        FuzzySpec(FUZZY_IN_ING, "in ↔ ing", "前后鼻音", true)
+    )
 }
 
 object HengOptions {
@@ -40,7 +67,7 @@ data class CandidateState(
     val candidates: List<String> = emptyList(),
     val t9Syllables: List<String> = emptyList()
 ) {
-    val isComposing: Boolean get() = preedit.isNotEmpty() || input.isNotEmpty() || candidates.isNotEmpty()
+    val isComposing: Boolean get() = preedit.isNotEmpty() || input.isNotEmpty()
 }
 
 data class SchemaItem(

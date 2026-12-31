@@ -62,6 +62,13 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 // ---- 平台标识与 installation_id ----
 
 pub fn platform_tag() -> &'static str {
@@ -368,6 +375,8 @@ struct Shared {
     /// 上次网络往返（完整轮或轻拉取）时刻：事件触发间隔闸的基准。
     /// 0 = 从未往返（首次必过闸）。
     last_round_at: Mutex<i64>,
+    /// 上次同步短语/个人信息的时刻（防词库 defer 60s 重试时高频空刷辅助接口）。
+    last_aux_sync_at: AtomicI64,
     /// 剪贴板端到端加密派生密钥缓存 `(username, passphrase, key)`。
     clip_key_cache: Mutex<Option<(String, String, [u8; 32])>>,
     /// 最近一次已同步（发出或收到）的剪贴板带密钥指纹（防跨端回环）。
@@ -402,6 +411,7 @@ impl Shared {
             timer_started: AtomicBool::new(false),
             pending_chars: AtomicU32::new(0),
             last_round_at: Mutex::new(0),
+            last_aux_sync_at: AtomicI64::new(0),
             clip_key_cache: Mutex::new(None),
             clip_last_hash: Mutex::new(String::new()),
             clip_latest_id: AtomicI64::new(0),
@@ -846,6 +856,12 @@ fn session_pull() {
         }
         return;
     }
+    // 顺带同步自定义短语与个人信息（不碰会话门闩，不新增定时器）
+    if let Err(SyncError::AuthLost(msg)) = sync_aux_data(&agent, &base, &auth, &cfg, shared) {
+        shared.drop_login(&msg);
+        return;
+    }
+    shared.last_aux_sync_at.store(now_unix(), Ordering::Relaxed);
     let Ok(n) = pull_snapshots(&agent, &base, &auth, &id, shared) else {
         return;
     };
@@ -897,7 +913,7 @@ fn timer_loop(shared: &'static Shared) {
             shared.ctl.lock_unpoisoned().run_asap = false;
             let enabled = shared.config.lock_unpoisoned().enabled;
             let outcome = if enabled {
-                run_sync(shared, false)
+                run_sync(shared, asap)
             } else {
                 SyncOutcome::Skipped
             };
@@ -952,7 +968,7 @@ fn backoff_secs(interval: i64, failures: i64) -> i64 {
 /// 轮次之间的串行由 `Shared::running` 保证，与本门闩无关。
 pub static SESSION_GATE: Mutex<()> = Mutex::new(());
 
-fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
+fn run_sync(shared: &Shared, force: bool) -> SyncOutcome {
     if shared.running.swap(true, Ordering::SeqCst) {
         return SyncOutcome::Skipped; // 已有轮次在跑
     }
@@ -976,20 +992,41 @@ fn run_sync(shared: &Shared, _force: bool) -> SyncOutcome {
         return SyncOutcome::Failed("installation_id 未生成".into());
     }
 
-    // 活动会话检查（快速路径：有会话就不必白跑网络；持门闩后还会复核）
+    let base = cfg.server_url.trim_end_matches('/').to_string();
+    let agent = http_agent();
+    let auth = format!("Bearer {}", cfg.token);
+
+    // 活动会话检查：词库合并需要推迟，但自定义短语与个人信息不摧毁会话，
+    // 手动「立即同步」或距上次同步已过节流窗口时，直接先完成短语与个人信息同步。
     if SESSIONS.count() > 0 {
+        let now = now_unix();
+        let last_aux = shared.last_aux_sync_at.load(Ordering::Relaxed);
+        if force || now - last_aux >= MIN_TRIGGER_INTERVAL_SECS {
+            if let Err(e) = register_device(&agent, &base, &auth, &id) {
+                return shared.note_failure(e);
+            }
+            if let Err(SyncError::AuthLost(msg)) =
+                sync_aux_data(&agent, &base, &auth, &cfg, shared)
+            {
+                return shared.note_failure(SyncError::AuthLost(msg));
+            }
+            shared.last_aux_sync_at.store(now, Ordering::Relaxed);
+        }
         return defer_sync(shared, "输入会话进行中，推迟合并");
     }
 
     shared.set_state("running", None);
-    let base = cfg.server_url.trim_end_matches('/').to_string();
-    let agent = http_agent();
-    let auth = format!("Bearer {}", cfg.token);
 
     // 1. 注册/更新本机设备
     if let Err(e) = register_device(&agent, &base, &auth, &id) {
         return shared.note_failure(e);
     }
+
+    // 1.5 沿用同一同步定时器同步自定义短语与个人信息（不新增后台定时器）
+    if let Err(SyncError::AuthLost(msg)) = sync_aux_data(&agent, &base, &auth, &cfg, shared) {
+        return shared.note_failure(SyncError::AuthLost(msg));
+    }
+    shared.last_aux_sync_at.store(now_unix(), Ordering::Relaxed);
 
     // 2. 拉取其他设备快照（必须早于导出：librime 只合并已存在的文件）。
     //    不持门闩：只写 sync/<其他设备>/，librime 只在第 3 步读它们。
@@ -1215,6 +1252,718 @@ fn push_snapshots(
         count += 1;
     }
     Ok(count)
+}
+
+// ---- 跨设备自定义短语 & 个人信息补全同步（复用词库快照同步定时器） ----
+
+const PHRASE_META_FILE: &str = "phrase_meta.json";
+const PERSONAL_FILE: &str = "personal.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PhraseSyncItem {
+    code: String,
+    text: String,
+    #[serde(default = "default_phrase_weight")]
+    weight: i64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    deleted: bool,
+}
+
+fn default_phrase_weight() -> i64 {
+    100
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PhraseMetaStore {
+    #[serde(default)]
+    items: Vec<PhraseSyncItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PhraseSyncResp {
+    #[serde(default)]
+    items: Vec<PhraseSyncItem>,
+}
+
+fn default_min_len() -> i32 {
+    3
+}
+fn default_tail_len() -> i32 {
+    4
+}
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersonalOptionsDoc {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    prefix: bool,
+    #[serde(default = "default_true")]
+    suffix: bool,
+    #[serde(default = "default_true", rename = "ignoreCase")]
+    ignore_case: bool,
+    #[serde(default)]
+    mask: bool,
+    #[serde(default = "default_min_len")]
+    minimum: i32,
+    #[serde(default = "default_tail_len", rename = "tailLength")]
+    tail_length: i32,
+}
+
+impl Default for PersonalOptionsDoc {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prefix: true,
+            suffix: true,
+            ignore_case: true,
+            mask: false,
+            minimum: 3,
+            tail_length: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersonalEntryDoc {
+    id: String,
+    kind: String,
+    value: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default, rename = "allowSuffix")]
+    allow_suffix: bool,
+    #[serde(default)]
+    uses: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "lastUsed")]
+    last_used: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_i64", rename = "lastUsedMs")]
+    last_used_ms: i64,
+    #[serde(default, rename = "updatedAtMs")]
+    updated_at_ms: i64,
+    #[serde(default)]
+    deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersonalEntrySyncView {
+    id: String,
+    kind: String,
+    value: String,
+    note: String,
+    #[serde(rename = "allowSuffix")]
+    allow_suffix: bool,
+    #[serde(rename = "updatedAtMs")]
+    updated_at_ms: i64,
+    deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersonalBookDoc {
+    #[serde(default)]
+    entries: Vec<PersonalEntryDoc>,
+    #[serde(default)]
+    options: PersonalOptionsDoc,
+    #[serde(default, rename = "optionsUpdatedAtMs")]
+    options_updated_at_ms: i64,
+    #[serde(default)]
+    preferences: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersonalBookSyncView {
+    entries: Vec<PersonalEntrySyncView>,
+    options: PersonalOptionsDoc,
+    #[serde(rename = "optionsUpdatedAtMs")]
+    options_updated_at_ms: i64,
+}
+
+impl PersonalBookDoc {
+    fn sync_view(&self) -> PersonalBookSyncView {
+        let mut entries: Vec<PersonalEntrySyncView> = self
+            .entries
+            .iter()
+            .map(|e| PersonalEntrySyncView {
+                id: e.id.to_ascii_uppercase(),
+                kind: e.kind.clone(),
+                value: e.value.clone(),
+                note: e.note.clone(),
+                allow_suffix: e.allow_suffix,
+                updated_at_ms: e.updated_at_ms,
+                deleted: e.deleted,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        PersonalBookSyncView {
+            entries,
+            options: self.options.clone(),
+            options_updated_at_ms: self.options_updated_at_ms,
+        }
+    }
+
+    fn max_updated_at_ms(&self) -> i64 {
+        self.entries
+            .iter()
+            .map(|e| e.updated_at_ms)
+            .fold(self.options_updated_at_ms, i64::max)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PersonalRemoteResp {
+    #[serde(default)]
+    exists: bool,
+    #[serde(default)]
+    payload: String,
+    #[serde(default)]
+    encrypted: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    updated_at: i64,
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8], private_mode: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    static AUX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = AUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".into());
+    let tmp = path.with_file_name(format!(".{name}.{seq}.tmp"));
+    let res = std::fs::write(&tmp, bytes).and_then(|_| {
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        let _ = private_mode;
+        std::fs::rename(&tmp, path)
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn parse_custom_phrase_file(content: &str) -> (Vec<String>, Vec<(String, String, i64)>) {
+    let mut headers = Vec::new();
+    let mut entries = Vec::new();
+    let mut seen_data = false;
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if !seen_data {
+                headers.push(String::new());
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            headers.push(raw.to_string());
+            continue;
+        }
+        let mut parts = raw.split('\t');
+        let Some(text_raw) = parts.next() else {
+            continue;
+        };
+        let Some(code_raw) = parts.next() else {
+            continue;
+        };
+        let text = text_raw.trim();
+        let code = code_raw.trim().to_ascii_lowercase();
+        if text.is_empty() || code.is_empty() {
+            continue;
+        }
+        let weight = parts
+            .next()
+            .and_then(|w| w.trim().parse::<i64>().ok())
+            .unwrap_or(100)
+            .clamp(1, 999_999);
+        seen_data = true;
+        entries.push((code, text.to_string(), weight));
+    }
+    (headers, entries)
+}
+
+fn format_custom_phrase_file(headers: &[String], active: &[(String, String, i64)]) -> String {
+    let mut lines: Vec<String> = if headers.is_empty() {
+        vec![
+            "# Rime table".to_string(),
+            "# coding: utf-8".to_string(),
+            "#@db_name\tcustom_phrase.txt".to_string(),
+            "#@db_type\ttabledb".to_string(),
+            "# 格式：短语<Tab>编码<Tab>权重（跨设备自动同步）".to_string(),
+            String::new(),
+        ]
+    } else {
+        headers.to_vec()
+    };
+    let mut sorted = active.to_vec();
+    sorted.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    for (code, text, weight) in sorted {
+        lines.push(format!("{text}\t{code}\t{weight}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// 将本机 `custom_phrase.txt` 的现状与上次同步缓存 `.heng/phrase_meta.json` 对账，
+/// 自动为本地新增、改权、删除（墓碑）或重新添加的条目生成单调时间戳。
+fn reconcile_local_phrases(
+    local_entries: &[(String, String, i64)],
+    prev_meta: &[PhraseSyncItem],
+    now_ms: i64,
+) -> std::collections::BTreeMap<(String, String), PhraseSyncItem> {
+    let mut map: std::collections::BTreeMap<(String, String), PhraseSyncItem> =
+        std::collections::BTreeMap::new();
+    for item in prev_meta {
+        let code = item.code.trim().to_ascii_lowercase();
+        let text = item.text.trim().to_string();
+        if code.is_empty() || text.is_empty() {
+            continue;
+        }
+        map.insert(
+            (code.clone(), text.clone()),
+            PhraseSyncItem {
+                code,
+                text,
+                weight: item.weight.clamp(1, 999_999),
+                updated_at: item.updated_at,
+                deleted: item.deleted,
+            },
+        );
+    }
+
+    let mut active_now: std::collections::BTreeMap<(String, String), i64> =
+        std::collections::BTreeMap::new();
+    for (code, text, weight) in local_entries {
+        active_now.insert((code.clone(), text.clone()), *weight);
+    }
+
+    for ((code, text), weight) in &active_now {
+        let key = (code.clone(), text.clone());
+        match map.get_mut(&key) {
+            None => {
+                map.insert(
+                    key,
+                    PhraseSyncItem {
+                        code: code.clone(),
+                        text: text.clone(),
+                        weight: *weight,
+                        updated_at: now_ms,
+                        deleted: false,
+                    },
+                );
+            }
+            Some(cur) => {
+                if cur.deleted || cur.weight != *weight {
+                    cur.deleted = false;
+                    cur.weight = *weight;
+                    cur.updated_at = now_ms.max(cur.updated_at + 1);
+                }
+            }
+        }
+    }
+
+    for (key, item) in map.iter_mut() {
+        if !item.deleted && !active_now.contains_key(key) {
+            item.deleted = true;
+            item.updated_at = now_ms.max(item.updated_at + 1);
+        }
+    }
+    map
+}
+
+fn merge_phrase_items(
+    mut map: std::collections::BTreeMap<(String, String), PhraseSyncItem>,
+    remote: &[PhraseSyncItem],
+) -> std::collections::BTreeMap<(String, String), PhraseSyncItem> {
+    for r in remote {
+        let code = r.code.trim().to_ascii_lowercase();
+        let text = r.text.trim().to_string();
+        if code.is_empty() || text.is_empty() {
+            continue;
+        }
+        let weight = r.weight.clamp(1, 999_999);
+        let key = (code.clone(), text.clone());
+        let incoming = PhraseSyncItem {
+            code,
+            text,
+            weight,
+            updated_at: r.updated_at,
+            deleted: r.deleted,
+        };
+        match map.get(&key) {
+            None => {
+                map.insert(key, incoming);
+            }
+            Some(cur) => {
+                let take = incoming.updated_at > cur.updated_at
+                    || (incoming.updated_at == cur.updated_at
+                        && ((incoming.deleted && !cur.deleted)
+                            || (incoming.deleted == cur.deleted
+                                && incoming.weight > cur.weight)));
+                if take {
+                    map.insert(key, incoming);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn sync_custom_phrases(
+    agent: &ureq::Agent,
+    base: &str,
+    auth: &str,
+    shared: &Shared,
+) -> Result<bool, SyncError> {
+    let phrase_path = shared.user_dir.join("custom_phrase.txt");
+    let meta_path = shared.user_dir.join(CONFIG_DIR).join(PHRASE_META_FILE);
+
+    let (headers, local_entries) = match std::fs::read_to_string(&phrase_path) {
+        Ok(content) => parse_custom_phrase_file(&content),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
+    let prev_meta: Vec<PhraseSyncItem> = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<PhraseMetaStore>(&s).ok())
+        .map(|m| m.items)
+        .unwrap_or_default();
+
+    let now_ms = now_unix_ms();
+    let local_map = reconcile_local_phrases(&local_entries, &prev_meta, now_ms);
+    let payload_items: Vec<PhraseSyncItem> = local_map.values().cloned().collect();
+
+    let resp = match agent
+        .post(&format!("{base}/api/account/phrases/sync"))
+        .set("Authorization", auth)
+        .send_json(serde_json::json!({ "items": payload_items }))
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => return Ok(false), // 兼容尚未升级的老版服务端
+        Err(e) => return Err(classify_http(e, "自定义短语同步失败")),
+    };
+
+    let parsed: PhraseSyncResp = resp
+        .into_json()
+        .map_err(|e| SyncError::Other(format!("短语同步响应解析失败: {e}")))?;
+
+    let merged = merge_phrase_items(local_map, &parsed.items);
+
+    let mut before_active: std::collections::BTreeMap<(String, String), i64> =
+        std::collections::BTreeMap::new();
+    for (c, t, w) in &local_entries {
+        before_active.insert((c.clone(), t.clone()), *w);
+    }
+    let mut after_active: std::collections::BTreeMap<(String, String), i64> =
+        std::collections::BTreeMap::new();
+    for item in merged.values() {
+        if !item.deleted {
+            after_active.insert((item.code.clone(), item.text.clone()), item.weight);
+        }
+    }
+
+    let changed = before_active != after_active
+        || (local_entries.len() != before_active.len() && !after_active.is_empty());
+    if changed {
+        let active_list: Vec<(String, String, i64)> = after_active
+            .into_iter()
+            .map(|((c, t), w)| (c, t, w))
+            .collect();
+        let formatted = format_custom_phrase_file(&headers, &active_list);
+        write_file_atomic(&phrase_path, formatted.as_bytes(), false)
+            .map_err(|e| SyncError::Other(format!("写入 custom_phrase.txt 失败: {e}")))?;
+        if let Some(engine) = crate::global::engine_opt() {
+            let _op = crate::global::OP_LOCK.lock_unpoisoned();
+            engine.reload_aux();
+        }
+    }
+
+    let meta_store = PhraseMetaStore {
+        items: merged.into_values().collect(),
+    };
+    if let Ok(meta_json) = serde_json::to_vec(&meta_store) {
+        let _ = write_file_atomic(&meta_path, &meta_json, false);
+    }
+    Ok(changed)
+}
+
+/// 合并本机与远端个人信息簿：
+/// - 按大写 UUID 合并条目（LWW `updatedAtMs`，同时间戳删除优先）；
+/// - 保留本机 `uses`/`lastUsed`/`lastUsedMs`/`preferences`（当值与类型未变更且未删）；
+/// - 对同值未删条目按 `updatedAtMs` 去重（旧的写墓碑）；
+/// - `options` 按 `optionsUpdatedAtMs` 取新。
+fn merge_personal_docs(
+    local: &PersonalBookDoc,
+    remote: Option<&PersonalBookDoc>,
+) -> PersonalBookDoc {
+    let mut by_id: std::collections::BTreeMap<String, PersonalEntryDoc> =
+        std::collections::BTreeMap::new();
+    let mut prefs = local.preferences.clone();
+
+    for e in &local.entries {
+        let mut item = e.clone();
+        item.id = item.id.to_ascii_uppercase();
+        by_id.insert(item.id.clone(), item);
+    }
+
+    let mut options = local.options.clone();
+    let mut options_updated_at_ms = local.options_updated_at_ms;
+
+    if let Some(rem) = remote {
+        for r in &rem.entries {
+            let rid = r.id.to_ascii_uppercase();
+            match by_id.get(&rid) {
+                None => {
+                    by_id.insert(
+                        rid.clone(),
+                        PersonalEntryDoc {
+                            id: rid,
+                            kind: r.kind.clone(),
+                            value: r.value.clone(),
+                            note: r.note.clone(),
+                            allow_suffix: r.allow_suffix,
+                            uses: 0,
+                            last_used: None,
+                            last_used_ms: 0,
+                            updated_at_ms: r.updated_at_ms,
+                            deleted: r.deleted,
+                        },
+                    );
+                }
+                Some(loc) => {
+                    let remote_wins = r.updated_at_ms > loc.updated_at_ms
+                        || (r.updated_at_ms == loc.updated_at_ms && r.deleted && !loc.deleted);
+                    if remote_wins {
+                        let same_identity =
+                            !r.deleted && r.value == loc.value && r.kind == loc.kind;
+                        if !same_identity {
+                            prefs.retain(|_, v| !v.eq_ignore_ascii_case(&rid));
+                        }
+                        by_id.insert(
+                            rid.clone(),
+                            PersonalEntryDoc {
+                                id: rid,
+                                kind: r.kind.clone(),
+                                value: r.value.clone(),
+                                note: r.note.clone(),
+                                allow_suffix: r.allow_suffix,
+                                uses: if same_identity { loc.uses } else { 0 },
+                                last_used: if same_identity { loc.last_used } else { None },
+                                last_used_ms: if same_identity { loc.last_used_ms } else { 0 },
+                                updated_at_ms: r.updated_at_ms,
+                                deleted: r.deleted,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if rem.options_updated_at_ms > options_updated_at_ms {
+            options = rem.options.clone();
+            options_updated_at_ms = rem.options_updated_at_ms;
+        }
+    }
+
+    // 活跃条目按 value（不区分大小写）去重：避免两台设备离线分别录入同一号码后冲突
+    let mut entries: Vec<PersonalEntryDoc> = by_id.into_values().collect();
+    let mut active_by_val: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for idx in 0..entries.len() {
+        if entries[idx].deleted {
+            continue;
+        }
+        let low = entries[idx].value.to_ascii_lowercase();
+        if let Some(&prev_idx) = active_by_val.get(&low) {
+            let cur_wins = entries[idx].updated_at_ms > entries[prev_idx].updated_at_ms
+                || (entries[idx].updated_at_ms == entries[prev_idx].updated_at_ms
+                    && entries[idx].id < entries[prev_idx].id);
+            let (win, lose) = if cur_wins {
+                (idx, prev_idx)
+            } else {
+                (prev_idx, idx)
+            };
+            let ts = entries[win]
+                .updated_at_ms
+                .max(entries[lose].updated_at_ms);
+            let lose_id = entries[lose].id.clone();
+            entries[lose].deleted = true;
+            entries[lose].updated_at_ms = ts;
+            prefs.retain(|_, v| !v.eq_ignore_ascii_case(&lose_id));
+            active_by_val.insert(low, win);
+        } else {
+            active_by_val.insert(low, idx);
+        }
+    }
+
+    // 清理指向已删除条目的本机偏好
+    let active_ids: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|e| !e.deleted)
+        .map(|e| e.id.to_ascii_uppercase())
+        .collect();
+    prefs.retain(|_, v| active_ids.contains(&v.to_ascii_uppercase()));
+
+    PersonalBookDoc {
+        entries,
+        options,
+        options_updated_at_ms,
+        preferences: prefs,
+    }
+}
+
+fn sync_personal_info(
+    agent: &ureq::Agent,
+    base: &str,
+    auth: &str,
+    cfg: &SyncConfig,
+    shared: &Shared,
+) -> Result<bool, SyncError> {
+    let personal_path = shared.user_dir.join(CONFIG_DIR).join(PERSONAL_FILE);
+    let now_ms = now_unix_ms();
+
+    let (local_exists, mut local_doc) = match std::fs::read_to_string(&personal_path) {
+        Ok(text) => match serde_json::from_str::<PersonalBookDoc>(&text) {
+            Ok(doc) => (true, doc),
+            Err(_) => return Ok(false), // 本地文件损坏时不覆盖，保留现场
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, PersonalBookDoc::default()),
+        Err(_) => return Ok(false),
+    };
+
+    let mut local_stamped = false;
+    for e in &mut local_doc.entries {
+        let up = e.id.to_ascii_uppercase();
+        if e.id != up {
+            e.id = up;
+            local_stamped = true;
+        }
+        if e.updated_at_ms == 0 {
+            e.updated_at_ms = now_ms;
+            local_stamped = true;
+        }
+    }
+    if local_doc.options_updated_at_ms == 0 && local_doc.options != PersonalOptionsDoc::default() {
+        local_doc.options_updated_at_ms = now_ms;
+        local_stamped = true;
+    }
+    let before_local_view = local_doc.sync_view();
+
+    let resp = match agent
+        .get(&format!("{base}/api/account/personal"))
+        .set("Authorization", auth)
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => return Ok(false), // 老版服务端兼容
+        Err(e) => return Err(classify_http(e, "拉取云端个人信息失败")),
+    };
+    let remote_resp: PersonalRemoteResp = resp
+        .into_json()
+        .map_err(|e| SyncError::Other(format!("解析云端个人信息响应失败: {e}")))?;
+
+    let remote_doc: Option<PersonalBookDoc> = if remote_resp.exists {
+        if remote_resp.encrypted {
+            if cfg.clipboard_passphrase.is_empty() {
+                // 远端已加密但本机未设口令：绝不覆盖云端也绝不破坏本机
+                return Ok(false);
+            }
+            let Ok(key) = derived_clip_key(shared, &cfg.username, &cfg.clipboard_passphrase) else {
+                return Ok(false);
+            };
+            let Ok(plain) = clip_crypto::decrypt_text(&key, &remote_resp.payload) else {
+                // 口令不匹配：安全跳过，等待用户核对口令
+                return Ok(false);
+            };
+            match serde_json::from_str::<PersonalBookDoc>(&plain) {
+                Ok(doc) => Some(doc),
+                Err(_) => return Ok(false),
+            }
+        } else {
+            serde_json::from_str::<PersonalBookDoc>(&remote_resp.payload).ok()
+        }
+    } else {
+        None
+    };
+
+    let merged = merge_personal_docs(&local_doc, remote_doc.as_ref());
+    let merged_view = merged.sync_view();
+    let remote_view = remote_doc.as_ref().map(|d| d.sync_view());
+
+    let local_changed = local_stamped
+        || before_local_view != merged_view
+        || (!local_exists && (!merged.entries.is_empty() || merged.options_updated_at_ms > 0));
+    if local_changed {
+        let bytes = serde_json::to_vec(&merged)
+            .map_err(|e| SyncError::Other(format!("序列化本地个人信息失败: {e}")))?;
+        write_file_atomic(&personal_path, &bytes, true)
+            .map_err(|e| SyncError::Other(format!("写入 .heng/personal.json 失败: {e}")))?;
+    }
+
+    let want_encrypt = !cfg.clipboard_passphrase.is_empty();
+    let need_upload = if !remote_resp.exists {
+        !merged_view.entries.is_empty() || merged_view.options_updated_at_ms > 0
+    } else {
+        remote_view.as_ref() != Some(&merged_view) || (!remote_resp.encrypted && want_encrypt)
+    };
+
+    if need_upload {
+        let plain_json = serde_json::to_string(&merged_view)
+            .map_err(|e| SyncError::Other(format!("序列化云端个人信息失败: {e}")))?;
+        let (payload, encrypted) = if want_encrypt {
+            let key = derived_clip_key(shared, &cfg.username, &cfg.clipboard_passphrase)
+                .map_err(SyncError::Other)?;
+            let (wire, _) =
+                clip_crypto::encrypt_text(&key, &plain_json).map_err(SyncError::Other)?;
+            (wire, true)
+        } else {
+            (plain_json, false)
+        };
+        let updated_at = now_ms.max(merged.max_updated_at_ms());
+        agent
+            .put(&format!("{base}/api/account/personal"))
+            .set("Authorization", auth)
+            .send_json(serde_json::json!({
+                "payload": payload,
+                "encrypted": encrypted,
+                "updated_at": updated_at,
+            }))
+            .map_err(|e| classify_http(e, "上传云端个人信息失败"))?;
+    }
+
+    Ok(local_changed || need_upload)
+}
+
+/// 在既有词库同步轮次中一并同步自定义短语与个人信息（不新增定时器）。
+/// 仅传播登录态失效错误（401 / 403 device_revoked）；其余瞬时错误不影响主词库快照同步。
+fn sync_aux_data(
+    agent: &ureq::Agent,
+    base: &str,
+    auth: &str,
+    cfg: &SyncConfig,
+    shared: &Shared,
+) -> Result<(), SyncError> {
+    if let Err(SyncError::AuthLost(msg)) = sync_custom_phrases(agent, base, auth, shared) {
+        return Err(SyncError::AuthLost(msg));
+    }
+    if let Err(SyncError::AuthLost(msg)) = sync_personal_info(agent, base, auth, cfg, shared) {
+        return Err(SyncError::AuthLost(msg));
+    }
+    Ok(())
 }
 
 // ---- 纯函数 ----
@@ -2130,5 +2879,142 @@ mod tests {
         shared.pending_chars.store(0, Ordering::Relaxed);
         shared.debit_pending_chars(merged);
         assert_eq!(shared.pending_chars.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_phrase_reconcile_merge_and_preserve_comments() {
+        let raw = "# Rime table\n# keep this comment\n\n你好\tnh\t100\n旧词\tjc\t50\n";
+        let (headers, entries) = parse_custom_phrase_file(raw);
+        assert_eq!(headers.len(), 3);
+        assert_eq!(entries.len(), 2);
+
+        // 首次对账
+        let m1 = reconcile_local_phrases(&entries, &[], 1000);
+        assert_eq!(m1.len(), 2);
+        assert!(!m1[&("nh".into(), "你好".into())].deleted);
+
+        // 本地删掉 jc、改 nh 权重为 200、新增 mail
+        let after_local_edit = vec![
+            ("nh".to_string(), "你好".to_string(), 200),
+            ("mail".to_string(), "a@b.com".to_string(), 100),
+        ];
+        let prev: Vec<PhraseSyncItem> = m1.values().cloned().collect();
+        let m2 = reconcile_local_phrases(&after_local_edit, &prev, 2000);
+        assert!(m2[&("jc".into(), "旧词".into())].deleted);
+        assert_eq!(m2[&("jc".into(), "旧词".into())].updated_at, 2000);
+        assert_eq!(m2[&("nh".into(), "你好".into())].weight, 200);
+        assert_eq!(m2[&("mail".into(), "a@b.com".into())].updated_at, 2000);
+
+        // 远端合并：旧的 jc（ts=1000）不能复活墓碑，新的 dz（ts=2500）被拉入
+        let merged = merge_phrase_items(
+            m2,
+            &[
+                PhraseSyncItem {
+                    code: "jc".into(),
+                    text: "旧词".into(),
+                    weight: 50,
+                    updated_at: 1000,
+                    deleted: false,
+                },
+                PhraseSyncItem {
+                    code: "dz".into(),
+                    text: "北京".into(),
+                    weight: 150,
+                    updated_at: 2500,
+                    deleted: false,
+                },
+            ],
+        );
+        assert!(merged[&("jc".into(), "旧词".into())].deleted);
+        assert!(!merged[&("dz".into(), "北京".into())].deleted);
+
+        // 重新格式化保留全部 # 注释头
+        let active: Vec<(String, String, i64)> = merged
+            .values()
+            .filter(|x| !x.deleted)
+            .map(|x| (x.code.clone(), x.text.clone(), x.weight))
+            .collect();
+        let out = format_custom_phrase_file(&headers, &active);
+        assert!(out.contains("# keep this comment"));
+        assert!(out.contains("北京\tdz\t150"));
+        assert!(out.contains("你好\tnh\t200"));
+        assert!(!out.contains("旧词"));
+    }
+
+    #[test]
+    fn personal_docs_lww_merge_preserves_local_stats_and_dedups() {
+        let mut local = PersonalBookDoc::default();
+        local.entries.push(PersonalEntryDoc {
+            id: "550e8400-e29b-41d4-a716-446655440000".into(), // 小写 UUID（Android）
+            kind: "phone".into(),
+            value: "13600001234".into(),
+            note: "旧备注".into(),
+            allow_suffix: false,
+            uses: 7,
+            last_used: Some(1234.5),
+            last_used_ms: 9999,
+            updated_at_ms: 1000,
+            deleted: false,
+        });
+        local.preferences.insert(
+            "136".into(),
+            "550e8400-e29b-41d4-a716-446655440000".into(),
+        );
+        local.options.mask = false;
+        local.options_updated_at_ms = 1000;
+
+        let mut remote = PersonalBookDoc::default();
+        // 同 ID（大写 UUID，macOS）仅改备注且时间更新：应合并备注并保留本机 uses/last_used/preferences
+        remote.entries.push(PersonalEntryDoc {
+            id: "550E8400-E29B-41D4-A716-446655440000".into(),
+            kind: "phone".into(),
+            value: "13600001234".into(),
+            note: "新备注".into(),
+            allow_suffix: false,
+            uses: 0,
+            last_used: None,
+            last_used_ms: 0,
+            updated_at_ms: 2000,
+            deleted: false,
+        });
+        // 远端新增邮箱
+        remote.entries.push(PersonalEntryDoc {
+            id: "660E8400-E29B-41D4-A716-446655440000".into(),
+            kind: "email".into(),
+            value: "me@example.com".into(),
+            note: "工作".into(),
+            allow_suffix: false,
+            uses: 0,
+            last_used: None,
+            last_used_ms: 0,
+            updated_at_ms: 2500,
+            deleted: false,
+        });
+        remote.options.mask = true;
+        remote.options_updated_at_ms = 2500;
+
+        let merged = merge_personal_docs(&local, Some(&remote));
+        assert_eq!(merged.entries.len(), 2);
+        let p = merged
+            .entries
+            .iter()
+            .find(|e| e.kind == "phone")
+            .unwrap();
+        assert_eq!(p.id, "550E8400-E29B-41D4-A716-446655440000");
+        assert_eq!(p.note, "新备注");
+        assert_eq!(p.uses, 7, "仅改备注时必须保留本机使用次数");
+        assert_eq!(p.last_used, Some(1234.5));
+        assert!(merged.preferences.contains_key("136"));
+        assert!(merged.options.mask, "远端更新的 options 应生效");
+        assert_eq!(merged.options_updated_at_ms, 2500);
+
+        // sync_view 不含本机 uses/preferences，且 E2EE 加解密互通
+        let view_json = serde_json::to_string(&merged.sync_view()).unwrap();
+        assert!(!view_json.contains("preferences"));
+        assert!(!view_json.contains("\"uses\""));
+        let key = clip_crypto::derive_key("sync-pass", "alice");
+        let (wire, _) = clip_crypto::encrypt_text(&key, &view_json).unwrap();
+        let plain = clip_crypto::decrypt_text(&key, &wire).unwrap();
+        assert_eq!(plain, view_json);
     }
 }

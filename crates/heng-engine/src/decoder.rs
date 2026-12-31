@@ -13,11 +13,12 @@ use std::cmp::Ordering;
 use crate::dict::Dict;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::syllable::{EdgeKind, SyllableGraph, SyllableId};
-use crate::userdb::UserDb;
+use crate::userdb::{LastSelection, UserDb};
 
 const MAX_SPAN_SYLS: usize = 10;
-const TOP_WORDS_PER_SPAN: usize = 3;
-const VITERBI_BEAM_K: usize = 4;
+const BASE_SPAN_WIDTH: usize = 3;
+const MAX_TAIL_COMPLETIONS: usize = 2;
+const BASE_BEAM_WIDTH: usize = 4;
 const ABBREV_FANOUT_DEPTH0: usize = 20;
 const ABBREV_FANOUT_DEEP: usize = 10;
 const MAX_ABBREV_FRONTIER: usize = 48;
@@ -83,6 +84,112 @@ pub struct DecodeResult {
     pub candidates: Vec<Candidate>,
 }
 
+impl DecodeResult {
+    /// 用户选词只影响相同编码的最终排序，不改变其他编码或整句路径的概率。
+    pub(crate) fn prefer_selection(
+        &mut self,
+        graph: &SyllableGraph,
+        selection: &LastSelection,
+        opts: DecodeOptions,
+    ) -> bool {
+        let n = graph.len();
+        if opts.max_candidates == 0 || self.interpreted_len != n {
+            return false;
+        }
+        // 模糊音、纠错等设置可能已变。重新检查读音，同时对齐西安/先和 T9 的预编辑。
+        let Some(segs) = reading_segments(graph, &selection.syls) else {
+            return false;
+        };
+        self.preedit = if graph.input.bytes().any(|b| b.is_ascii_digit()) {
+            format_t9_preedit(&graph.input, &selection.syls, &segs, n)
+        } else {
+            format_preedit(&graph.input, &segs, n)
+        };
+        let candidates = &mut self.candidates;
+        if let Some(i) = candidates.iter().position(|c| {
+            c.consumed_bytes == n && c.canonical_text == selection.word && c.syls == selection.syls
+        }) {
+            candidates[..=i].rotate_right(1);
+        } else {
+            // 候选上限、束剪枝或同文本去重都可能使上次的精确读音未进入列表。
+            candidates.retain(|c| c.canonical_text != selection.word);
+            let kind = if selection.syls.len() == 1 {
+                CandidateKind::SingleChar
+            } else {
+                CandidateKind::FullWord
+            };
+            let choice = RankedCandidate {
+                text: &selection.word,
+                syls: &selection.syls,
+                // 显式置顶，与常规词频排序分开。
+                score: 0.0,
+                kind,
+            };
+            candidates.insert(0, choice.materialize(n));
+            candidates.truncate(opts.max_candidates);
+        }
+        true
+    }
+}
+
+/// 每一层只保留每个终点的一条路径，避免多种简拼切分导致指数回溯。
+fn reading_segments(graph: &SyllableGraph, syls: &[SyllableId]) -> Option<Vec<(usize, usize)>> {
+    let n = graph.len();
+    if syls.is_empty() || syls.len() > n {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(syls.len() + 1);
+    paths.push((0usize, 0usize));
+    let mut seen = vec![0; n + 1];
+    let mut start = 0;
+    for (depth, &id) in syls.iter().enumerate() {
+        let end = paths.len();
+        for i in start..end {
+            for e in &graph.edges[paths[i].0] {
+                if e.syl_start <= id && id < e.syl_end && seen[e.to] != depth + 1 {
+                    seen[e.to] = depth + 1;
+                    paths.push((e.to, i));
+                }
+            }
+        }
+        if paths.len() == end {
+            return None;
+        }
+        start = end;
+    }
+    let mut i = start + paths[start..].iter().position(|&(pos, _)| pos == n)?;
+    let mut segs = Vec::with_capacity(syls.len());
+    while i != 0 {
+        let (to, prev) = paths[i];
+        segs.push((paths[prev].0, to));
+        i = prev;
+    }
+    segs.reverse();
+    Some(segs)
+}
+
+/// 排序时借用词典和路径中的文本、音节，只为最终保留的候选分配内存。
+struct RankedCandidate<'a> {
+    text: &'a str,
+    syls: &'a [SyllableId],
+    score: f32,
+    kind: CandidateKind,
+}
+
+impl RankedCandidate<'_> {
+    fn materialize(self, consumed_bytes: usize) -> Candidate {
+        Candidate {
+            text: self.text.to_owned(),
+            canonical_text: self.text.to_owned(),
+            comment: None,
+            consumed_bytes,
+            syls: self.syls.to_vec(),
+            score: self.score,
+            kind: self.kind,
+        }
+    }
+}
+
 /// 单个跨度 `[start, end)` 的最佳词条（供 Viterbi DP 使用）。
 #[derive(Debug, Clone)]
 struct SpanWord {
@@ -97,6 +204,7 @@ struct SpanWord {
 /// 从 `pos = 0` 出发命中的静态词典节点（用于直接展开全部同音词与前缀词）。
 #[derive(Debug, Clone)]
 struct RootNodeMatch {
+    completion: bool,
     end: usize,
     node_idx: u32,
     edge_penalty: f32,
@@ -107,6 +215,7 @@ struct RootNodeMatch {
 /// 从 `pos = 0` 出发命中的用户词库候选（含自造词与调频提权词）。
 #[derive(Debug, Clone)]
 struct UserRootCandidate {
+    completion: bool,
     end: usize,
     text: String,
     score: f32,
@@ -115,6 +224,7 @@ struct UserRootCandidate {
 
 #[derive(Debug, Clone, Copy)]
 struct WalkState {
+    completion: bool,
     pos: usize,
     node_idx: u32,
     edge_penalty: f32,
@@ -125,13 +235,32 @@ struct WalkState {
     syls: [SyllableId; MAX_SPAN_SYLS],
 }
 
+/// 同一起点下按终点收集同音词。在看见相邻词之前，长句保留更多备选。
+struct SpanPool {
+    by_end: FxHashMap<usize, Vec<SpanWord>>,
+    width: usize,
+    final_pos: usize,
+}
+
+impl SpanPool {
+    fn bucket(&mut self, end: usize) -> (&mut Vec<SpanWord>, usize) {
+        // 末段没有后文可用于消歧，沿用原宽度以免挤出补全词。
+        let width = if end == self.final_pos {
+            BASE_SPAN_WIDTH
+        } else {
+            self.width
+        };
+        (self.by_end.entry(end).or_default(), width)
+    }
+}
+
 /// Viterbi 路径状态。
 #[derive(Debug, Clone)]
-struct PathState {
+struct PathState<'a> {
     score: f32,
     word_count: u16,
     text: String,
-    last_word: String,
+    last_word: &'a str,
     syls: Vec<SyllableId>,
     segs: Vec<(usize, usize)>,
 }
@@ -148,6 +277,17 @@ pub fn decode_with_user(
     graph: &SyllableGraph,
     opts: DecodeOptions,
 ) -> DecodeResult {
+    decode_in_context(dict, userdb, graph, opts, "")
+}
+
+/// 分段选词后，让剩余输入的第一个词也能使用刚确认的前词搭配。
+pub(crate) fn decode_in_context(
+    dict: &Dict,
+    userdb: Option<&UserDb>,
+    graph: &SyllableGraph,
+    opts: DecodeOptions,
+    previous: &str,
+) -> DecodeResult {
     let n = graph.interpreted_len;
     if n == 0 {
         return DecodeResult {
@@ -158,14 +298,25 @@ pub fn decode_with_user(
     }
 
     let max_syls = opts.max_word_syllables.clamp(1, MAX_SPAN_SYLS);
-    let has_exact_full_path = has_non_abbrev_full_path(graph);
+    let syllable_count = min_non_abbrev_syllables(graph);
+    let has_exact_full_path = syllable_count.is_some();
+    // 中间简拼的词典分支本来就多，保持原预算。全拼、双拼和九键按音节数分档。
+    let extra = match syllable_count {
+        Some(6..) => 2,
+        Some(5) => 1,
+        _ => 0,
+    };
     let allow_interior_abbrev = !has_exact_full_path;
     let allow_root_abbrev = !has_exact_full_path || n <= 4;
 
     let mut spans_by_end: Vec<Vec<SpanWord>> = vec![Vec::new(); n + 1];
     let mut root_matches: Vec<RootNodeMatch> = Vec::new();
     let mut user_root_cands: Vec<UserRootCandidate> = Vec::new();
-    let mut span_best: FxHashMap<usize, Vec<SpanWord>> = FxHashMap::default();
+    let mut span_best = SpanPool {
+        by_end: FxHashMap::default(),
+        width: BASE_SPAN_WIDTH + extra,
+        final_pos: n,
+    };
 
     let mut reachable_starts = vec![false; n + 1];
     reachable_starts[0] = true;
@@ -187,6 +338,14 @@ pub fn decode_with_user(
     }
 
     let active_user = userdb.filter(|u| !u.is_empty());
+    let with_bigram = |score: f32, prev: &str, next: &str| {
+        if prev.is_empty() {
+            return score;
+        }
+        score
+            + dict.static_bigram_bonus(prev, next)
+            + active_user.map_or(0.0, |db| db.bigram_bonus(prev, next))
+    };
 
     for (start, &is_reachable) in reachable_starts.iter().enumerate().take(n) {
         if !is_reachable || graph.edges[start].is_empty() {
@@ -197,7 +356,7 @@ pub fn decode_with_user(
         } else {
             allow_interior_abbrev
         };
-        span_best.clear();
+        span_best.by_end.clear();
         extract_spans_from(
             dict,
             active_user,
@@ -229,7 +388,7 @@ pub fn decode_with_user(
                 },
             );
         }
-        for (end, list) in span_best.drain() {
+        for (end, list) in span_best.by_end.drain() {
             spans_by_end[end].extend(list);
         }
     }
@@ -240,7 +399,7 @@ pub fn decode_with_user(
         score: 0.0,
         word_count: 0,
         text: String::new(),
-        last_word: String::new(),
+        last_word: previous,
         syls: Vec::new(),
         segs: Vec::new(),
     });
@@ -249,26 +408,15 @@ pub fn decode_with_user(
         if spans_by_end[end].is_empty() {
             continue;
         }
-        let mut next_paths: Vec<PathState> = Vec::new();
+        // 先按分数稳定排序，避免为随后被束搜索丢弃的路径复制整句。
+        let mut next_paths = Vec::new();
         for span in &spans_by_end[end] {
             if dp[span.start].is_empty() {
                 continue;
             }
+            // 连续多条路径经常以同一个词结尾，只查一次搭配表。
+            let mut cached = None;
             for prev in &dp[span.start] {
-                let static_bg = if !prev.last_word.is_empty() {
-                    dict.static_bigram_bonus(&prev.last_word, &span.text)
-                } else {
-                    0.0
-                };
-                let user_bg = if let Some(udb) = active_user {
-                    if !prev.last_word.is_empty() {
-                        udb.bigram_bonus(&prev.last_word, &span.text)
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
                 // 长句中非虚词单字孤立切分时施加轻微罚分，避免 `高权单字+短语`（如 `感觉有点+满`）
                 // 压过更自然的整词组合（如 `感觉+有点慢`）
                 let isolated_char_penalty = if span.seg_count == 1
@@ -279,44 +427,73 @@ pub fn decode_with_user(
                 } else {
                     0.0
                 };
-                let score =
-                    prev.score + span.score + static_bg + user_bg + isolated_char_penalty;
-                let mut text = String::with_capacity(prev.text.len() + span.text.len());
-                text.push_str(&prev.text);
-                text.push_str(&span.text);
-                let sc = span.seg_count as usize;
-                let mut syls = Vec::with_capacity(prev.syls.len() + sc);
-                syls.extend_from_slice(&prev.syls);
-                syls.extend_from_slice(&span.syls[..sc]);
-                let mut segs = Vec::with_capacity(prev.segs.len() + sc);
-                segs.extend_from_slice(&prev.segs);
-                let mut seg_from = span.start;
-                for i in 0..sc {
-                    let seg_to = span.seg_ends[i] as usize;
-                    segs.push((seg_from, seg_to));
-                    seg_from = seg_to;
-                }
-                next_paths.push(PathState {
-                    score,
-                    word_count: prev.word_count + 1,
-                    text,
-                    last_word: span.text.clone(),
-                    syls,
-                    segs,
-                });
+                let bonus = match cached {
+                    Some((last, bonus)) if last == prev.last_word => bonus,
+                    _ => {
+                        let bonus = with_bigram(0.0, prev.last_word, &span.text);
+                        cached = Some((prev.last_word, bonus));
+                        bonus
+                    }
+                };
+                let score = prev.score + span.score + bonus + isolated_char_penalty;
+                next_paths.push((score, prev, span));
             }
         }
         if next_paths.is_empty() {
             continue;
         }
-        next_paths.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
-        let mut kept: Vec<PathState> = Vec::with_capacity(VITERBI_BEAM_K);
-        for p in next_paths {
-            if !kept.iter().any(|k| k.text == p.text) {
-                kept.push(p);
-                if kept.len() >= VITERBI_BEAM_K {
-                    break;
-                }
+        next_paths.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+        // 扩展名额只保留不同的末词，避免同一末词的多种前缀挤掉下一步所需的搭配。
+        // 句末恢复原输出上限，避免额外的整句挤占逐段选词的位置。
+        let width = if end < n && spans_by_end[end].len() > BASE_BEAM_WIDTH {
+            BASE_BEAM_WIDTH + 2 * extra
+        } else {
+            BASE_BEAM_WIDTH
+        };
+        let mut kept: Vec<PathState> = Vec::with_capacity(width);
+        for (score, prev, span) in next_paths {
+            if kept.iter().any(|k| {
+                let same_tail = k.last_word == span.text;
+                (kept.len() >= BASE_BEAM_WIDTH && same_tail)
+                    || ((end == n || extra == 0 || same_tail)
+                        && k.text.strip_prefix(&prev.text) == Some(span.text.as_str()))
+            }) {
+                continue;
+            }
+            let mut text = String::with_capacity(prev.text.len() + span.text.len());
+            text.push_str(&prev.text);
+            text.push_str(&span.text);
+            let sc = span.seg_count as usize;
+            let mut syls = Vec::with_capacity(prev.syls.len() + sc);
+            syls.extend_from_slice(&prev.syls);
+            syls.extend_from_slice(&span.syls[..sc]);
+            // 同一词条也可能被多个短词重新拼出。整句入选前同样检查删除记录。
+            if end == n
+                && prev.word_count > 0
+                && active_user
+                    .and_then(|db| db.get_entry(&syls, &text))
+                    .is_some_and(|e| e.deleted)
+            {
+                continue;
+            }
+            let mut segs = Vec::with_capacity(prev.segs.len() + sc);
+            segs.extend_from_slice(&prev.segs);
+            let mut seg_from = span.start;
+            for &seg_end in &span.seg_ends[..sc] {
+                let seg_to = seg_end as usize;
+                segs.push((seg_from, seg_to));
+                seg_from = seg_to;
+            }
+            kept.push(PathState {
+                score,
+                word_count: prev.word_count + 1,
+                text,
+                last_word: &span.text,
+                syls,
+                segs,
+            });
+            if kept.len() == width {
+                break;
             }
         }
         dp[end] = kept;
@@ -335,10 +512,10 @@ pub fn decode_with_user(
 
     // 3. 拼装候选列表（去重 + 合理排序）
     let mut candidates: Vec<Candidate> = Vec::with_capacity(opts.max_candidates.min(64));
-    let mut seen: FxHashSet<String> = FxHashSet::default();
+    let mut seen: FxHashSet<&str> = FxHashSet::default();
 
     // 3a. 满长候选（Viterbi 整句 + 词典满长词 + 用户词库满长词）
-    let mut full_cands: Vec<Candidate> = Vec::new();
+    let mut full_cands: Vec<RankedCandidate<'_>> = Vec::new();
     if best_end == n {
         for p in &dp[n] {
             let kind = if p.word_count <= 1 {
@@ -346,18 +523,16 @@ pub fn decode_with_user(
             } else {
                 CandidateKind::Sentence
             };
-            full_cands.push(Candidate {
-                text: p.text.clone(),
-                canonical_text: p.text.clone(),
-                comment: None,
-                consumed_bytes: n,
-                syls: p.syls.clone(),
+            full_cands.push(RankedCandidate {
+                text: &p.text,
+                syls: &p.syls,
                 score: p.score,
                 kind,
             });
         }
     }
 
+    let mut completions = Vec::new();
     for uc in &user_root_cands {
         if uc.end == n {
             let kind = if uc.syls.len() <= 1 {
@@ -365,13 +540,15 @@ pub fn decode_with_user(
             } else {
                 CandidateKind::FullWord
             };
-            full_cands.push(Candidate {
-                text: uc.text.clone(),
-                canonical_text: uc.text.clone(),
-                comment: None,
-                consumed_bytes: n,
-                syls: uc.syls.clone(),
-                score: uc.score,
+            let dst = if uc.completion {
+                &mut completions
+            } else {
+                &mut full_cands
+            };
+            dst.push(RankedCandidate {
+                text: &uc.text,
+                syls: &uc.syls,
+                score: with_bigram(uc.score, previous, &uc.text),
                 kind,
             });
         }
@@ -385,14 +562,21 @@ pub fn decode_with_user(
             .unwrap_or(Ordering::Equal)
     });
 
-    let non_exact_cap = if full_matches.len() <= 2 {
+    let non_exact_cap = if full_matches
+        .iter()
+        .filter(|m| !m.completion)
+        .nth(2)
+        .is_none()
+    {
         opts.max_candidates
     } else {
         opts.max_candidates.min(24)
     };
     for m in &full_matches {
         // 精确音节匹配始终享受完整候选上限，避免模糊音分支增多时把排在 24 位后的精确词提前截断
-        let node_cap = if m.edge_penalty == 0.0 {
+        let node_cap = if m.completion {
+            MAX_TAIL_COMPLETIONS
+        } else if m.edge_penalty == 0.0 {
             opts.max_candidates
         } else {
             non_exact_cap
@@ -411,13 +595,15 @@ pub fn decode_with_user(
             } else {
                 CandidateKind::FullWord
             };
-            full_cands.push(Candidate {
-                text: entry.text.to_string(),
-                canonical_text: entry.text.to_string(),
-                comment: None,
-                consumed_bytes: n,
-                syls: m_syls.to_vec(),
-                score,
+            let dst = if m.completion {
+                &mut completions
+            } else {
+                &mut full_cands
+            };
+            dst.push(RankedCandidate {
+                text: entry.text,
+                syls: m_syls,
+                score: with_bigram(score, previous, entry.text),
                 kind,
             });
             taken += 1;
@@ -428,12 +614,36 @@ pub fn decode_with_user(
     }
 
     full_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+    if n == graph.len() {
+        prioritize_spellings(graph, &mut full_cands);
+    }
     for c in full_cands {
         if candidates.len() >= opts.max_candidates {
             break;
         }
-        if seen.insert(c.text.clone()) {
-            candidates.push(c);
+        if seen.insert(c.text) {
+            candidates.push(c.materialize(n));
+        }
+    }
+
+    // 已有首选及其预编辑切分不变。其余整词按分数合并，补全词不进入 Viterbi。
+    if !completions.is_empty() {
+        completions.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut added = 0;
+        for c in completions {
+            let first = usize::from(!candidates.is_empty());
+            let pos = first + candidates[first..].partition_point(|old| old.score >= c.score);
+            if pos >= opts.max_candidates {
+                break;
+            }
+            if seen.insert(c.text) {
+                candidates.insert(pos, c.materialize(n));
+                candidates.truncate(opts.max_candidates);
+                added += 1;
+                if added == MAX_TAIL_COMPLETIONS {
+                    break;
+                }
+            }
         }
     }
 
@@ -443,7 +653,7 @@ pub fn decode_with_user(
             if candidates.len() >= opts.max_candidates {
                 break;
             }
-            if seen.insert(p.text.clone()) {
+            if seen.insert(&p.text) {
                 candidates.push(Candidate {
                     text: p.text.clone(),
                     canonical_text: p.text.clone(),
@@ -491,7 +701,7 @@ pub fn decode_with_user(
             } else {
                 8
             };
-            let mut bucket: Vec<Candidate> = Vec::new();
+            let mut bucket: Vec<RankedCandidate<'_>> = Vec::new();
             if let Some(ulist) = user_prefix_by_end.get(&end) {
                 for uc in ulist {
                     let kind = if uc.syls.len() <= 1 {
@@ -499,13 +709,10 @@ pub fn decode_with_user(
                     } else {
                         CandidateKind::PrefixWord
                     };
-                    bucket.push(Candidate {
-                        text: uc.text.clone(),
-                        canonical_text: uc.text.clone(),
-                        comment: None,
-                        consumed_bytes: end,
-                        syls: uc.syls.clone(),
-                        score: uc.score,
+                    bucket.push(RankedCandidate {
+                        text: &uc.text,
+                        syls: &uc.syls,
+                        score: with_bigram(uc.score, previous, &uc.text),
                         kind,
                     });
                 }
@@ -534,13 +741,10 @@ pub fn decode_with_user(
                         } else {
                             CandidateKind::PrefixWord
                         };
-                        bucket.push(Candidate {
-                            text: entry.text.to_string(),
-                            canonical_text: entry.text.to_string(),
-                            comment: None,
-                            consumed_bytes: end,
-                            syls: m_syls.to_vec(),
-                            score,
+                        bucket.push(RankedCandidate {
+                            text: entry.text,
+                            syls: m_syls,
+                            score: with_bigram(score, previous, entry.text),
                             kind,
                         });
                         taken += 1;
@@ -556,8 +760,8 @@ pub fn decode_with_user(
                 if candidates.len() >= opts.max_candidates || added_here >= per_len_limit {
                     break;
                 }
-                if seen.insert(c.text.clone()) {
-                    candidates.push(c);
+                if seen.insert(c.text) {
+                    candidates.push(c.materialize(end));
                     added_here += 1;
                 }
             }
@@ -568,6 +772,59 @@ pub fn decode_with_user(
         preedit,
         interpreted_len: n,
         candidates,
+    }
+}
+
+/// 截断前处理单个声母或音节的歧义，不改变多音节的整句搜索。
+fn prioritize_spellings(graph: &SyllableGraph, cands: &mut [RankedCandidate<'_>]) {
+    let Some(head) = cands.first() else { return };
+    if head.syls.len() != 1 || graph.input.bytes().any(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let edges = &graph.edges[0];
+    let n = graph.len();
+    // 仅当一个完整音节被模糊读音抢占时，恢复得分最高的精确候选。
+    if edges
+        .iter()
+        .any(|e| e.to == n && e.kind == EdgeKind::Fuzzy && e.exact_id() == Some(head.syls[0]))
+    {
+        if let Some(i) = cands.iter().position(|c| {
+            c.syls.len() == 1
+                && edges.iter().any(|e| {
+                    e.to == n && e.kind == EdgeKind::Full && e.exact_id() == Some(c.syls[0])
+                })
+        }) {
+            cands[..=i].rotate_right(1);
+        }
+    }
+    // sh/ch/zh 既是翘舌声母，也可能是两个首字母。保留前两个单字，
+    // 再给两种不同的双字词留位置，避免它们在会话长词滤镜之前被截断。
+    if n == 2
+        && edges
+            .iter()
+            .any(|e| e.to == n && e.kind == EdgeKind::Prefix)
+        && edges
+            .iter()
+            .any(|e| e.to == 1 && e.kind == EdgeKind::Abbrev)
+    {
+        // DP 和词典常会同时命中首字，两个不同的单字可能占据三个或更多位置。
+        let Some(second) = cands.iter().position(|c| c.text != cands[0].text) else {
+            return;
+        };
+        if cands[second].syls.len() != 1 {
+            return;
+        }
+        let start = second + 1;
+        for slot in start..(start + 2).min(cands.len()) {
+            let Some(offset) = cands[slot..].iter().position(|c| {
+                c.kind == CandidateKind::FullWord
+                    && c.syls.len() == 2
+                    && !cands[..slot].iter().any(|prior| prior.text == c.text)
+            }) else {
+                break;
+            };
+            cands[slot..=slot + offset].rotate_right(1);
+        }
     }
 }
 
@@ -597,27 +854,24 @@ fn score_dict_entry(
     Some(dict.word_log_prob(weight, is_rare) + edge_penalty)
 }
 
-/// 判断是否存在无需中间简拼（仅用 Full / Fuzzy / Typo 以及串尾半拼 Prefix）即可到达 `interpreted_len` 的路径。
+/// 计算无需中间简拼（仅用 Full / Fuzzy / Typo 以及串尾半拼 Prefix）即可到达 `interpreted_len` 的最少音节数。
 /// 关键：`Prefix` 边仅出现在串尾，纳入判定后可彻底消除长句打字中途（如 `jintiantianqizhenh`）
 /// 误触发全串中间简拼束搜索导致的 10–25ms 延迟尖刺。
-fn has_non_abbrev_full_path(graph: &SyllableGraph) -> bool {
+fn min_non_abbrev_syllables(graph: &SyllableGraph) -> Option<usize> {
     let n = graph.interpreted_len;
-    if n == 0 {
-        return false;
-    }
-    let mut reach = vec![false; n + 1];
-    reach[0] = true;
+    let mut steps = vec![usize::MAX; n + 1];
+    steps[0] = 0;
     for pos in 0..n {
-        if !reach[pos] {
+        if steps[pos] == usize::MAX {
             continue;
         }
         for e in &graph.edges[pos] {
-            if !matches!(e.kind, EdgeKind::Abbrev) && e.to <= n {
-                reach[e.to] = true;
+            if e.kind != EdgeKind::Abbrev && e.to <= n {
+                steps[e.to] = steps[e.to].min(steps[pos] + 1);
             }
         }
     }
-    reach[n]
+    (steps[n] != usize::MAX).then_some(steps[n])
 }
 
 #[inline]
@@ -642,11 +896,12 @@ fn extract_spans_from(
     max_syls: usize,
     use_abbrev: bool,
     include_rare: bool,
-    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    span_best: &mut SpanPool,
     mut root_matches: Option<&mut Vec<RootNodeMatch>>,
 ) {
     let n = graph.interpreted_len;
     let mut frontier: Vec<WalkState> = vec![WalkState {
+        completion: false,
         pos: start,
         node_idx: 0,
         edge_penalty: 0.0,
@@ -682,6 +937,9 @@ fn extract_spans_from(
                 if edge.to > n {
                     continue;
                 }
+                if edge.kind == EdgeKind::Completion && (start != 0 || state.edge_penalty != 0.0) {
+                    continue;
+                }
                 if edge.kind == EdgeKind::Abbrev && !use_abbrev {
                     continue;
                 }
@@ -707,6 +965,7 @@ fn extract_spans_from(
                         let mut new_syls = state.syls;
                         new_syls[depth] = syl_id;
                         let ns = WalkState {
+                            completion: edge.kind == EdgeKind::Completion,
                             pos: edge.to,
                             node_idx: child_idx,
                             edge_penalty: new_penalty,
@@ -762,6 +1021,7 @@ fn extract_spans_from(
                         let mut new_syls = state.syls;
                         new_syls[depth] = child_node.syl_id;
                         let ns = WalkState {
+                            completion: edge.kind == EdgeKind::Completion,
                             pos: edge.to,
                             node_idx: child_idx,
                             edge_penalty: new_penalty,
@@ -841,11 +1101,12 @@ fn extract_user_spans_from(
     start: usize,
     max_syls: usize,
     use_abbrev: bool,
-    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    span_best: &mut SpanPool,
     mut user_root_cands: Option<&mut Vec<UserRootCandidate>>,
 ) {
     let n = graph.interpreted_len;
     let mut frontier: Vec<WalkState> = vec![WalkState {
+        completion: false,
         pos: start,
         node_idx: 0,
         edge_penalty: 0.0,
@@ -872,6 +1133,9 @@ fn extract_user_spans_from(
                 if edge.to > n {
                     continue;
                 }
+                if edge.kind == EdgeKind::Completion && (start != 0 || state.edge_penalty != 0.0) {
+                    continue;
+                }
                 if edge.kind == EdgeKind::Abbrev && !use_abbrev {
                     continue;
                 }
@@ -895,6 +1159,7 @@ fn extract_user_spans_from(
                         let mut new_syls = state.syls;
                         new_syls[depth] = syl_id;
                         let ns = WalkState {
+                            completion: edge.kind == EdgeKind::Completion,
                             pos: edge.to,
                             node_idx: cidx,
                             edge_penalty: new_penalty,
@@ -927,6 +1192,7 @@ fn extract_user_spans_from(
                         let mut new_syls = state.syls;
                         new_syls[depth] = syl_id;
                         let ns = WalkState {
+                            completion: edge.kind == EdgeKind::Completion,
                             pos: edge.to,
                             node_idx: cidx,
                             edge_penalty: new_penalty,
@@ -974,7 +1240,7 @@ fn record_user_hit(
     now_tick: u64,
     start: usize,
     state: &WalkState,
-    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    span_best: &mut SpanPool,
     mut user_root_cands: Option<&mut Vec<UserRootCandidate>>,
 ) {
     let unode = userdb.node(state.node_idx);
@@ -985,7 +1251,7 @@ fn record_user_hit(
     let syl_slice = &state.syls[..sc];
     let dict_node = dict.lookup_node(syl_slice);
 
-    let bucket = span_best.entry(state.pos).or_default();
+    let (bucket, width) = span_best.bucket(state.pos);
     for ue in &unode.entries {
         if ue.deleted {
             continue;
@@ -1010,13 +1276,16 @@ fn record_user_hit(
 
         if let Some(ref mut rc) = user_root_cands {
             rc.push(UserRootCandidate {
+                completion: state.completion,
                 end: state.pos,
                 text: ue.word.clone(),
                 score,
                 syls: syl_slice.to_vec(),
             });
         }
-        upsert_span_word(bucket, start, &ue.word, score, state);
+        if !state.completion {
+            upsert_span_word(bucket, width, start, &ue.word, score, state);
+        }
     }
 }
 
@@ -1032,7 +1301,7 @@ fn match_compressed_tail(
     max_syls: usize,
     use_abbrev: bool,
     include_rare: bool,
-    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    span_best: &mut SpanPool,
     mut root_matches: Option<&mut Vec<RootNodeMatch>>,
 ) {
     let total_tail = leaf_node.tail_len as usize;
@@ -1061,6 +1330,9 @@ fn match_compressed_tail(
         if edge.kind == EdgeKind::Abbrev && !use_abbrev {
             continue;
         }
+        if edge.kind == EdgeKind::Completion && (start != 0 || state.edge_penalty != 0.0) {
+            continue;
+        }
         if want_syl < edge.syl_start || want_syl >= edge.syl_end {
             continue;
         }
@@ -1077,6 +1349,7 @@ fn match_compressed_tail(
         let mut new_syls = state.syls;
         new_syls[syl_depth] = want_syl;
         let ns = WalkState {
+            completion: edge.kind == EdgeKind::Completion,
             pos: edge.to,
             node_idx: state.node_idx,
             edge_penalty: state.edge_penalty + edge_penalty_for(graph, edge.kind),
@@ -1109,7 +1382,7 @@ fn record_hit(
     start: usize,
     state: &WalkState,
     include_rare: bool,
-    span_best: &mut FxHashMap<usize, Vec<SpanWord>>,
+    span_best: &mut SpanPool,
     root_matches: Option<&mut Vec<RootNodeMatch>>,
 ) {
     let node = dict.node(state.node_idx);
@@ -1119,6 +1392,7 @@ fn record_hit(
 
     if let Some(rm) = root_matches {
         rm.push(RootNodeMatch {
+            completion: state.completion,
             end: state.pos,
             node_idx: state.node_idx,
             edge_penalty: state.edge_penalty,
@@ -1127,8 +1401,13 @@ fn record_hit(
         });
     }
 
+    // 已完整的音节只补充单个词条，不能改变既有整句的拼装和切分。
+    if state.completion {
+        return;
+    }
+
     let syl_slice = &state.syls[..state.syl_count as usize];
-    let bucket = span_best.entry(state.pos).or_default();
+    let (bucket, width) = span_best.bucket(state.pos);
     let mut inserted = 0usize;
     for entry in dict.node_entries(state.node_idx) {
         if entry.is_rare() && !include_rare {
@@ -1145,11 +1424,13 @@ fn record_hit(
         ) else {
             continue;
         };
-        if !upsert_span_word(bucket, start, entry.text, score, state) && userdb.is_none() {
+        if !upsert_span_word(bucket, width, start, entry.text, score, state)
+            && userdb.is_none()
+        {
             break;
         }
         inserted += 1;
-        if inserted >= TOP_WORDS_PER_SPAN {
+        if inserted >= width {
             break;
         }
     }
@@ -1157,6 +1438,7 @@ fn record_hit(
 
 fn upsert_span_word(
     bucket: &mut Vec<SpanWord>,
+    width: usize,
     start: usize,
     text: &str,
     score: f32,
@@ -1172,7 +1454,7 @@ fn upsert_span_word(
         }
         return false;
     }
-    if bucket.len() < TOP_WORDS_PER_SPAN {
+    if bucket.len() < width {
         bucket.push(SpanWord {
             start,
             text: text.to_string(),

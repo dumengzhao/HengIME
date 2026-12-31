@@ -242,6 +242,9 @@ pub enum EdgeKind {
     Fuzzy,
     /// 末尾未打完的半拼前缀（如 `nih` 中末尾的 `h` 或 `zhong` 敲到 `zho`）
     Prefix,
+    /// 全拼末音节已完整，同时也是更长音节的前缀（如 bei ji → bei jing）。
+    /// 只用于补充整词，不参与整句解码。
+    Completion,
     /// 声母简拼（如 `zgr` 中的 `z`/`g`/`r`，`zh` 也作翘舌简拼）
     Abbrev,
     /// 原生邻键纠错（如相邻字符对调 `nhiao`/`na` 等）
@@ -256,7 +259,8 @@ impl EdgeKind {
             EdgeKind::Full => 0.0,
             EdgeKind::Fuzzy => -1.6,
             EdgeKind::Prefix => -2.2,
-            EdgeKind::Abbrev => -4.8,
+            // 完整音节另有合法读音，按简拼的代价补充，减少对低频精确词的挤占。
+            EdgeKind::Abbrev | EdgeKind::Completion => -4.8,
             EdgeKind::Typo => -5.5,
         }
     }
@@ -266,7 +270,7 @@ impl EdgeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphEdge {
     pub to: usize,
-    /// 匹配的音节 ID 区间：`Full/Fuzzy/Typo` 为单元素 `id..id+1`；`Abbrev/Prefix` 为连续范围 `lo..hi`。
+    /// 匹配的音节 ID 区间：`Full/Fuzzy/Typo` 为单元素 `id..id+1`；`Abbrev/Prefix/Completion` 为连续范围 `lo..hi`。
     pub syl_start: SyllableId,
     pub syl_end: SyllableId,
     pub kind: EdgeKind,
@@ -325,7 +329,7 @@ pub struct SyllableGraph {
 #[derive(Debug, Clone, Copy)]
 pub struct SyllabifyOptions {
     pub fuzzy: FuzzyConfig,
-    /// 是否允许声母简拼（`zgr` → 中国人）
+    /// 是否允许声母简拼（`zgr` → 中国人）及完整末音节的额外整词补全
     pub enable_abbrev: bool,
     /// 是否允许相邻字母对调纠错（如 `nihao` 误打 `niaho`、`zhong` 误打 `zohng`）
     pub enable_typo: bool,
@@ -374,12 +378,10 @@ impl SyllableGraph {
             }
             let max_len = (seg_end - pos).min(MAX_SYLLABLE_LEN);
 
-            let mut any_full = false;
             // 1. 精确全拼音节（长度 1..=max_len）
             for len in 1..=max_len {
                 let sub = &input[pos..pos + len];
                 if let Some(id) = lookup_syllable(sub) {
-                    any_full = true;
                     let to = skip_apostrophes(bytes, pos + len);
                     edges[pos].push(GraphEdge::exact(to, id, EdgeKind::Full));
                     reachable[to] = true;
@@ -464,19 +466,24 @@ impl SyllableGraph {
                 let tail_len = n - pos;
                 if (2..=MAX_SYLLABLE_LEN).contains(&tail_len) {
                     let tail = &input[pos..n];
-                    // 若 tail 本身已是完整音节，也允许作为更长音节的前缀（如 `ni` -> `nian`/`ning`，
-                    // 或 `zho` -> `zhong`/`zhou`），只在不是精确匹配时补 Prefix 边以避免膨胀；
-                    // 精确匹配由 Full 覆盖。
-                    if !any_full || lookup_syllable(tail).is_none() {
-                        if let Some(rng) = prefix_range(tail) {
-                            // 排除已被上面 zh/ch/sh 简拼加入的同区间边
-                            let already = edges[pos].iter().any(|e| {
+                    if let Some(mut rng) = prefix_range(tail) {
+                        let kind = if syllable_str(rng.start) == tail {
+                            // 纯单音节输入保持原样。排除已有的精确读音，只补全更长的音节。
+                            rng.start += 1;
+                            EdgeKind::Completion
+                        } else {
+                            EdgeKind::Prefix
+                        };
+                        let enabled =
+                            kind != EdgeKind::Completion || (pos > 0 && opts.enable_abbrev);
+                        if enabled
+                            && !rng.is_empty()
+                            && !edges[pos].iter().any(|e| {
                                 e.to == n && e.syl_start == rng.start && e.syl_end == rng.end
-                            });
-                            if !already {
-                                edges[pos].push(GraphEdge::range(n, rng, EdgeKind::Prefix));
-                                reachable[n] = true;
-                            }
+                            })
+                        {
+                            edges[pos].push(GraphEdge::range(n, rng, kind));
+                            reachable[n] = true;
                         }
                     }
                 }

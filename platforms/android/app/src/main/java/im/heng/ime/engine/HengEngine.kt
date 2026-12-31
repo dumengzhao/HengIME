@@ -64,6 +64,8 @@ object HengEngine {
                     }
                 }
                 val dirs = HengAssetManager.ensureExtracted(context.applicationContext)
+                // 在 heng_create 拉起云同步前完成旧版 personal_info/items.json 无损迁移
+                PersonalInfoStore.migrateLegacyIfNeeded(context.applicationContext)
                 val rc = HengNative.nativeCreate(
                     dirs.sharedDir.absolutePath,
                     dirs.userDir.absolutePath
@@ -176,7 +178,7 @@ object HengEngine {
     }
 
     fun getFeature(key: String): Boolean = synchronized(lock) {
-        if (!initialized) return key != HengFeatures.TYPO_CORRECTION
+        if (!initialized) return key != HengFeatures.TYPO_CORRECTION && key != HengFeatures.FUZZY_F_H
         HengNative.nativeGetFeature(key)
     }
 

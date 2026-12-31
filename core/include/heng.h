@@ -226,6 +226,16 @@ HENG_API int heng_ui_sync(heng_session_t session, int x, int y);
 HENG_API int heng_ui_sync_ex(heng_session_t session, int x, int caret_bottom,
                              int caret_top);
 
+/* 复用组词候选窗展示宿主提供的候选。titles_json 为显示用字符串数组，
+ * 调用期间复制。鼠标选择只回传会话、列表版本和下标（-1 取消），不得在
+ * UI 线程直接调用宿主输入接口。回调函数须在进程内长期有效。 */
+typedef void (*heng_local_pick_fn)(heng_session_t session, uint64_t revision, int index);
+HENG_API int heng_ui_sync_local(heng_session_t session, uint64_t revision, const char *titles_json,
+                                int x, int caret_bottom, int caret_top, heng_local_pick_fn pick);
+/* 方向键与翻页使用组词候选窗导航。空格或 Tab 同步返回当前高亮下标，
+ * 其他按键成功时返回 0，列表已过期或无法处理时返回 -1。 */
+HENG_API int heng_ui_local_key(heng_session_t session, uint64_t revision, int keysym);
+
 /* ---- macOS 外壳专用入口（其他平台不调用）----
  *
  * 为什么不复用 heng_process_key_ex：那是 Windows/Linux 的热路径，一次调用完成
@@ -423,10 +433,20 @@ HENG_API int heng_settings_hide(void);
  *   3 = SERVICE_QUIT         退出算法服务
  *   4 = SERVICE_OPEN_INSTALL 打开程序目录
  *
- * 语义约定：在 core UI 线程同步执行，实现方只应做投递（post 消息 / 排队），
+ * 语义约定：在发起请求的线程同步执行，实现方只应做投递（post 消息 / 排队），
  * 不要阻塞，也不要反向外调 core 后长时间持有 core 锁。传 NULL 注销。 */
 typedef void (*heng_service_handler_fn)(void* ctx, int action);
 HENG_API int heng_set_service_handler(heng_service_handler_fn cb, void* ctx);
+
+/* 本机个人信息补全设置页 API 桥接（macOS 等宿主注册）：
+ * 设置窗口内嵌「个人信息」页通过本地 HTTP `/api` 发起 `personal.*` 命令，
+ * core 直接同步转交给宿主处理，由宿主调用 `reply(reply_ctx, ok, json_utf8)`
+ * 回写结果（`ok != 0` 时 `json_utf8` 为 JSON 数据，否则为 UTF-8 错误提示）。
+ * 传 NULL 注销。 */
+typedef void (*heng_personal_reply_fn)(void* reply_ctx, int ok, const char* json);
+typedef void (*heng_personal_handler_fn)(void* ctx, const char* cmd, const char* args_json,
+                                         heng_personal_reply_fn reply, void* reply_ctx);
+HENG_API int heng_set_personal_handler(heng_personal_handler_fn cb, void* ctx);
 
 /* 在资源管理器中打开某个目录（v10 追加）。dir 为 UTF-8 路径。
  * 目录不存在或参数非法返回 HENG_FALSE。 */
@@ -588,6 +608,7 @@ HENG_API int heng_select_schema(heng_session_t session, const char* schema_id);
 
 /* 一次性取当前会话的全部候选 JSON（横条滚动与展开面板共用）：
  * {"preedit":"...","input":"...","highlighted":0,"candidates":["你好",...],"t9_syllables":["ni","mi",...]}。
+ * input 和 preedit 同时为空时，candidates 为可点选的联想词，不处于组词状态。
  * 用 heng_free_string 释放。 */
 HENG_API int heng_get_candidates(heng_session_t session, int max_count, char** out_json);
 

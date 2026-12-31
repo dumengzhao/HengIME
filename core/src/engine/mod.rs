@@ -290,7 +290,19 @@ impl Engine {
         id: RimeSessionId,
         want: usize,
     ) -> Result<(Vec<String>, i32, i32), EngineError> {
-        self.native.get_bar_candidates(id, want)
+        self.native.get_bar_candidates(id, want, false)
+    }
+
+    pub(crate) fn get_mobile_candidates(
+        &self,
+        id: RimeSessionId,
+        want: usize,
+    ) -> Result<(Vec<String>, i32, i32), EngineError> {
+        self.native.get_bar_candidates(id, want, true)
+    }
+
+    pub(crate) fn reset_context(&self, id: RimeSessionId) {
+        self.native.reset_context(id);
     }
 
     /// 选候选；当候选列表里只有「原样上屏」兜底项时，直接提交当前输入串。

@@ -24,6 +24,13 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 // ---- 行模型 ----
 
 #[derive(Debug, Clone)]
@@ -75,6 +82,25 @@ pub struct ClipboardItem {
     pub created_at: i64,
     pub expires_at: Option<i64>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountPhrase {
+    pub code: String,
+    pub text: String,
+    pub weight: i64,
+    pub updated_at: i64,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountPersonal {
+    pub payload: String,
+    pub encrypted: bool,
+    pub updated_at: i64,
+}
+
+/// 单账号自定义短语有效条目上限。
+pub const MAX_PHRASES_PER_ACCOUNT: usize = 5000;
 
 /// 剪贴板非置顶记录默认保留时长：24 小时（置顶项不过期）。
 pub const CLIPBOARD_DEFAULT_TTL_SECS: i64 = 86_400;
@@ -152,6 +178,23 @@ CREATE TABLE IF NOT EXISTS profile (
   payload         TEXT    NOT NULL,
   updated_at      INTEGER NOT NULL,
   PRIMARY KEY (account_id, installation_id)
+);
+-- 跨设备同步自定义短语（按 (account_id, code, text) 唯一，LWW 时间戳 + 墓碑同步）。
+CREATE TABLE IF NOT EXISTS account_phrase (
+  account_id  INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  code        TEXT    NOT NULL,
+  text        TEXT    NOT NULL,
+  weight      INTEGER NOT NULL DEFAULT 100,
+  updated_at  INTEGER NOT NULL,
+  deleted     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account_id, code, text)
+);
+-- 跨设备同步个人信息补全配置（每账号一份，客户端设口令时存 E2EE v1 密文，否则存明文 JSON）。
+CREATE TABLE IF NOT EXISTS account_personal (
+  account_id  INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+  payload     TEXT    NOT NULL,
+  encrypted   INTEGER NOT NULL DEFAULT 0,
+  updated_at  INTEGER NOT NULL
 );
 "#;
 
@@ -284,9 +327,11 @@ pub fn update_password(
     Ok(())
 }
 
-/// 删除账号及其全部从属数据（clipboard/profile/token/snapshot/device 行）。文件由调用方删。
+/// 删除账号及其全部从属数据（clipboard/profile/phrase/personal/token/snapshot/device 行）。文件由调用方删。
 pub fn delete_account(conn: &Connection, account_id: i64) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM account_phrase WHERE account_id = :i", named_params! { ":i": account_id })?;
+    tx.execute("DELETE FROM account_personal WHERE account_id = :i", named_params! { ":i": account_id })?;
     tx.execute("DELETE FROM clipboard_item WHERE account_id = :i", named_params! { ":i": account_id })?;
     tx.execute("DELETE FROM profile WHERE account_id = :i", named_params! { ":i": account_id })?;
     tx.execute("DELETE FROM token WHERE account_id = :i", named_params! { ":i": account_id })?;
@@ -1068,6 +1113,239 @@ pub fn clear_clipboard_items(
     }
 }
 
+// ---- 跨设备自定义短语 ----
+
+fn row_to_phrase(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountPhrase> {
+    Ok(AccountPhrase {
+        code: r.get(0)?,
+        text: r.get(1)?,
+        weight: r.get(2)?,
+        updated_at: r.get(3)?,
+        deleted: r.get::<_, i64>(4)? != 0,
+    })
+}
+
+pub fn list_account_phrases(
+    conn: &Connection,
+    account_id: i64,
+    include_deleted: bool,
+) -> rusqlite::Result<Vec<AccountPhrase>> {
+    let sql = if include_deleted {
+        "SELECT code, text, weight, updated_at, deleted FROM account_phrase
+         WHERE account_id = :a ORDER BY code ASC, weight DESC, text ASC"
+    } else {
+        "SELECT code, text, weight, updated_at, deleted FROM account_phrase
+         WHERE account_id = :a AND deleted = 0 ORDER BY code ASC, weight DESC, text ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(named_params! { ":a": account_id }, row_to_phrase)?;
+    rows.collect()
+}
+
+pub fn count_account_phrases(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM account_phrase WHERE account_id = :a AND deleted = 0",
+        named_params! { ":a": account_id },
+        |r| r.get(0),
+    )
+}
+
+/// 控制台新增或编辑单条短语：确保时间戳严格单调递增，编辑改键时为旧键写入墓碑。
+pub fn upsert_account_phrase(
+    conn: &Connection,
+    account_id: i64,
+    code: &str,
+    text: &str,
+    weight: i64,
+    old_key: Option<(&str, &str)>,
+) -> rusqlite::Result<AccountPhrase> {
+    let now = now_unix_ms();
+    let tx = conn.unchecked_transaction()?;
+    if let Some((old_code, old_text)) = old_key {
+        if old_code != code || old_text != text {
+            let old_ts: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM account_phrase
+                     WHERE account_id = :a AND code = :c AND text = :t",
+                    named_params! { ":a": account_id, ":c": old_code, ":t": old_text },
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let del_ts = old_ts.map(|t| now.max(t + 1)).unwrap_or(now);
+            tx.execute(
+                "INSERT INTO account_phrase (account_id, code, text, weight, updated_at, deleted)
+                 VALUES (:a, :c, :t, :w, :u, 1)
+                 ON CONFLICT(account_id, code, text) DO UPDATE SET
+                   updated_at = excluded.updated_at, deleted = 1",
+                named_params! {
+                    ":a": account_id, ":c": old_code, ":t": old_text, ":w": weight, ":u": del_ts,
+                },
+            )?;
+        }
+    }
+    let prev_ts: Option<i64> = tx
+        .query_row(
+            "SELECT updated_at FROM account_phrase
+             WHERE account_id = :a AND code = :c AND text = :t",
+            named_params! { ":a": account_id, ":c": code, ":t": text },
+            |r| r.get(0),
+        )
+        .optional()?;
+    let ts = prev_ts.map(|t| now.max(t + 1)).unwrap_or(now);
+    tx.execute(
+        "INSERT INTO account_phrase (account_id, code, text, weight, updated_at, deleted)
+         VALUES (:a, :c, :t, :w, :u, 0)
+         ON CONFLICT(account_id, code, text) DO UPDATE SET
+           weight = excluded.weight, updated_at = excluded.updated_at, deleted = 0",
+        named_params! {
+            ":a": account_id, ":c": code, ":t": text, ":w": weight, ":u": ts,
+        },
+    )?;
+    tx.commit()?;
+    Ok(AccountPhrase {
+        code: code.to_string(),
+        text: text.to_string(),
+        weight,
+        updated_at: ts,
+        deleted: false,
+    })
+}
+
+/// 控制台软删除单条短语（写墓碑以同步到所有已连接设备）。
+pub fn delete_account_phrase(
+    conn: &Connection,
+    account_id: i64,
+    code: &str,
+    text: &str,
+) -> rusqlite::Result<bool> {
+    let existing: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT updated_at, deleted FROM account_phrase
+             WHERE account_id = :a AND code = :c AND text = :t",
+            named_params! { ":a": account_id, ":c": code, ":t": text },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((prev_ts, prev_del)) = existing else {
+        return Ok(false);
+    };
+    let ts = now_unix_ms().max(prev_ts + 1);
+    conn.execute(
+        "UPDATE account_phrase SET deleted = 1, updated_at = :u
+         WHERE account_id = :a AND code = :c AND text = :t",
+        named_params! { ":u": ts, ":a": account_id, ":c": code, ":t": text },
+    )?;
+    Ok(prev_del == 0)
+}
+
+/// 客户端批量 LWW 合并短语（按 updated_at 取新；同时间戳时删除优先、其次权重高者优先）。
+/// 返回该账号合并后的全量记录（含墓碑），供客户端回写本地。
+pub fn sync_account_phrases(
+    conn: &Connection,
+    account_id: i64,
+    incoming: &[AccountPhrase],
+) -> rusqlite::Result<Vec<AccountPhrase>> {
+    let tx = conn.unchecked_transaction()?;
+    for item in incoming {
+        let existing: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT weight, updated_at, deleted FROM account_phrase
+                 WHERE account_id = :a AND code = :c AND text = :t",
+                named_params! { ":a": account_id, ":c": &item.code, ":t": &item.text },
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let should_apply = match existing {
+            None => true,
+            Some((old_w, old_ts, old_del)) => {
+                let old_deleted = old_del != 0;
+                if item.updated_at > old_ts {
+                    true
+                } else if item.updated_at == old_ts {
+                    (item.deleted && !old_deleted)
+                        || (item.deleted == old_deleted && item.weight > old_w)
+                } else {
+                    false
+                }
+            }
+        };
+        if should_apply {
+            tx.execute(
+                "INSERT INTO account_phrase (account_id, code, text, weight, updated_at, deleted)
+                 VALUES (:a, :c, :t, :w, :u, :d)
+                 ON CONFLICT(account_id, code, text) DO UPDATE SET
+                   weight = excluded.weight,
+                   updated_at = excluded.updated_at,
+                   deleted = excluded.deleted",
+                named_params! {
+                    ":a": account_id,
+                    ":c": &item.code,
+                    ":t": &item.text,
+                    ":w": item.weight,
+                    ":u": item.updated_at,
+                    ":d": if item.deleted { 1 } else { 0 },
+                },
+            )?;
+        }
+    }
+    tx.commit()?;
+    list_account_phrases(conn, account_id, true)
+}
+
+// ---- 跨设备个人信息补全 ----
+
+pub fn get_account_personal(
+    conn: &Connection,
+    account_id: i64,
+) -> rusqlite::Result<Option<AccountPersonal>> {
+    conn.query_row(
+        "SELECT payload, encrypted, updated_at FROM account_personal WHERE account_id = :a",
+        named_params! { ":a": account_id },
+        |r| {
+            Ok(AccountPersonal {
+                payload: r.get(0)?,
+                encrypted: r.get::<_, i64>(1)? != 0,
+                updated_at: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
+pub fn put_account_personal(
+    conn: &Connection,
+    account_id: i64,
+    payload: &str,
+    encrypted: bool,
+    updated_at: i64,
+) -> rusqlite::Result<i64> {
+    let ts = if updated_at > 0 { updated_at } else { now_unix_ms() };
+    conn.execute(
+        "INSERT INTO account_personal (account_id, payload, encrypted, updated_at)
+         VALUES (:a, :p, :e, :u)
+         ON CONFLICT(account_id) DO UPDATE SET
+           payload = excluded.payload,
+           encrypted = excluded.encrypted,
+           updated_at = excluded.updated_at",
+        named_params! {
+            ":a": account_id,
+            ":p": payload,
+            ":e": if encrypted { 1 } else { 0 },
+            ":u": ts,
+        },
+    )?;
+    Ok(ts)
+}
+
+pub fn has_account_personal(conn: &Connection, account_id: i64) -> rusqlite::Result<bool> {
+    let v: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM account_personal WHERE account_id = :a)",
+        named_params! { ":a": account_id },
+        |r| r.get(0),
+    )?;
+    Ok(v != 0)
+}
+
 // ---- 磁盘文件路径 ----
 
 /// 快照本体落点：`<data_dir>/<account_id>/<installation_id>/<file_name>`。
@@ -1269,5 +1547,65 @@ mod tests {
         let after_exp = list_clipboard_items(&conn, acc, None, 100).unwrap();
         assert_eq!(after_exp.len(), 1);
         assert_eq!(after_exp[0].id, a1.id);
+    }
+
+    #[test]
+    fn phrases_lww_merge_and_personal_crud() {
+        let conn = tmp_conn();
+        let acc = create_account(&conn, "alice", "h", false).unwrap();
+
+        // 1. 短语：新建、重命名写旧键墓碑、LWW 合并
+        let p1 = upsert_account_phrase(&conn, acc, "yx", "a@b.com", 100, None).unwrap();
+        assert_eq!(count_account_phrases(&conn, acc).unwrap(), 1);
+
+        let p2 = upsert_account_phrase(&conn, acc, "mail", "a@b.com", 200, Some(("yx", "a@b.com"))).unwrap();
+        assert_eq!(count_account_phrases(&conn, acc).unwrap(), 1);
+        let all = list_account_phrases(&conn, acc, true).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|x| x.code == "yx" && x.deleted));
+        assert!(all.iter().any(|x| x.code == "mail" && !x.deleted && x.weight == 200));
+
+        // 较旧的客户端同步旧的 yx 不应复活墓碑；较新的新增应合并进来
+        let merged = sync_account_phrases(
+            &conn,
+            acc,
+            &[
+                AccountPhrase {
+                    code: "yx".into(),
+                    text: "a@b.com".into(),
+                    weight: 100,
+                    updated_at: p1.updated_at,
+                    deleted: false,
+                },
+                AccountPhrase {
+                    code: "dz".into(),
+                    text: "北京市朝阳区".into(),
+                    weight: 150,
+                    updated_at: p2.updated_at + 10,
+                    deleted: false,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(merged.iter().any(|x| x.code == "yx" && x.deleted), "旧时间戳不得复活墓碑");
+        assert!(merged.iter().any(|x| x.code == "dz" && !x.deleted && x.weight == 150));
+
+        // 软删除
+        assert!(delete_account_phrase(&conn, acc, "dz", "北京市朝阳区").unwrap());
+        assert_eq!(count_account_phrases(&conn, acc).unwrap(), 1);
+
+        // 2. 个人信息：读写与账号级联删除
+        assert!(!has_account_personal(&conn, acc).unwrap());
+        assert!(get_account_personal(&conn, acc).unwrap().is_none());
+        let ts = put_account_personal(&conn, acc, r#"{"entries":[]}"#, false, 123456).unwrap();
+        assert_eq!(ts, 123456);
+        let got = get_account_personal(&conn, acc).unwrap().unwrap();
+        assert_eq!(got.payload, r#"{"entries":[]}"#);
+        assert!(!got.encrypted);
+        assert!(has_account_personal(&conn, acc).unwrap());
+
+        delete_account(&conn, acc).unwrap();
+        assert!(list_account_phrases(&conn, acc, true).unwrap().is_empty());
+        assert!(get_account_personal(&conn, acc).unwrap().is_none());
     }
 }

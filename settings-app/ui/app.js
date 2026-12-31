@@ -5,6 +5,7 @@ const PAGES = [
   { id: "schemas", name: "输入方案" },
   { id: "look",    name: "外观" },
   { id: "cand",    name: "候选" },
+  ...(window.__hengPersonal ? [{ id: "personal", name: "个人信息" }] : []),
   { id: "keys",    name: "快捷键" },
   { id: "punct",   name: "标点符号" },
   { id: "dict",    name: "词库" },
@@ -165,6 +166,12 @@ function actions(btns) {
 }
 
 // ---------- 导航 ----------
+
+function openPersonalPage() {
+  pageId = "personal";
+  renderNav();
+  render();
+}
 
 function renderNav() {
   const nav = document.getElementById("nav");
@@ -482,6 +489,11 @@ function pageCand() {
   head("候选 · 显示策略与模糊音，改完立即生效");
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
+  if (window.__hengPersonal) {
+    const open = el("button", "mini-btn", "管理信息");
+    open.onclick = openPersonalPage;
+    rows.appendChild(row("个人信息补全", "手机号、邮箱、QQ 号和自定义内容", { extra: open }));
+  }
   // [显示名, state.json 里的键, 默认值, 开启时的说明, 关闭时的说明]
   const defs = [
     ["英文词优先", "english_priority", true,
@@ -1284,6 +1296,436 @@ function pageAbout() {
   actions([]);
 }
 
+// ---------- 个人信息补全（内嵌设置页） ----------
+
+const PI_KINDS = [
+  { id: "phone",  title: "手机号", hint: "11 位手机号码" },
+  { id: "email",  title: "邮箱",   hint: "name@example.com" },
+  { id: "qq",     title: "QQ 号",  hint: "QQ 号码" },
+  { id: "custom", title: "自定义", hint: "以字母或数字开头的内容" },
+];
+
+let piState = null;
+let piFilter = "all"; // "all" | "phone" | "email" | "qq" | "custom"
+let piShowOptions = false;
+let piForm = null; // null | { mode: "single"|"batch", editing, id, auto, kind, value, note, allowSuffix, lines, err }
+let piPreviewQuery = "";
+let piPreviewItems = [];
+
+function piDetectKind(val) {
+  const v = (val || "").trim();
+  if (v.includes("@")) return "email";
+  if (/^\d+$/.test(v)) {
+    if (v.length === 11 && v.startsWith("1")) return "phone";
+    if (v.length >= 5 && v.length <= 12) return "qq";
+  }
+  return "custom";
+}
+
+function piKindTitle(id) {
+  const found = PI_KINDS.find((k) => k.id === id);
+  return found ? found.title : "自定义";
+}
+
+function piKindHint(id) {
+  const found = PI_KINDS.find((k) => k.id === id);
+  return found ? found.hint : "以字母或数字开头的内容";
+}
+
+async function piLoad() {
+  const r = await ipc("personal.load");
+  if (r.ok && r.data) {
+    piState = r.data;
+    if (pageId === "personal") renderPersonal();
+  } else {
+    piState = { entries: [], options: { enabled: true, prefix: true, suffix: true, ignoreCase: true, mask: false, minimum: 3, tailLength: 4 }, available: false, error: r.error || "读取失败" };
+    if (pageId === "personal") renderPersonal();
+  }
+}
+
+async function piUpdateOptions(patch, msg) {
+  const r = await ipc("personal.options", patch);
+  if (!r.ok) return setToast(r.error || "保存失败", true);
+  piState = r.data;
+  renderPersonal();
+  if (piPreviewQuery) piRunPreview(piPreviewQuery);
+  if (msg) setToast(msg, false);
+}
+
+async function piRunPreview(query) {
+  piPreviewQuery = query;
+  const listEl = document.getElementById("pi-preview-list");
+  if (!query) {
+    piPreviewItems = [];
+    if (listEl) listEl.innerHTML = "";
+    return;
+  }
+  const r = await ipc("personal.preview", { query });
+  if (query !== piPreviewQuery) return;
+  piPreviewItems = (r.ok && r.data && r.data.items) || [];
+  piFillPreviewList();
+}
+
+function piFillPreviewList() {
+  const listEl = document.getElementById("pi-preview-list");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (!piPreviewQuery) return;
+  if (!piPreviewItems.length) {
+    listEl.appendChild(el("div", "empty", "没有匹配的信息"));
+    return;
+  }
+  for (const item of piPreviewItems) {
+    const line = el("div", "pi-preview-item");
+    line.appendChild(el("span", "tag", item.suffix ? "尾号" : "前缀"));
+    line.appendChild(el("span", "pi-val", item.display));
+    if (item.note) line.appendChild(el("span", "pi-note", item.note));
+    listEl.appendChild(line);
+  }
+}
+
+function pagePersonal() {
+  if (!piState) {
+    head("个人信息补全 · 正在读取…");
+    document.getElementById("rows").innerHTML = "";
+    actions([]);
+    piLoad();
+    return;
+  }
+  renderPersonal();
+}
+
+function renderPersonal() {
+  const opts = (piState && piState.options) || {
+    enabled: true, prefix: true, suffix: true, ignoreCase: true, mask: false, minimum: 3, tailLength: 4,
+  };
+  const entries = (piState && piState.entries) || [];
+
+  let desc = "";
+  if (!opts.enabled) {
+    desc = "补全已关闭，已保存的信息仍可管理";
+  } else {
+    const parts = [];
+    if (opts.prefix) parts.push("至少 " + opts.minimum + " 位前缀");
+    if (opts.suffix) parts.push(opts.tailLength + " 位数字尾号");
+    desc = parts.length
+      ? "输入" + parts.join("或") + "，按空格或 Tab 补全"
+      : "请在「匹配与隐私」中开启前缀或尾号匹配";
+  }
+  head("个人信息补全 · " + desc);
+
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  actions([]);
+
+  // 错误条
+  if (piState && piState.error) {
+    const bar = el("div", "pi-err-bar");
+    bar.appendChild(el("span", "", piState.error));
+    const retry = el("button", "", "重新读取");
+    retry.onclick = async () => {
+      const r = await ipc("personal.reload");
+      if (r.ok && r.data) { piState = r.data; renderPersonal(); }
+      else setToast(r.error || "读取失败", true);
+    };
+    bar.appendChild(retry);
+    rows.appendChild(bar);
+  }
+
+  // 总开关
+  rows.appendChild(row("启用个人信息补全", opts.enabled ? "跨设备同步（沿用词库同步周期，设剪贴板口令后自动端到端加密）" : "当前已暂停触发补全", {
+    pill: !!opts.enabled,
+    onPill: () => piUpdateOptions({ enabled: !opts.enabled }, opts.enabled ? "已关闭个人信息补全" : "已启用个人信息补全"),
+  }));
+
+  // 折叠区：匹配与隐私
+  const optPanel = el("div", "pi-panel");
+  const optHead = el("div", "pi-opt-head");
+  optHead.appendChild(el("span", "", "匹配与隐私设置"));
+  optHead.appendChild(el("span", "", piShowOptions ? "收起 ▴" : "展开 ▾"));
+  optHead.onclick = () => { piShowOptions = !piShowOptions; renderPersonal(); };
+  optPanel.appendChild(optHead);
+
+  if (piShowOptions) {
+    const body = el("div", "pi-opt-body");
+
+    const mkStepper = (val, min, max, disabled, onSet) => {
+      const wrap = el("div", "pi-stepper");
+      const minus = el("button", "", "−");
+      minus.disabled = disabled || val <= min;
+      minus.onclick = () => onSet(val - 1);
+      const plus = el("button", "", "+");
+      plus.disabled = disabled || val >= max;
+      plus.onclick = () => onSet(val + 1);
+      wrap.appendChild(minus);
+      wrap.appendChild(el("span", "pi-num", val + " 位"));
+      wrap.appendChild(plus);
+      return wrap;
+    };
+
+    const r1 = el("div", "pi-opt-row");
+    const r1l = el("div", "pi-opt-left");
+    const pPrefix = el("div", "pill" + (opts.prefix ? " on" : ""), opts.prefix ? "已开启" : "已关闭");
+    pPrefix.onclick = () => piUpdateOptions({ prefix: !opts.prefix });
+    r1l.appendChild(el("span", "", "前缀匹配"));
+    r1l.appendChild(pPrefix);
+    r1.appendChild(r1l);
+    r1.appendChild(mkStepper(opts.minimum, 2, 8, !opts.prefix, (v) => piUpdateOptions({ minimum: v })));
+    body.appendChild(r1);
+
+    const r2 = el("div", "pi-opt-row");
+    const r2l = el("div", "pi-opt-left");
+    const pSuffix = el("div", "pill" + (opts.suffix ? " on" : ""), opts.suffix ? "已开启" : "已关闭");
+    pSuffix.onclick = () => piUpdateOptions({ suffix: !opts.suffix });
+    r2l.appendChild(el("span", "", "数字尾号匹配"));
+    r2l.appendChild(pSuffix);
+    r2.appendChild(r2l);
+    r2.appendChild(mkStepper(opts.tailLength, 2, 8, !opts.suffix, (v) => piUpdateOptions({ tailLength: v })));
+    body.appendChild(r2);
+
+    const r3 = el("div", "pi-opt-row");
+    r3.appendChild(el("span", "", "匹配时忽略英文大小写"));
+    const pCase = el("div", "pill" + (opts.ignoreCase ? " on" : ""), opts.ignoreCase ? "已开启" : "已关闭");
+    pCase.onclick = () => piUpdateOptions({ ignoreCase: !opts.ignoreCase });
+    r3.appendChild(pCase);
+    body.appendChild(r3);
+
+    const r4 = el("div", "pi-opt-row");
+    r4.appendChild(el("span", "", "隐藏候选和列表中的部分字符"));
+    const pMask = el("div", "pill" + (opts.mask ? " on" : ""), opts.mask ? "已开启" : "已关闭");
+    pMask.onclick = () => piUpdateOptions({ mask: !opts.mask });
+    r4.appendChild(pMask);
+    body.appendChild(r4);
+
+    optPanel.appendChild(body);
+  }
+  rows.appendChild(optPanel);
+
+  // 分类筛选 + 添加/批量添加工具条
+  const toolbar = el("div", "pi-toolbar");
+  const tabs = el("div", "seg-tabs");
+  const tabDefs = [{ id: "all", title: "全部 " + entries.length }, ...PI_KINDS];
+  for (const t of tabDefs) {
+    const tab = el("div", "seg-tab" + (piFilter === t.id ? " active" : ""), t.title);
+    tab.onclick = () => { piFilter = t.id; renderPersonal(); };
+    tabs.appendChild(tab);
+  }
+  toolbar.appendChild(tabs);
+
+  const btns = el("div", "pi-btns");
+  const btnBatch = el("button", "", "批量添加");
+  btnBatch.onclick = () => {
+    piForm = { mode: "batch", lines: "", err: "" };
+    renderPersonal();
+  };
+  const btnAdd = el("button", "primary", "+ 添加信息");
+  btnAdd.onclick = () => {
+    const isAll = piFilter === "all";
+    piForm = {
+      mode: "single",
+      editing: false,
+      id: null,
+      auto: isAll,
+      kind: isAll ? "phone" : piFilter,
+      value: "",
+      note: "",
+      allowSuffix: false,
+      err: "",
+    };
+    renderPersonal();
+  };
+  btns.appendChild(btnBatch);
+  btns.appendChild(btnAdd);
+  toolbar.appendChild(btns);
+  rows.appendChild(toolbar);
+
+  // 内联添加/编辑表单
+  if (piForm) {
+    rows.appendChild(buildPersonalForm());
+  }
+
+  // 条目列表
+  const visible = entries.filter((e) => piFilter === "all" || e.kind === piFilter);
+  if (!visible.length) {
+    const emptyMsg = piFilter === "all"
+      ? "还没有保存个人信息，直接填写号码或邮箱即可，无需设置快捷编码"
+      : "还没有保存" + piKindTitle(piFilter);
+    rows.appendChild(el("div", "empty", emptyMsg));
+  } else {
+    for (const item of visible) {
+      const r = el("div", "row");
+      r.appendChild(el("span", "tag", item.kindTitle || piKindTitle(item.kind)));
+      const valSpan = el("span", "pi-val", item.display || item.value);
+      valSpan.style.marginLeft = "10px";
+      r.appendChild(valSpan);
+      if (item.note) r.appendChild(el("span", "pi-note", item.note));
+      r.appendChild(el("div", "spacer"));
+      const editBtn = el("button", "row-del", "编辑");
+      editBtn.onclick = () => {
+        piForm = {
+          mode: "single",
+          editing: true,
+          id: item.id,
+          auto: false,
+          kind: item.kind,
+          value: item.value,
+          note: item.note || "",
+          allowSuffix: !!item.allowSuffix,
+          err: "",
+        };
+        renderPersonal();
+      };
+      const delBtn = el("button", "row-del", "删除");
+      delBtn.onclick = async () => {
+        if (!(await confirmDialog("删除这条信息？", "同时清除这条信息的使用记录。", "删除"))) return;
+        const res = await ipc("personal.delete", { id: item.id });
+        if (!res.ok) return setToast(res.error || "删除失败", true);
+        piState = res.data;
+        if (piForm && piForm.id === item.id) piForm = null;
+        renderPersonal();
+        if (piPreviewQuery) piRunPreview(piPreviewQuery);
+        setToast("已删除", false);
+      };
+      r.appendChild(editBtn);
+      r.appendChild(delBtn);
+      rows.appendChild(r);
+    }
+  }
+
+  // 试一试实时预览
+  const prevBox = el("div", "pi-preview");
+  const prevBar = el("div", "pi-preview-bar");
+  prevBar.appendChild(el("span", "", "试一试"));
+  const prevInput = document.createElement("input");
+  prevInput.placeholder = "输入前缀或尾号预览匹配结果";
+  prevInput.spellcheck = false;
+  prevInput.value = piPreviewQuery;
+  prevInput.oninput = () => piRunPreview(prevInput.value);
+  prevBar.appendChild(prevInput);
+  prevBox.appendChild(prevBar);
+  const prevList = el("div", "pi-preview-list");
+  prevList.id = "pi-preview-list";
+  prevBox.appendChild(prevList);
+  rows.appendChild(prevBox);
+  piFillPreviewList();
+
+  rows.appendChild(el("div", "hint", "信息保存在 <user_dir>/.heng/personal.json（0600 权限，不写入拼音词库），沿用词库同步定时任务跨设备同步；已设云剪贴板口令时自动端到端加密，并可在服务端控制台查看和配置。"));
+}
+
+function buildPersonalForm() {
+  const f = piForm;
+  const box = el("div", "pi-form");
+  const headRow = el("div", "pi-form-title");
+  headRow.appendChild(el("span", "", f.mode === "batch" ? "批量添加信息" : (f.editing ? "编辑信息" : "添加信息")));
+  box.appendChild(headRow);
+
+  if (f.mode === "batch") {
+    const fld = el("div", "pi-field");
+    fld.appendChild(el("label", "", "每行一条，自动识别类型；可在内容后用 Tab 分隔备注"));
+    const ta = document.createElement("textarea");
+    ta.placeholder = "13800138000\t工作号\nname@example.com\t个人邮箱";
+    ta.spellcheck = false;
+    ta.value = f.lines || "";
+    ta.oninput = () => { f.lines = ta.value; };
+    fld.appendChild(ta);
+    box.appendChild(fld);
+  } else {
+    // 类型切换
+    const seg = el("div", "seg-tabs");
+    if (!f.editing) {
+      const autoTab = el("div", "seg-tab" + (f.auto ? " active" : ""), "自动识别");
+      autoTab.onclick = () => { f.auto = true; renderPersonal(); };
+      seg.appendChild(autoTab);
+    }
+    for (const k of PI_KINDS) {
+      const t = el("div", "seg-tab" + (!f.auto && f.kind === k.id ? " active" : ""), k.title);
+      t.onclick = () => { f.auto = false; f.kind = k.id; renderPersonal(); };
+      seg.appendChild(t);
+    }
+    box.appendChild(seg);
+
+    const curKind = () => (f.auto ? piDetectKind(f.value) : f.kind);
+
+    const fVal = el("div", "pi-field");
+    fVal.appendChild(el("label", "", "内容"));
+    const inpVal = document.createElement("input");
+    inpVal.spellcheck = false;
+    inpVal.placeholder = f.auto ? "输入手机号、邮箱、QQ 号或自定义内容" : piKindHint(f.kind);
+    inpVal.value = f.value || "";
+    const detectEl = el("div", "pi-detect", "");
+    const suffixWrap = el("label", "pi-check");
+    const suffixCb = document.createElement("input");
+    suffixCb.type = "checkbox";
+    suffixCb.checked = !!f.allowSuffix;
+    suffixCb.onchange = () => { f.allowSuffix = suffixCb.checked; };
+    suffixWrap.appendChild(suffixCb);
+    suffixWrap.appendChild(document.createTextNode("允许通过末尾数字匹配"));
+
+    const refreshHints = () => {
+      const k = curKind();
+      detectEl.textContent = (f.auto && f.value.trim()) ? ("将保存为：" + piKindTitle(k)) : "";
+      suffixWrap.style.display = k === "custom" ? "inline-flex" : "none";
+    };
+    inpVal.oninput = () => { f.value = inpVal.value; refreshHints(); };
+    fVal.appendChild(inpVal);
+    fVal.appendChild(detectEl);
+    box.appendChild(fVal);
+
+    const fNote = el("div", "pi-field");
+    fNote.appendChild(el("label", "", "备注（选填）"));
+    const inpNote = document.createElement("input");
+    inpNote.placeholder = "例如：工作号、常用邮箱";
+    inpNote.value = f.note || "";
+    inpNote.oninput = () => { f.note = inpNote.value; };
+    fNote.appendChild(inpNote);
+    box.appendChild(fNote);
+
+    box.appendChild(suffixWrap);
+    refreshHints();
+  }
+
+  if (f.err) box.appendChild(el("div", "pi-err", f.err));
+
+  const foot = el("div", "phrase-form-foot");
+  const cancel = el("button", "", "取消");
+  cancel.onclick = () => { piForm = null; renderPersonal(); };
+  const save = el("button", "primary", "保存");
+  save.onclick = async () => {
+    f.err = "";
+    if (f.mode === "batch") {
+      if (!(f.lines || "").trim()) { f.err = "请至少填写一条信息"; renderPersonal(); return; }
+      const r = await ipc("personal.batch", { lines: f.lines });
+      if (!r.ok) { f.err = r.error || "保存失败"; renderPersonal(); return; }
+      piState = r.data.state || piState;
+      piForm = null;
+      renderPersonal();
+      if (piPreviewQuery) piRunPreview(piPreviewQuery);
+      setToast("已添加 " + (r.data.added || 0) + " 条信息", false);
+    } else {
+      if (!(f.value || "").trim()) { f.err = "请填写内容"; renderPersonal(); return; }
+      const payload = {
+        id: f.id || null,
+        auto: !!f.auto,
+        kind: f.auto ? piDetectKind(f.value) : f.kind,
+        value: f.value,
+        note: f.note || "",
+        allowSuffix: !!f.allowSuffix,
+      };
+      const r = await ipc("personal.save", payload);
+      if (!r.ok) { f.err = r.error || "保存失败"; renderPersonal(); return; }
+      piState = r.data;
+      piForm = null;
+      renderPersonal();
+      if (piPreviewQuery) piRunPreview(piPreviewQuery);
+      setToast(f.editing ? "已更新信息" : "已添加信息", false);
+    }
+  };
+  foot.appendChild(cancel);
+  foot.appendChild(save);
+  box.appendChild(foot);
+  return box;
+}
+
 // ---------- 渲染入口 ----------
 
 function head(text) {
@@ -1293,8 +1735,8 @@ function head(text) {
 function render() {
   if (!S) return;
   const fn = { profile: pageProfile, schemas: pageSchemas, look: pageLook, cand: pageCand,
-               keys: pageKeys, punct: pagePunct, dict: pageDict, service: pageService,
-               about: pageAbout }[pageId];
+               personal: pagePersonal, keys: pageKeys, punct: pagePunct, dict: pageDict,
+               service: pageService, about: pageAbout }[pageId];
   (fn || pageDict)();
 }
 

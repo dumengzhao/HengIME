@@ -11,16 +11,21 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -32,9 +37,16 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import im.heng.ime.engine.CustomPhraseEntry
+import im.heng.ime.engine.CustomPhraseStore
 import im.heng.ime.engine.HengEngine
 import im.heng.ime.engine.HengFeatures
 import im.heng.ime.engine.HengOptions
+import im.heng.ime.engine.PersonalBook
+import im.heng.ime.engine.PersonalEntry
+import im.heng.ime.engine.PersonalInfoStore
+import im.heng.ime.engine.PersonalKind
+import im.heng.ime.engine.PersonalValidationException
 import im.heng.ime.engine.SchemaItem
 import im.heng.ime.ime.HengFonts
 import java.util.concurrent.Executors
@@ -58,6 +70,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var clipPassInput: EditText
     private lateinit var clipStatusView: TextView
     private var clipSyncUpdatingUi = false
+
+    private val fuzzySwitches = LinkedHashMap<String, SwitchCompat>()
+    private var fuzzyUpdatingUi = false
+
+    private lateinit var personalSwitch: SwitchCompat
+    private lateinit var personalDescView: TextView
+    private lateinit var personalFilterRow: LinearLayout
+    private lateinit var personalListContainer: LinearLayout
+    private lateinit var personalPreviewInput: EditText
+    private lateinit var personalPreviewList: LinearLayout
+    private var personalFilter: PersonalKind? = null
+    private var personalUpdatingUi = false
+
+    private lateinit var phraseSummaryView: TextView
+    private lateinit var phraseSearchInput: EditText
+    private lateinit var phraseListContainer: LinearLayout
+    private var phraseEntries: List<CustomPhraseEntry> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -105,6 +134,9 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshStatusBadges()
         refreshSchemaLabel()
+        if (::personalDescView.isInitialized) refreshPersonalSection()
+        if (::phraseSummaryView.isInitialized) refreshPhraseSection()
+        if (::syncStatusView.isInitialized) refreshSyncViews()
     }
 
     override fun onDestroy() {
@@ -283,6 +315,15 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(settingsCard, cardMarginParams())
 
+        // Card 3.5: Fuzzy Pinyin (8 independent pairs, instant apply)
+        root.addView(buildFuzzyCard(), cardMarginParams())
+
+        // Card 3.6: Personal Info Autocomplete (local only, never synced)
+        root.addView(buildPersonalCard(), cardMarginParams())
+
+        // Card 3.7: Custom Phrases (code -> phrase, custom_phrase.txt)
+        root.addView(buildPhraseCard(), cardMarginParams())
+
         // Card 4: Cloud Sync & E2EE Clipboard Sync
         val syncCard = makeCard("云同步（词库 & 剪贴板）")
         val devIdRow = LinearLayout(this).apply {
@@ -399,8 +440,660 @@ class MainActivity : AppCompatActivity() {
         root.addView(syncCard, cardMarginParams())
 
         refreshSchemaLabel()
+        refreshPersonalSection()
+        refreshPhraseSection()
         return container
     }
+
+    // ---------- 模糊音（8 组独立开关，立即生效） ----------
+
+    private fun buildFuzzyCard(): LinearLayout {
+        val card = makeCard("模糊音设置（即时生效）")
+        fuzzySwitches.clear()
+
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        val applyAll: (String, (HengFeatures.FuzzySpec) -> Boolean) -> Unit = { label, pred ->
+            fuzzyUpdatingUi = true
+            for (spec in HengFeatures.FUZZY_SPECS) {
+                val on = pred(spec)
+                HengEngine.setFeature(spec.key, on)
+                fuzzySwitches[spec.key]?.isChecked = on
+            }
+            fuzzyUpdatingUi = false
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+        }
+        quickRow.addView(makeMiniChip("全开") { applyAll("已开启全部模糊音") { true } })
+        quickRow.addView(makeMiniChip("恢复默认") { applyAll("已恢复默认模糊音") { it.defaultOn } }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(8)
+        })
+        quickRow.addView(makeMiniChip("全关") { applyAll("已关闭全部模糊音") { false } }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(8)
+        })
+        card.addView(quickRow)
+
+        val specs = HengFeatures.FUZZY_SPECS
+        for (i in specs.indices step 2) {
+            val pairRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(3), 0, dp(3))
+            }
+            for (col in 0..1) {
+                val spec = specs.getOrNull(i + col) ?: continue
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(7), dp(8), dp(7))
+                    background = GradientDrawable().apply {
+                        setColor(color(R.color.brand_surface))
+                        cornerRadius = dp(9).toFloat()
+                    }
+                }
+                val txtCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                txtCol.addView(TextView(this).apply {
+                    text = spec.pair
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+                    typeface = HengFonts.medium()
+                    setTextColor(color(R.color.brand_text_primary))
+                })
+                txtCol.addView(TextView(this).apply {
+                    text = spec.desc
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                    typeface = HengFonts.regular()
+                    setTextColor(color(R.color.brand_text_secondary))
+                })
+                val sw = SwitchCompat(this).apply {
+                    isChecked = HengEngine.getFeature(spec.key)
+                    setOnCheckedChangeListener { _, checked ->
+                        if (!fuzzyUpdatingUi) {
+                            HengEngine.setFeature(spec.key, checked)
+                        }
+                    }
+                }
+                fuzzySwitches[spec.key] = sw
+                cell.addView(txtCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                cell.addView(sw)
+                pairRow.addView(cell, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (col == 0) marginEnd = dp(8)
+                })
+            }
+            card.addView(pairRow)
+        }
+        return card
+    }
+
+    // ---------- 个人信息补全（跨设备同步，复用词库同步定时任务） ----------
+
+    private fun buildPersonalCard(): LinearLayout {
+        val card = makeCard("个人信息补全")
+
+        val headRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(TextView(this).apply {
+            text = "启用个人信息补全"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            typeface = HengFonts.regular()
+            setTextColor(color(R.color.brand_text_primary))
+        })
+        personalDescView = TextView(this).apply {
+            text = "跨设备同步（沿用词库同步周期，设剪贴板口令自动加密）"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            typeface = HengFonts.regular()
+            setTextColor(color(R.color.brand_text_secondary))
+        }
+        titleCol.addView(personalDescView)
+        personalSwitch = SwitchCompat(this).apply {
+            setOnCheckedChangeListener { _, checked ->
+                if (!personalUpdatingUi) {
+                    PersonalInfoStore.update(this@MainActivity) {
+                        it.updateOptions { o -> o.copy(enabled = checked) }
+                    }
+                    refreshPersonalSection()
+                }
+            }
+        }
+        headRow.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        headRow.addView(personalSwitch)
+        card.addView(headRow)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        btnRow.addView(makeActionButton("+ 添加信息") { showPersonalEditorDialog(null) },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(makeSecondaryButton("批量添加") { showPersonalBatchDialog() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(makeSecondaryButton("匹配与隐私") { showPersonalOptionsDialog() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(btnRow)
+
+        personalFilterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        card.addView(personalFilterRow)
+
+        personalListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        card.addView(personalListContainer)
+
+        personalPreviewInput = makeField("试一试：输入前缀或数字尾号预览匹配结果", InputType.TYPE_CLASS_TEXT)
+        personalPreviewInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                refreshPersonalPreview(s?.toString().orEmpty())
+            }
+        })
+        card.addView(personalPreviewInput, fieldMarginParams())
+
+        personalPreviewList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        card.addView(personalPreviewList)
+
+        card.addView(makeStatusLine("说明：保存在 rime-user/.heng/personal.json，密码框自动停用；沿用词库同步周期跨设备同步，设置剪贴板加密口令后自动端到端加密。"))
+        return card
+    }
+
+    private fun refreshPersonalSection() {
+        val book = PersonalInfoStore.get(this, forceCheck = true)
+        val opts = book.options
+        val active = book.activeEntries
+        personalUpdatingUi = true
+        personalSwitch.isChecked = opts.enabled
+        personalUpdatingUi = false
+
+        personalDescView.text = if (!opts.enabled) {
+            "补全已关闭，已保存 ${active.size} 条信息"
+        } else {
+            val triggers = ArrayList<String>(2)
+            if (opts.prefix) triggers.add("至少 ${opts.minimum} 位前缀")
+            if (opts.suffix) triggers.add("${opts.tailLength} 位数字尾号")
+            if (triggers.isEmpty()) "请在「匹配与隐私」中开启前缀或尾号匹配"
+            else "输入${triggers.joinToString("或")}触发补全 · 共 ${active.size} 条"
+        }
+
+        personalFilterRow.removeAllViews()
+        val filters: List<Pair<PersonalKind?, String>> = listOf(null to "全部") +
+            PersonalKind.entries.map { it to it.title }
+        for ((idx, pair) in filters.withIndex()) {
+            val selected = personalFilter == pair.first
+            val chip = makeMiniChip(pair.second, active = selected) {
+                personalFilter = pair.first
+                refreshPersonalSection()
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { if (idx > 0) marginStart = dp(6) }
+            personalFilterRow.addView(chip, lp)
+        }
+
+        personalListContainer.removeAllViews()
+        val visible = active.filter { personalFilter == null || it.kind == personalFilter }
+        if (visible.isEmpty()) {
+            personalListContainer.addView(makeStatusLine(
+                personalFilter?.let { "还没有保存${it.title}" } ?: "还没有保存个人信息，点上方「+ 添加信息」开始"
+            ))
+        } else {
+            for (entry in visible) {
+                val itemRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(8), dp(8), dp(8))
+                    background = GradientDrawable().apply {
+                        setColor(color(R.color.brand_surface))
+                        cornerRadius = dp(8).toFloat()
+                    }
+                    setOnClickListener { showPersonalEditorDialog(entry) }
+                }
+                itemRow.addView(TextView(this).apply {
+                    text = entry.kind.title
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                    typeface = HengFonts.medium()
+                    setTextColor(color(R.color.brand_primary))
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#E8EEFA"))
+                        cornerRadius = dp(5).toFloat()
+                    }
+                })
+                val bodyCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(8), 0, dp(6), 0)
+                }
+                bodyCol.addView(TextView(this).apply {
+                    text = entry.display(opts.mask)
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(color(R.color.brand_text_primary))
+                    maxLines = 1
+                })
+                if (entry.note.isNotEmpty()) {
+                    bodyCol.addView(TextView(this).apply {
+                        text = entry.note
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                        typeface = HengFonts.regular()
+                        setTextColor(color(R.color.brand_text_secondary))
+                        maxLines = 1
+                    })
+                }
+                itemRow.addView(bodyCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                itemRow.addView(makeMiniChip("删除") {
+                    AlertDialog.Builder(this)
+                        .setTitle("删除这条信息？")
+                        .setMessage("同时清除这条信息的使用记录。")
+                        .setPositiveButton("删除") { _, _ ->
+                            PersonalInfoStore.update(this) { it.delete(entry.id) }
+                            refreshPersonalSection()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                })
+                personalListContainer.addView(itemRow, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) })
+            }
+        }
+        refreshPersonalPreview(personalPreviewInput.text?.toString().orEmpty())
+    }
+
+    private fun refreshPersonalPreview(query: String) {
+        personalPreviewList.removeAllViews()
+        if (query.isEmpty()) return
+        val book = PersonalInfoStore.get(this)
+        val matches = book.matches(query)
+        if (matches.isEmpty()) {
+            personalPreviewList.addView(makeStatusLine("没有匹配的信息"))
+            return
+        }
+        for (m in matches.take(4)) {
+            personalPreviewList.addView(TextView(this).apply {
+                text = "[${if (m.suffix) "尾号" else "前缀"}] ${m.entry.display(book.options.mask)}" +
+                    if (m.entry.note.isNotEmpty()) " · ${m.entry.note}" else ""
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                typeface = HengFonts.regular()
+                setTextColor(color(R.color.brand_text_primary))
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+            })
+        }
+    }
+
+    private fun showPersonalEditorDialog(editing: PersonalEntry?) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val kindGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+        }
+        val autoId = View.generateViewId()
+        val kindIds = LinkedHashMap<PersonalKind, Int>()
+        if (editing == null) {
+            kindGroup.addView(RadioButton(this).apply {
+                id = autoId
+                text = "自动"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            })
+        }
+        for (k in PersonalKind.entries) {
+            val rid = View.generateViewId()
+            kindIds[k] = rid
+            kindGroup.addView(RadioButton(this).apply {
+                id = rid
+                text = k.title
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            })
+        }
+        kindGroup.check(if (editing == null) autoId else (kindIds[editing.kind] ?: autoId))
+        box.addView(kindGroup)
+
+        val valueInput = makeField("手机号、邮箱、QQ 号或自定义内容", InputType.TYPE_CLASS_TEXT).apply {
+            setText(editing?.value.orEmpty())
+        }
+        val detectView = makeStatusLine("")
+        val noteInput = makeField("备注（选填），例如工作号", InputType.TYPE_CLASS_TEXT).apply {
+            setText(editing?.note.orEmpty())
+        }
+        val allowSuffixBox = CheckBox(this).apply {
+            text = "允许通过末尾数字匹配"
+            isChecked = editing?.allowSuffix == true
+        }
+        box.addView(valueInput, fieldMarginParams())
+        box.addView(detectView)
+        box.addView(noteInput, fieldMarginParams())
+        box.addView(allowSuffixBox, fieldMarginParams())
+
+        fun selectedKind(): PersonalKind {
+            val checked = kindGroup.checkedRadioButtonId
+            if (editing == null && checked == autoId) {
+                return PersonalBook.detect(valueInput.text.toString())
+            }
+            return kindIds.entries.firstOrNull { it.value == checked }?.key ?: PersonalKind.CUSTOM
+        }
+
+        fun updateHints() {
+            val k = selectedKind()
+            val v = valueInput.text.toString().trim()
+            detectView.text = if (editing == null && kindGroup.checkedRadioButtonId == autoId && v.isNotEmpty()) {
+                "将自动识别为：${k.title}"
+            } else {
+                ""
+            }
+            allowSuffixBox.visibility = if (k == PersonalKind.CUSTOM) View.VISIBLE else View.GONE
+        }
+        kindGroup.setOnCheckedChangeListener { _, _ -> updateHints() }
+        valueInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { updateHints() }
+        })
+        updateHints()
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (editing == null) "添加个人信息" else "编辑个人信息")
+            .setView(box)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                try {
+                    val kind = selectedKind()
+                    val entry = (editing ?: PersonalEntry(kind = kind, value = "")).copy(
+                        kind = kind,
+                        value = valueInput.text.toString(),
+                        note = noteInput.text.toString(),
+                        allowSuffix = kind == PersonalKind.CUSTOM && allowSuffixBox.isChecked
+                    )
+                    PersonalInfoStore.update(this) { it.save(entry) }
+                    refreshPersonalSection()
+                    Toast.makeText(this, if (editing == null) "已添加信息" else "已更新信息", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                } catch (e: PersonalValidationException) {
+                    Toast.makeText(this, e.message ?: "输入不合法", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showPersonalBatchDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        box.addView(makeStatusLine("每行一条，自动识别类型；可用 Tab 分隔备注。"))
+        val input = EditText(this).apply {
+            hint = "13800138000\t工作号\nname@example.com\t个人邮箱"
+            minLines = 5
+            gravity = Gravity.TOP or Gravity.START
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+            typeface = HengFonts.regular()
+            setTextColor(color(R.color.brand_text_primary))
+            setHintTextColor(color(R.color.brand_text_secondary))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = cardBorderDrawable()
+        }
+        box.addView(input, fieldMarginParams())
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("批量添加个人信息")
+            .setView(box)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                try {
+                    var added = 0
+                    PersonalInfoStore.update(this) { book ->
+                        val (count, next) = book.saveBatch(input.text.toString())
+                        added = count
+                        next
+                    }
+                    refreshPersonalSection()
+                    Toast.makeText(this, "已添加 $added 条信息", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                } catch (e: PersonalValidationException) {
+                    Toast.makeText(this, e.message ?: "部分内容不合法", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showPersonalOptionsDialog() {
+        var opts = PersonalInfoStore.get(this).options
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val minInput = makeField("前缀最少位数（2-8）", InputType.TYPE_CLASS_NUMBER).apply {
+            setText(opts.minimum.toString())
+        }
+        val tailInput = makeField("数字尾号位数（2-8）", InputType.TYPE_CLASS_NUMBER).apply {
+            setText(opts.tailLength.toString())
+        }
+        box.addView(makeSwitchRow("前缀匹配", "输入开头字符触发补全", opts.prefix) { opts = opts.copy(prefix = it) })
+        box.addView(minInput, fieldMarginParams())
+        box.addView(makeSwitchRow("数字尾号匹配", "输入手机号/QQ 末尾数字触发", opts.suffix) { opts = opts.copy(suffix = it) })
+        box.addView(tailInput, fieldMarginParams())
+        box.addView(makeSwitchRow("忽略英文大小写", "匹配邮箱或英文内容时不区分大小写", opts.ignoreCase) { opts = opts.copy(ignoreCase = it) })
+        box.addView(makeSwitchRow("脱敏显示", "在候选条和设置列表中隐藏部分字符", opts.mask) { opts = opts.copy(mask = it) })
+
+        AlertDialog.Builder(this)
+            .setTitle("匹配与隐私设置")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val minLen = (minInput.text.toString().toIntOrNull() ?: opts.minimum).coerceIn(2, 8)
+                val tailLen = (tailInput.text.toString().toIntOrNull() ?: opts.tailLength).coerceIn(2, 8)
+                val finalOpts = opts.copy(minimum = minLen, tailLength = tailLen)
+                PersonalInfoStore.update(this) { it.updateOptions { finalOpts } }
+                refreshPersonalSection()
+                Toast.makeText(this, "匹配设置已保存", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ---------- 自定义短语（编码 -> 短语，custom_phrase.txt） ----------
+
+    private fun buildPhraseCard(): LinearLayout {
+        val card = makeCard("自定义短语（编码 → 短语）")
+        phraseSummaryView = makeStatusLine("已配置 0 条 · 输入快捷编码直接出词")
+        card.addView(phraseSummaryView)
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        phraseSearchInput = makeField("搜索编码或内容…", InputType.TYPE_CLASS_TEXT)
+        phraseSearchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { renderPhraseList() }
+        })
+        topBar.addView(phraseSearchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+        topBar.addView(makeActionButton("+ 添加") { showPhraseEditorDialog(null) })
+        card.addView(topBar)
+
+        phraseListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        card.addView(phraseListContainer)
+        return card
+    }
+
+    private fun refreshPhraseSection() {
+        phraseEntries = CustomPhraseStore.list(this)
+        phraseSummaryView.text = "已配置 ${phraseEntries.size} 条 · 保存在 custom_phrase.txt，沿用词库同步周期跨设备同步"
+        renderPhraseList()
+    }
+
+    private fun renderPhraseList() {
+        phraseListContainer.removeAllViews()
+        val q = phraseSearchInput.text?.toString()?.trim()?.lowercase().orEmpty()
+        val filtered = if (q.isEmpty()) phraseEntries else phraseEntries.filter {
+            it.code.lowercase().contains(q) || it.text.lowercase().contains(q)
+        }
+        if (filtered.isEmpty()) {
+            phraseListContainer.addView(makeStatusLine(
+                if (q.isEmpty()) "还没有自定义短语（例如设置编码 mail → 你的邮箱）" else "没有匹配的短语"
+            ))
+            return
+        }
+        val shown = filtered.take(30)
+        for (entry in shown) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(8), dp(8), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(color(R.color.brand_surface))
+                    cornerRadius = dp(8).toFloat()
+                }
+                setOnClickListener { showPhraseEditorDialog(entry) }
+            }
+            row.addView(TextView(this).apply {
+                text = entry.code
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                typeface = Typeface.MONOSPACE
+                setTextColor(color(R.color.brand_primary))
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#E8EEFA"))
+                    cornerRadius = dp(5).toFloat()
+                }
+            })
+            row.addView(TextView(this).apply {
+                text = entry.text
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+                typeface = HengFonts.regular()
+                setTextColor(color(R.color.brand_text_primary))
+                setPadding(dp(8), 0, dp(6), 0)
+                maxLines = 1
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(makeMiniChip("删除") {
+                AlertDialog.Builder(this)
+                    .setTitle("删除短语")
+                    .setMessage("确认删除「${entry.code} → ${entry.text}」？")
+                    .setPositiveButton("删除") { _, _ ->
+                        phraseEntries = CustomPhraseStore.delete(this, entry.lineIndex)
+                        redeployPhrasesAsync("已删除短语")
+                        refreshPhraseSection()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            })
+            phraseListContainer.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) })
+        }
+        if (filtered.size > shown.size) {
+            phraseListContainer.addView(makeStatusLine("仅展示前 ${shown.size} 条，可输入关键字筛选（共 ${filtered.size} 条）"))
+        }
+    }
+
+    private fun showPhraseEditorDialog(editing: CustomPhraseEntry?) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val codeInput = makeField("快捷编码（如 dz、yx）", InputType.TYPE_CLASS_TEXT).apply {
+            setText(editing?.code.orEmpty())
+        }
+        val textInput = makeField("上屏内容", InputType.TYPE_CLASS_TEXT).apply {
+            setText(editing?.text.orEmpty())
+        }
+        val weightInput = makeField("权重（默认 100，越大越靠前）", InputType.TYPE_CLASS_NUMBER).apply {
+            setText((editing?.weight ?: 100).toString())
+        }
+        box.addView(codeInput, fieldMarginParams())
+        box.addView(textInput, fieldMarginParams())
+        box.addView(weightInput, fieldMarginParams())
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (editing == null) "添加自定义短语" else "编辑自定义短语")
+            .setView(box)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                try {
+                    val weight = weightInput.text.toString().toIntOrNull() ?: 100
+                    phraseEntries = CustomPhraseStore.save(
+                        this,
+                        editing?.lineIndex,
+                        codeInput.text.toString(),
+                        textInput.text.toString(),
+                        weight
+                    )
+                    redeployPhrasesAsync(if (editing == null) "短语已添加并生效" else "短语已更新并生效")
+                    refreshPhraseSection()
+                    dialog.dismiss()
+                } catch (e: IllegalArgumentException) {
+                    Toast.makeText(this, e.message ?: "输入不合法", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun redeployPhrasesAsync(toastMsg: String) {
+        ioExecutor.execute {
+            HengEngine.redeploy()
+            runOnUiThread {
+                Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun makeMiniChip(label: String, active: Boolean = false, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            typeface = HengFonts.medium()
+            setTextColor(if (active) color(R.color.brand_on_primary) else color(R.color.brand_text_primary))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(7).toFloat()
+                setColor(if (active) color(R.color.brand_primary) else color(R.color.brand_surface))
+            }
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeSecondaryButton(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+            typeface = HengFonts.medium()
+            setTextColor(color(R.color.brand_text_primary))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(color(R.color.brand_surface))
+            }
+            setOnClickListener { onClick() }
+        }
 
     private fun showSchemaPicker() {
         val list = if (schemas.isNotEmpty()) schemas else HengEngine.getSchemas()
@@ -456,10 +1149,21 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 Toast.makeText(
                     this,
-                    if (ok) "已触发立即同步" else "请先登录并启用同步",
+                    if (ok) "已触发立即同步（含词库、短语与个人信息）" else "请先登录并启用同步",
                     Toast.LENGTH_SHORT
                 ).show()
                 refreshSyncViews()
+                if (ok) {
+                    val refreshAll = Runnable {
+                        if (!isFinishing && !isDestroyed) {
+                            refreshSyncViews()
+                            refreshPersonalSection()
+                            refreshPhraseSection()
+                        }
+                    }
+                    window.decorView.postDelayed(refreshAll, 1500L)
+                    window.decorView.postDelayed(refreshAll, 3500L)
+                }
             }
         }
     }

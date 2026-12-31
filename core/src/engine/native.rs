@@ -439,10 +439,16 @@ impl NativeBackend {
         &self,
         id: RimeSessionId,
         want: usize,
+        include_predictions: bool,
     ) -> Result<(Vec<String>, i32, i32), EngineError> {
         let mut map = self.sessions.lock_unpoisoned();
         let sess = map.get_mut(&id).ok_or(EngineError::SessionNotFound(id))?;
         sync_feature_flags(sess);
+        if include_predictions && !sess.is_composing() {
+            let mut words = sess.next_words();
+            words.truncate(want);
+            return Ok((words, 0, 0));
+        }
         let ps = sess.page_size();
         let hl_global = (sess.page_no() * ps + sess.highlighted()) as i32;
         let limit = want.max((sess.page_no() + 2) * ps);
@@ -504,6 +510,12 @@ impl NativeBackend {
         Ok(())
     }
 
+    pub(super) fn reset_context(&self, id: RimeSessionId) {
+        if let Some(sess) = self.sessions.lock_unpoisoned().get_mut(&id) {
+            sess.reset_context();
+        }
+    }
+
     pub(super) fn select_candidate_on_current_page(
         &self,
         id: RimeSessionId,
@@ -521,6 +533,9 @@ impl NativeBackend {
     ) -> Result<bool, EngineError> {
         let mut map = self.sessions.lock_unpoisoned();
         let sess = map.get_mut(&id).ok_or(EngineError::SessionNotFound(id))?;
+        if !sess.is_composing() {
+            return Ok(sess.select_next_word(index));
+        }
         if !sess.highlight_global(index) {
             return Ok(false);
         }

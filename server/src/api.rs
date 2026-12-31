@@ -49,6 +49,8 @@ pub struct ClipEvent {
 
 /// 单份设备配置备份的上限：都是几百字节到几 KB 的 YAML/选项，512KB 足够。
 const PROFILE_MAX_BYTES: usize = 512 * 1024;
+/// 单份个人信息补全云同步上限（含密文 Base64 膨胀）。
+const PERSONAL_MAX_BYTES: usize = 512 * 1024;
 /// 单账号最多保留的设备配置备份份数（防任意构造 installation_id 无限写爆库）。
 const MAX_PROFILES_PER_ACCOUNT: i64 = 32;
 
@@ -95,6 +97,17 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/account/profiles/{installation_id}",
             get(get_profile).put(put_profile).delete(delete_profile),
+        )
+        .route(
+            "/api/account/phrases",
+            get(list_account_phrases)
+                .post(upsert_account_phrase)
+                .delete(delete_account_phrase),
+        )
+        .route("/api/account/phrases/sync", post(sync_account_phrases))
+        .route(
+            "/api/account/personal",
+            get(get_account_personal).put(put_account_personal),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -480,6 +493,265 @@ async fn delete_profile(
     let n = db::delete_profile(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "ok": true, "deleted": n > 0 })))
+}
+
+// ---- 跨设备自定义短语（账号级 LWW 同步 + Web 控制台查看/配置） ----
+
+fn normalize_phrase_fields(
+    raw_code: &str,
+    raw_text: &str,
+    raw_weight: i64,
+) -> Result<(String, String, i64), ApiError> {
+    let code = raw_code.trim().to_ascii_lowercase();
+    let text = raw_text.trim().to_string();
+    if code.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "短语编码不能为空"));
+    }
+    if code.chars().count() > 64 {
+        return Err(err(StatusCode::BAD_REQUEST, "短语编码过长（上限 64 字符）"));
+    }
+    if code.chars().any(|c| c.is_control() || c == '\t') {
+        return Err(err(StatusCode::BAD_REQUEST, "短语编码不能包含制表符或控制字符"));
+    }
+    if text.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "短语内容不能为空"));
+    }
+    if text.chars().count() > 2000 {
+        return Err(err(StatusCode::BAD_REQUEST, "短语内容过长（上限 2000 字符）"));
+    }
+    if text.chars().any(|c| c.is_control() || c == '\t') {
+        return Err(err(StatusCode::BAD_REQUEST, "短语内容不能包含制表符或控制字符"));
+    }
+    let weight = raw_weight.clamp(1, 999_999);
+    Ok((code, text, weight))
+}
+
+fn phrase_json(p: &db::AccountPhrase) -> Value {
+    json!({
+        "code": p.code,
+        "text": p.text,
+        "weight": p.weight,
+        "updated_at": p.updated_at,
+        "deleted": p.deleted,
+    })
+}
+
+#[derive(Deserialize)]
+struct ListPhrasesQuery {
+    #[serde(default)]
+    include_deleted: Option<String>,
+}
+
+/// GET /api/account/phrases —— 查看本账号的自定义短语。
+async fn list_account_phrases(
+    State(state): State<AppState>,
+    Extension(acc): Extension<db::Account>,
+    Query(q): Query<ListPhrasesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let include_deleted = matches!(q.include_deleted.as_deref(), Some("1") | Some("true"));
+    let conn = lock_db(&state);
+    let items = db::list_account_phrases(&conn, acc.id, include_deleted)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "items": items.iter().map(phrase_json).collect::<Vec<_>>(),
+        "server_time": db::now_unix_ms(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct UpsertPhraseReq {
+    code: String,
+    text: String,
+    #[serde(default = "default_phrase_weight")]
+    weight: i64,
+    #[serde(default)]
+    old_code: Option<String>,
+    #[serde(default)]
+    old_text: Option<String>,
+}
+
+fn default_phrase_weight() -> i64 {
+    100
+}
+
+/// POST /api/account/phrases —— 控制台新增或编辑一条自定义短语。
+async fn upsert_account_phrase(
+    State(state): State<AppState>,
+    Extension(acc): Extension<db::Account>,
+    Json(req): Json<UpsertPhraseReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (code, text, weight) = normalize_phrase_fields(&req.code, &req.text, req.weight)?;
+    let old_owned = match (req.old_code, req.old_text) {
+        (Some(oc), Some(ot)) if !oc.trim().is_empty() && !ot.trim().is_empty() => {
+            Some((oc.trim().to_ascii_lowercase(), ot.trim().to_string()))
+        }
+        _ => None,
+    };
+    let conn = lock_db(&state);
+    if old_owned.is_none() {
+        let active_count = db::count_account_phrases(&conn, acc.id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if active_count as usize >= db::MAX_PHRASES_PER_ACCOUNT {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("自定义短语数量已达上限（最多 {} 条）", db::MAX_PHRASES_PER_ACCOUNT),
+            ));
+        }
+    }
+    let old_ref = old_owned.as_ref().map(|(c, t)| (c.as_str(), t.as_str()));
+    let item = db::upsert_account_phrase(&conn, acc.id, &code, &text, weight, old_ref)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "item": phrase_json(&item),
+        "server_time": db::now_unix_ms(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct DeletePhraseReq {
+    code: String,
+    text: String,
+}
+
+/// DELETE /api/account/phrases —— 控制台软删除一条自定义短语（写墓碑）。
+async fn delete_account_phrase(
+    State(state): State<AppState>,
+    Extension(acc): Extension<db::Account>,
+    Json(req): Json<DeletePhraseReq>,
+) -> Result<Json<Value>, ApiError> {
+    let code = req.code.trim().to_ascii_lowercase();
+    let text = req.text.trim().to_string();
+    if code.is_empty() || text.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "编码和内容不能为空"));
+    }
+    let conn = lock_db(&state);
+    let deleted = db::delete_account_phrase(&conn, acc.id, &code, &text)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "server_time": db::now_unix_ms(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct SyncPhraseItemReq {
+    code: String,
+    text: String,
+    #[serde(default = "default_phrase_weight")]
+    weight: i64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    deleted: bool,
+}
+
+#[derive(Deserialize)]
+struct SyncPhrasesReq {
+    #[serde(default)]
+    items: Vec<SyncPhraseItemReq>,
+}
+
+/// POST /api/account/phrases/sync —— 客户端批量 LWW 双向同步自定义短语。
+async fn sync_account_phrases(
+    State(state): State<AppState>,
+    Extension(acc): Extension<db::Account>,
+    Json(req): Json<SyncPhrasesReq>,
+) -> Result<Json<Value>, ApiError> {
+    if req.items.len() > db::MAX_PHRASES_PER_ACCOUNT * 2 {
+        return Err(err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("单次同步短语条数超出上限（最多 {} 条）", db::MAX_PHRASES_PER_ACCOUNT * 2),
+        ));
+    }
+    let now = db::now_unix_ms();
+    let mut incoming = Vec::with_capacity(req.items.len());
+    for raw in req.items {
+        let (code, text, weight) = normalize_phrase_fields(&raw.code, &raw.text, raw.weight)?;
+        let updated_at = if raw.updated_at > 0 { raw.updated_at } else { now };
+        incoming.push(db::AccountPhrase {
+            code,
+            text,
+            weight,
+            updated_at,
+            deleted: raw.deleted,
+        });
+    }
+    let conn = lock_db(&state);
+    let merged = db::sync_account_phrases(&conn, acc.id, &incoming)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "items": merged.iter().map(phrase_json).collect::<Vec<_>>(),
+        "server_time": db::now_unix_ms(),
+    })))
+}
+
+// ---- 跨设备个人信息补全（每账号一份，支持 E2EE v1 密文与明文 JSON） ----
+
+/// GET /api/account/personal —— 获取云端个人信息配置。
+async fn get_account_personal(
+    State(state): State<AppState>,
+    Extension(acc): Extension<db::Account>,
+) -> Result<Json<Value>, ApiError> {
+    let conn = lock_db(&state);
+    match db::get_account_personal(&conn, acc.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Some(doc) => Ok(Json(json!({
+            "exists": true,
+            "payload": doc.payload,
+            "encrypted": doc.encrypted,
+            "updated_at": doc.updated_at,
+        }))),
+        None => Ok(Json(json!({
+            "exists": false,
+            "payload": "",
+            "encrypted": false,
+            "updated_at": 0,
+        }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PutPersonalReq {
+    payload: String,
+    #[serde(default)]
+    encrypted: bool,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+/// PUT /api/account/personal —— 保存云端个人信息配置（客户端合并后上传或 Web 控制台保存）。
+async fn put_account_personal(
+    State(state): State<AppState>,
+    Extension(acc): Extension<db::Account>,
+    Json(req): Json<PutPersonalReq>,
+) -> Result<Json<Value>, ApiError> {
+    if req.payload.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "个人信息内容为空"));
+    }
+    if req.payload.len() > PERSONAL_MAX_BYTES {
+        return Err(err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("个人信息数据超出上限（最大 {} KB）", PERSONAL_MAX_BYTES / 1024),
+        ));
+    }
+    if req.encrypted {
+        if !req.payload.starts_with("e2ee:v1:") {
+            return Err(err(StatusCode::BAD_REQUEST, "加密内容必须使用 e2ee:v1: 格式"));
+        }
+    } else if serde_json::from_str::<Value>(&req.payload).is_err() {
+        return Err(err(StatusCode::BAD_REQUEST, "明文个人信息内容不是合法 JSON"));
+    }
+    let conn = lock_db(&state);
+    let updated_at = db::put_account_personal(&conn, acc.id, &req.payload, req.encrypted, req.updated_at)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "encrypted": req.encrypted,
+        "updated_at": updated_at,
+    })))
 }
 
 /// GET /api/account/me —— 当前登录账号与角色。后台页面据此决定展示哪些功能：

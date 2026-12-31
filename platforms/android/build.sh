@@ -6,6 +6,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 ANDROID_DIR="$ROOT_DIR/platforms/android"
 NDK_DIR="${ANDROID_NDK_HOME:-/Volumes/ssd/DMZ/AndroidSDK/ndk/30.0.14904198}"
 CLANG="$NDK_DIR/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang"
+LLVM_AR="$NDK_DIR/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar"
 GRADLE_BIN="${GRADLE_BIN:-/Volumes/ssd/DMZ/.gradle/wrapper/dists/gradle-8.11.1-bin/bpt9gzteqjrbo1mjrsomdt32c/gradle-8.11.1/bin/gradle}"
 GRADLE_HOME_DIR="${GRADLE_USER_HOME:-/Volumes/ssd/DMZ/.gradle}"
 
@@ -13,6 +14,7 @@ echo "[android] 1/4 building precompiled mobile assets..."
 "$ROOT_DIR/tools/build-mobile-assets.sh"
 
 echo "[android] 2/4 cross-compiling libheng_core.so (aarch64-linux-android, pure Rust)..."
+CC_aarch64_linux_android="$CLANG" AR_aarch64_linux_android="$LLVM_AR" \
 cargo build --release --no-default-features --target aarch64-linux-android -p heng-core \
   --manifest-path "$ROOT_DIR/Cargo.toml" \
   --config "target.aarch64-linux-android.linker=\"$CLANG\"" \

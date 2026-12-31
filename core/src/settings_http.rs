@@ -231,6 +231,10 @@ fn api(body: &str) -> String {
 
     // 设置代码出 panic 只影响这一个请求，不能把输入法进程带走
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // 个人信息补全页内嵌在设置窗口内，通过宿主注册的本机存储接口读写（不写入词库与云同步）。
+        if cmd.starts_with("personal.") {
+            return crate::capi::call_personal_handler(&cmd, &args);
+        }
         heng_settings_core::dispatch(&cmd, &args, &user, shared.as_deref())
     }));
     let noisy = cmd == "state.poll";
@@ -256,8 +260,9 @@ fn api(body: &str) -> String {
 }
 
 fn render_page(token: &str, page: Option<&str>) -> String {
+    let personal = cfg!(target_os = "macos") || crate::capi::has_personal_handler();
     let mut inject = format!(
-        "<script>window.__hengToken=\"{token}\";window.__hengHttp=true;</script>\n<script>\ntry{{\n{APP_JS}\n}}catch(e){{document.body.textContent='ERR: '+e;}}\n"
+        "<script>window.__hengToken=\"{token}\";window.__hengHttp=true;window.__hengPersonal={personal};</script>\n<script>\ntry{{\n{APP_JS}\n}}catch(e){{document.body.textContent='ERR: '+e;}}\n"
     );
     if let Some(p) = page {
         let safe: String = p.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
@@ -347,6 +352,7 @@ fn reason(code: u16) -> &'static str {
 }
 
 /// C ABI 用：把 page 参数转成 &str
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn page_from_cstr(p: *const std::os::raw::c_char) -> Option<String> {
     if p.is_null() {
         return None;

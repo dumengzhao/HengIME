@@ -1,7 +1,13 @@
 package im.heng.ime
 
+import im.heng.ime.engine.CustomPhraseStore
+import im.heng.ime.engine.HengFeatures
 import im.heng.ime.engine.HengJsonParser
 import im.heng.ime.engine.Keysym
+import im.heng.ime.engine.PersonalBook
+import im.heng.ime.engine.PersonalEntry
+import im.heng.ime.engine.PersonalKind
+import im.heng.ime.engine.PersonalValidationException
 import im.heng.ime.ime.HengFonts
 import im.heng.ime.ime.KeyAction
 import im.heng.ime.ime.KeyboardLayout
@@ -14,6 +20,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HengImeUnitTest {
+    @Test
+    fun idlePredictionsDoNotStartComposition() {
+        val state = HengJsonParser.parseCandidateState("""{"preedit":"","input":"","candidates":["世界"]}""")
+        assertEquals(listOf("世界"), state.candidates)
+        assertFalse(state.isComposing)
+    }
 
     @Test
     fun parseCandidateStateHandlesUnicodeEmojisAndT9Syllables() {
@@ -189,5 +201,79 @@ class HengImeUnitTest {
         // Empty text
         assertEquals(0, computeCursorTargetOffset("", 0, 0, -1))
         assertEquals(0, computeCursorTargetOffset("", 0, 0, +1))
+    }
+
+    @Test
+    fun personalBookSupportsPrefixSuffixMaskingPreferenceAndJsonRoundtrip() {
+        var book = PersonalBook()
+        assertFalse(book.active)
+        book = book.save(PersonalEntry(kind = PersonalKind.PHONE, value = "13600001234", note = "工作号"))
+        book = book.save(PersonalEntry(kind = PersonalKind.PHONE, value = "13611115678"))
+        book = book.save(PersonalEntry(kind = PersonalKind.EMAIL, value = "Test_1@example.org", note = "邮箱"))
+        book = book.save(PersonalEntry(kind = PersonalKind.QQ, value = "12345678"))
+        assertTrue(book.active)
+
+        assertTrue(book.matches("13").isEmpty())
+        assertEquals(listOf("13600001234", "13611115678"), book.matches("136").map { it.entry.value })
+        val tail = book.matches("5678")
+        assertEquals(listOf("13611115678", "12345678"), tail.map { it.entry.value })
+        assertTrue(tail.all { it.suffix })
+        assertEquals("136••••5678", tail[0].entry.display(mask = true))
+        assertEquals("T•••@example.org", book.matches("test")[0].entry.display(mask = true))
+
+        // Selection preference promotes second match to #1 on same query
+        val second = book.matches("136")[1]
+        book = book.selected(second, "136", nowMs = 1000L)
+        assertEquals("13611115678", book.matches("136")[0].entry.value)
+
+        // Batch add + validation
+        val (added, nextBook) = book.saveBatch("13900009999\t备用\nuser2@demo.com")
+        assertEquals(2, added)
+        assertEquals(PersonalKind.PHONE, PersonalBook.detect("13900009999"))
+        assertEquals(PersonalKind.EMAIL, PersonalBook.detect("user2@demo.com"))
+        assertEquals(PersonalKind.QQ, PersonalBook.detect("12345678"))
+
+        // Duplicate rejected
+        var dupRejected = false
+        try {
+            nextBook.save(PersonalEntry(kind = PersonalKind.EMAIL, value = "test_1@example.org"))
+        } catch (_: PersonalValidationException) {
+            dupRejected = true
+        }
+        assertTrue(dupRejected)
+
+        // JSON roundtrip preserves entries, options, tombstones, and preferences
+        val deletedId = nextBook.activeEntries.first().id
+        val withDelete = nextBook.delete(deletedId, nowMs = 5000L)
+            .updateOptions(nowMs = 6000L) { it.copy(mask = true) }
+        assertEquals(nextBook.activeEntries.size - 1, withDelete.activeEntries.size)
+        assertEquals(nextBook.entries.size, withDelete.entries.size)
+        assertTrue(withDelete.entries.any { it.id == deletedId && it.deleted && it.updatedAtMs >= 5000L })
+        val restored = PersonalBook.fromJson(withDelete.toJson())
+        assertEquals(withDelete.activeEntries.size, restored.activeEntries.size)
+        assertEquals(6000L, restored.optionsUpdatedAtMs)
+        assertTrue(restored.options.mask)
+        assertEquals("13611115678", restored.matches("136")[0].entry.value)
+    }
+
+    @Test
+    fun customPhraseStorePreservesCommentsAndFuzzySpecsCoverAllEightPairs() {
+        val initial = listOf("# Rime table", "# comment", "旧内容\told\t100")
+        val afterAdd = CustomPhraseStore.saveLines(initial, null, "yx", "demo@example.com", 200)
+        assertEquals("# Rime table", afterAdd[0])
+        assertEquals("# comment", afterAdd[1])
+        val parsed = CustomPhraseStore.parseLines(afterAdd)
+        assertEquals(2, parsed.size)
+        assertEquals("yx", parsed[1].code)
+        assertEquals("demo@example.com", parsed[1].text)
+        assertEquals(200, parsed[1].weight)
+
+        val afterDel = CustomPhraseStore.deleteLine(afterAdd, parsed[0].lineIndex)
+        val parsed2 = CustomPhraseStore.parseLines(afterDel)
+        assertEquals(1, parsed2.size)
+        assertEquals("yx", parsed2[0].code)
+
+        assertEquals(8, HengFeatures.FUZZY_SPECS.size)
+        assertFalse(HengFeatures.FUZZY_SPECS.first { it.key == HengFeatures.FUZZY_F_H }.defaultOn)
     }
 }

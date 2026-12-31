@@ -251,8 +251,12 @@ class HengKeyboardRootView(
             setPadding(dp(8), dp(8), dp(8), dp(8))
             setOnClickListener {
                 performKeyHaptic()
-                expandedCandidates = !expandedCandidates
-                renderCandidates()
+                if (candidateState.isComposing) {
+                    expandedCandidates = !expandedCandidates
+                    renderCandidates()
+                } else {
+                    listener.onKey(KeySpec("收起联想", KeyAction.CLEAR_INPUT, isFunction = true))
+                }
             }
         }
         candidateBar.addView(
@@ -1399,8 +1403,8 @@ class HengKeyboardRootView(
             preeditText.visibility = GONE
         }
 
-        if (!composing) {
-            expandedCandidates = false
+        if (!composing) expandedCandidates = false
+        if (!composing && candidateState.candidates.isEmpty()) {
             candidateBar.visibility = GONE
             toolbarRow.visibility = VISIBLE
             candidateOverlay.visibility = GONE
@@ -1419,7 +1423,7 @@ class HengKeyboardRootView(
                     LayoutParams(dp(1), dp(18))
                 )
             }
-            val isHl = idx == candidateState.highlighted
+            val isHl = composing && idx == candidateState.highlighted
             val tv = TextView(context).apply {
                 text = cand
                 gravity = Gravity.CENTER
@@ -1438,10 +1442,10 @@ class HengKeyboardRootView(
         }
         candidateScroll.scrollTo(0, 0)
 
-        expandButton.visibility = if (cands.size > 3) VISIBLE else GONE
+        expandButton.visibility = if (!composing || cands.size > 3) VISIBLE else GONE
         expandButton.setImageDrawable(
             WeIconDrawable(
-                if (expandedCandidates) WeIcon.CHEVRON_UP else WeIcon.CHEVRON_DOWN,
+                if (!composing) WeIcon.BACK_ARROW else if (expandedCandidates) WeIcon.CHEVRON_UP else WeIcon.CHEVRON_DOWN,
                 col(R.color.kb_icon_tint),
                 2.0f,
                 density

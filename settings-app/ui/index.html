@@ -368,6 +368,83 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .phrase-w { font-size: 11.5px; color: var(--sub); margin: 0 8px; flex: 0 0 auto; }
+
+  /* 个人信息补全（内嵌设置页） */
+  .pi-panel {
+    background: var(--card); border-radius: 9px; padding: 10px 12px; margin-bottom: 8px;
+  }
+  .pi-opt-head {
+    display: flex; align-items: center; justify-content: space-between;
+    cursor: pointer; font-size: 13px; color: #4a5058;
+  }
+  .pi-opt-body { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .pi-opt-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; min-height: 34px; font-size: 13px;
+  }
+  .pi-opt-left { display: flex; align-items: center; gap: 8px; }
+  .pi-stepper { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--sub); }
+  .pi-stepper button {
+    min-width: 24px; width: 24px; height: 24px; padding: 0; border-radius: 6px;
+    font-size: 14px; line-height: 1;
+  }
+  .pi-stepper .pi-num { min-width: 28px; text-align: center; color: var(--text); font-weight: 500; }
+  .pi-toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap; margin: 10px 0 8px;
+  }
+  .pi-toolbar .seg-tabs { margin-bottom: 0; }
+  .pi-toolbar .pi-btns { display: flex; gap: 6px; }
+  .pi-toolbar .pi-btns button { min-width: 78px; height: 30px; font-size: 12.5px; }
+  .pi-form {
+    background: var(--card); border: 1px solid #d2e0fc; border-radius: 10px;
+    padding: 12px; margin-bottom: 10px;
+  }
+  .pi-form-title { font-size: 13.5px; font-weight: 500; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }
+  .pi-field { margin-bottom: 8px; }
+  .pi-field label { display: block; font-size: 11.5px; color: var(--sub); margin-bottom: 4px; }
+  .pi-field input, .pi-field textarea {
+    width: 100%; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px;
+    font: inherit; font-size: 13px; color: var(--text); background: #fff; outline: none;
+    user-select: text; -webkit-user-select: text;
+  }
+  .pi-field input { height: 32px; }
+  .pi-field textarea { min-height: 92px; resize: vertical; line-height: 1.5; }
+  .pi-field input:focus, .pi-field textarea:focus { border-color: var(--blue); }
+  .pi-check {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12.5px; color: #4a5058; cursor: pointer; margin-bottom: 8px;
+  }
+  .pi-detect { font-size: 11.5px; color: var(--sub); margin-top: 4px; }
+  .pi-err { font-size: 12px; color: var(--danger); margin: 4px 0 8px; }
+  .pi-err-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: #fdecec; color: #c53030; border-radius: 8px; padding: 8px 12px;
+    margin-bottom: 8px; font-size: 12.5px;
+  }
+  .pi-err-bar button { min-width: 72px; height: 26px; font-size: 12px; }
+  .pi-val {
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 13px; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px;
+  }
+  .pi-note {
+    font-size: 12px; color: var(--sub); margin-left: 8px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px;
+  }
+  .pi-preview {
+    background: var(--card); border-radius: 9px; padding: 10px 12px; margin-top: 10px;
+  }
+  .pi-preview-bar { display: flex; align-items: center; gap: 8px; }
+  .pi-preview-bar span { font-size: 13px; font-weight: 500; flex: 0 0 auto; }
+  .pi-preview-bar input {
+    flex: 1; height: 30px; padding: 0 9px; border: 1px solid var(--line); border-radius: 7px;
+    font-size: 13px; color: var(--text); outline: none; background: #fff;
+    user-select: text; -webkit-user-select: text;
+  }
+  .pi-preview-bar input:focus { border-color: var(--blue); }
+  .pi-preview-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .pi-preview-item { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
 </style>
 </head>
 <body>

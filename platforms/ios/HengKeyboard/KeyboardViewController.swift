@@ -713,11 +713,12 @@ final class KeyboardViewController: UIInputViewController {
         preeditLabel.text = preedit
         preeditHeightConstraint?.constant = (composing && !preedit.isEmpty) ? 20 : 0
 
-        toolbarRow.isHidden = composing
-        candidateBar.isHidden = !composing
+        let showBar = composing || !candidateState.candidates.isEmpty
+        toolbarRow.isHidden = showBar
+        candidateBar.isHidden = !showBar
 
-        if !composing {
-            expandedCandidates = false
+        if !composing { expandedCandidates = false }
+        if !showBar {
             candidateOverlay.isHidden = true
             return
         }
@@ -735,7 +736,7 @@ final class KeyboardViewController: UIInputViewController {
                 sep.heightAnchor.constraint(equalToConstant: 18).isActive = true
                 candidateStack.addArrangedSubview(sep)
             }
-            let isHl = idx == candidateState.highlighted
+            let isHl = composing && idx == candidateState.highlighted
             let btn = UIButton(type: .system)
             btn.tag = idx
             btn.setTitle(text, for: .normal)
@@ -746,8 +747,9 @@ final class KeyboardViewController: UIInputViewController {
             candidateStack.addArrangedSubview(btn)
         }
         candidateScroll.setContentOffset(.zero, animated: false)
-        expandButton.isHidden = candidateState.candidates.count <= 3
-        expandButton.setImage(sfImage(expandedCandidates ? "chevron.up" : "chevron.down", pointSize: 14, weight: .semibold), for: .normal)
+        expandButton.isHidden = composing && candidateState.candidates.count <= 3
+        let icon = composing ? (expandedCandidates ? "chevron.up" : "chevron.down") : "xmark"
+        expandButton.setImage(sfImage(icon, pointSize: 14, weight: .semibold), for: .normal)
 
         if expandedCandidates {
             rebuildExpandedCandidatePanel()
@@ -1866,7 +1868,12 @@ final class KeyboardViewController: UIInputViewController {
         }
         refreshComposition()
     }
-    @objc private func handleToggleExpand() { triggerHaptic(); expandedCandidates.toggle(); updateCandidateUI() }
+    @objc private func handleToggleExpand() {
+        triggerHaptic()
+        if !candidateState.isComposing { clearContext(); return }
+        expandedCandidates.toggle()
+        updateCandidateUI()
+    }
     @objc private func handleCloseExpand() { triggerHaptic(); expandedCandidates = false; updateCandidateUI() }
     @objc private func handleOpenMenu() { triggerHaptic(); setMode(.menu) }
     @objc private func handleOpenEmoji() { triggerHaptic(); setMode(.emoji) }
@@ -1987,7 +1994,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         rebuildToolbarRow()
         if currentMode == .menu { renderMenuPanel() }
-        if candidateState.isComposing { refreshComposition() }
+        refreshComposition()
     }
 
     @objc private func handleCycleHeight() {
@@ -2058,6 +2065,7 @@ final class KeyboardViewController: UIInputViewController {
             if delta != 0 {
                 lastSpacePanX += CGFloat(delta) * step
                 triggerHaptic()
+                clearContext()
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: delta)
             }
         default: lastSpacePanX = 0
@@ -2126,6 +2134,7 @@ final class KeyboardViewController: UIInputViewController {
             if let commit = res.commitText, !commit.isEmpty { textDocumentProxy.insertText(commit) }
             refreshComposition()
         } else {
+            clearContext()
             textDocumentProxy.deleteBackward()
         }
     }
@@ -2136,6 +2145,7 @@ final class KeyboardViewController: UIInputViewController {
             if let commit = res.commitText, !commit.isEmpty { textDocumentProxy.insertText(commit) }
             refreshComposition()
         } else {
+            clearContext()
             textDocumentProxy.insertText(" ")
         }
     }
@@ -2151,14 +2161,20 @@ final class KeyboardViewController: UIInputViewController {
             refreshComposition()
             return
         }
+        clearContext()
         textDocumentProxy.insertText("\n")
     }
 
     private func commitPendingIfAny() {
-        guard candidateState.isComposing && sessionId != 0 else { return }
-        if let commit = HengBridge.shared.commitComposition(session: sessionId), !commit.isEmpty {
+        guard sessionId != 0 else { return }
+        if candidateState.isComposing, let commit = HengBridge.shared.commitComposition(session: sessionId), !commit.isEmpty {
             textDocumentProxy.insertText(commit)
         }
+        clearContext()
+    }
+
+    private func clearContext() {
+        guard sessionId != 0 else { return }
         HengBridge.shared.clear(session: sessionId)
         candidateState = .empty
         updateCandidateUI()

@@ -32,6 +32,7 @@ use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{LogicalPosition, ModelRc, PhysicalSize, SharedString, VecModel};
 
 use crate::engine::RimeSessionId;
+use crate::capi::LocalCandidates;
 use crate::global::{engine, SESSIONS, OP_LOCK};
 use crate::meme;
 use crate::settings::{
@@ -98,7 +99,8 @@ fn lay_num_font() -> i32 {
 /// UI 线程命令
 enum UiCmd {
     /// 拉取当前会话 context 并刷新显示；有候选则显示在 (x,y)，无候选则隐藏
-    Sync { rime_id: RimeSessionId, x: i32, y: i32, top: i32 },
+    Sync { rime_id: RimeSessionId, x: i32, y: i32, top: i32, local: Option<LocalCandidates> },
+    LocalKey { session: u64, revision: u64, key: i32, reply: Option<Sender<i32>> },
     Hide,
     /// 展开箭头：切换「全部候选」面板（内部命令，来自 Slint 回调）
     ToggleExpand,
@@ -414,13 +416,33 @@ fn send_cmd(cmd: UiCmd) -> bool {
 pub fn ui_sync(rime_id: RimeSessionId, x: i32, y: i32) {
     // 旧路径无行顶信息：按一个横条高（40 逻辑px × DPI）估算行高
     let est_line = (40.0 * ui_scale()).round() as i32;
-    send_cmd(UiCmd::Sync { rime_id, x, y, top: y - est_line });
+    send_cmd(UiCmd::Sync { rime_id, x, y, top: y - est_line, local: None });
 }
 
 /// 同步候选窗（v8 扩展版）：额外传入光标所在文本行顶边（屏幕坐标），
 /// 向上展开时面板底边贴输入行上方、不遮输入行。
 pub fn ui_sync_ex(rime_id: RimeSessionId, x: i32, y: i32, top: i32) {
-    send_cmd(UiCmd::Sync { rime_id, x, y, top });
+    send_cmd(UiCmd::Sync { rime_id, x, y, top, local: None });
+}
+
+pub(crate) fn ui_sync_local(rime_id: RimeSessionId, x: i32, y: i32, top: i32, local: LocalCandidates) -> bool {
+    send_cmd(UiCmd::Sync { rime_id, x, y, top, local: Some(local) })
+}
+
+pub(crate) fn ui_local_key(session: u64, revision: u64, key: i32) -> i32 {
+    // 确认与之前的方向键按同一队列顺序执行，不能从上一帧的 UI_HL 猜下标。
+    // 不持有 OP_LOCK，不等待宿主线程的绘制回调。
+    match key {
+        0x20 | 0xff09 => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if !send_cmd(UiCmd::LocalKey { session, revision, key, reply: Some(tx) }) {
+                return -1;
+            }
+            rx.recv_timeout(Duration::from_millis(250)).unwrap_or(-1)
+        }
+        0xff51..=0xff56 if send_cmd(UiCmd::LocalKey { session, revision, key, reply: None }) => 0,
+        _ => -1,
+    }
 }
 
 pub fn ui_hide() {
@@ -1614,6 +1636,7 @@ fn set_bar_cells(
     engine: &crate::engine::Engine,
     rime_id: RimeSessionId,
     snapshot: &crate::engine::ContextSnapshot,
+    local: Option<&LocalCandidates>,
     bar_base: &Cell<i32>,
     bar_items: &RefCell<Vec<String>>,
     panel_hl: &Cell<i32>,
@@ -1631,7 +1654,11 @@ fn set_bar_cells(
     } else {
         10
     };
-    let (mut texts, hl, base) = match engine.get_bar_candidates(rime_id, page_limit) {
+    let source = match local {
+        Some(list) => Ok((list.titles.iter().take(page_limit).cloned().collect(), panel_hl.get(), 0)),
+        None => engine.get_bar_candidates(rime_id, page_limit),
+    };
+    let (mut texts, hl, base) = match source {
         Ok((t, hl, base)) => (t, hl, base),
         Err(_) => (
             snapshot
@@ -3965,6 +3992,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
 
     // 当前展示的会话（Sync 时登记；点击选词用）
     let current: Rc<RefCell<Option<RimeSessionId>>> = Rc::new(RefCell::new(None));
+    let local = Rc::new(RefCell::new(None::<LocalCandidates>));
     let render_buf: RefCell<Vec<Argb>> = RefCell::new(Vec::new());
     let render_dim: Cell<(u32, u32)> = Cell::new((0, 0));
     let visible = RefCell::new(false);
@@ -4185,6 +4213,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                         &engine,
                         rime_id,
                         &snapshot,
+                        local.borrow().as_ref(),
                         &bar_base,
                         &bar_items,
                         &panel_hl,
@@ -4455,9 +4484,14 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
         }
     });
     ui.on_expanded_clicked({
+        let local = local.clone();
         let tx = tx.clone();
         let panel_hl = panel_hl.clone();
         move |idx| {
+            if let Some(list) = local.borrow().as_ref() {
+                (list.pick)(list.session, list.revision, idx);
+                return;
+            }
             panel_hl.set(idx as i32);
             let _ = tx.send(UiCmd::SelectHL);
         }
@@ -4466,10 +4500,15 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
     // 点击选词：收起态走 BarSelect（横条跨页换算在命令处理器里统一做），
     // 展开态走 SelectHL（面板快照 + 同音词路径）
     ui.on_candidate_clicked({
+        let local = local.clone();
         let expanded = expanded.clone();
         let panel_hl = panel_hl.clone();
         let tx = tx.clone();
         move |idx| {
+            if let Some(list) = local.borrow().as_ref() {
+                (list.pick)(list.session, list.revision, idx);
+                return;
+            }
             if expanded.get() {
                 panel_hl.set(idx as i32);
                 let _ = tx.send(UiCmd::SelectHL);
@@ -5107,7 +5146,55 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                 }
             }
             match cmd {
-                UiCmd::Sync { rime_id, x, y, top } => {
+                UiCmd::LocalKey { session, revision, key, reply } => {
+                    let list = local.borrow();
+                    let Some(list) = list.as_ref().filter(|l| {
+                        l.session == session && l.revision == revision && *visible.borrow()
+                    }) else {
+                        if let Some(tx) = reply {
+                            let _ = tx.send(-1);
+                        }
+                        continue;
+                    };
+                    let hl = panel_hl.get().max(0);
+                    if let Some(tx) = reply {
+                        let out = if !menu_open.get() && (hl as usize) < list.titles.len() {
+                            hl
+                        } else {
+                            -1
+                        };
+                        let _ = tx.send(out);
+                        continue;
+                    }
+                    // 与普通候选复用同一套几何、展开、逐行移动和高亮命令。
+                    let vertical = UI_BAR_VERTICAL.load(Ordering::Relaxed);
+                    let last = UI_BAR_COUNT.load(Ordering::Relaxed) - 1;
+                    cmd_opt = match key {
+                        _ if menu_open.get() => Some(UiCmd::MenuClose),
+                        0xff52 if expanded.get() => Some(UiCmd::RowMove(-1)),
+                        0xff54 if expanded.get() => Some(UiCmd::RowMove(1)),
+                        0xff55 if expanded.get() => Some(UiCmd::MoveHL(-PANEL_VISIBLE_ROWS)),
+                        0xff56 if expanded.get() => Some(UiCmd::MoveHL(PANEL_VISIBLE_ROWS)),
+                        0xff55 => Some(UiCmd::MoveHL(-hl)),
+                        0xff56 => Some(UiCmd::ToggleExpand),
+                        0xff53 if !expanded.get() && (vertical || hl >= last) => Some(UiCmd::ToggleExpand),
+                        0xff54 if !vertical || hl >= last => Some(UiCmd::ToggleExpand),
+                        0xff51 | 0xff52 => Some(UiCmd::MoveHL(-1)),
+                        0xff53 | 0xff54 => Some(UiCmd::MoveHL(1)),
+                        _ => None,
+                    };
+                }
+                UiCmd::Sync { rime_id, x, y, top, local: next } => {
+                    let changed_list = local.borrow().as_ref().map(|l| (l.session, l.revision))
+                        != next.as_ref().map(|l| (l.session, l.revision));
+                    if changed_list {
+                        panel_hl.set(0);
+                        bar_items.borrow_mut().clear();
+                        *panel.borrow_mut() = None;
+                        ui.set_all_cells(ModelRc::default());
+                    }
+                    let has_local = next.is_some();
+                    *local.borrow_mut() = next;
                     // 气泡显示期间来了输入 → 立即退出气泡态，走正常候选渲染
                     if hint_mode.get() != 0 {
                         hint_mode.set(0);
@@ -5139,7 +5226,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                         // 行顶合法范围：[y-400, y]（行高 ≤400px；防外壳传脏值）
                         last_caret_top.set(top.clamp(y - 400, y));
                         // 输入串变化才收起面板（↓/↑ 导航不改 preedit，面板保持）
-                        let input_changed = *last_preedit.borrow() != snapshot.preedit;
+                        let input_changed = changed_list || *last_preedit.borrow() != snapshot.preedit;
                         *last_preedit.borrow_mut() = snapshot.preedit.clone();
                         let caret_changed = last_cursor.get() != snapshot.cursor_pos;
                         last_cursor.set(snapshot.cursor_pos);
@@ -5150,7 +5237,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                         // → 窗口连字母区一起闪没，打下一个字母才回来，
                         // 就是「打某个字母时预览窗消失」的根因。
                         let composing = !snapshot.preedit.trim().is_empty();
-                        let no_cand = snapshot.candidates.is_empty();
+                        let no_cand = !has_local && snapshot.candidates.is_empty();
                         if no_cand && !composing {
                             backend.set_mapped(0, false);
                             *visible.borrow_mut() = false;
@@ -5199,6 +5286,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                 &engine,
                                 rime_id,
                                 &snapshot,
+                                local.borrow().as_ref(),
                                 &bar_base,
                                 &bar_items,
                                 &panel_hl,
@@ -5214,6 +5302,17 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     }
                 }
                 UiCmd::Hide => {
+                    if local.borrow_mut().take().is_some() {
+                        bar_items.borrow_mut().clear();
+                        *panel.borrow_mut() = None;
+                        ui.set_all_cells(ModelRc::default());
+                        ui.set_expanded(false);
+                        expanded.set(false);
+                        UI_EXPANDED.store(false, Ordering::Relaxed);
+                        UI_BAR_COUNT.store(0, Ordering::Relaxed);
+                        UI_HL.store(-1, Ordering::Relaxed);
+                        flip.set(false);
+                    }
                     backend.set_mapped(0, false);
                             *visible.borrow_mut() = false;
                     hint_mode.set(0);
@@ -5222,6 +5321,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     hint_deadline.set(None);
                 }
                 UiCmd::MenuItem(index) => {
+                    if let Some(list) = local.borrow().as_ref() {
+                        (list.pick)(list.session, list.revision, -1);
+                    }
                     // ☰ 菜单项：点击后整个预览窗关闭（不回横条，打字才回）
                     menu_open.set(false);
                     UI_MENU_OPEN.store(false, Ordering::Relaxed);
@@ -5239,6 +5341,9 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     }
                 }
                 UiCmd::MenuDismiss => {
+                    if let Some(list) = local.borrow().as_ref() {
+                        (list.pick)(list.session, list.revision, -1);
+                    }
                     // 菜单空白处点击：整个预览窗关闭
                     menu_open.set(false);
                     UI_MENU_OPEN.store(false, Ordering::Relaxed);
@@ -5306,12 +5411,13 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                             if let Some(rime_id) = *current.borrow() {
                                 let _guard = OP_LOCK.lock_unpoisoned();
                                 if let Ok(snapshot) = eng.get_context(rime_id) {
-                                    if !snapshot.candidates.is_empty() {
+                                    if local.borrow().is_some() || !snapshot.candidates.is_empty() {
                                         set_bar_cells(
                                             &ui,
                                             &eng,
                                             rime_id,
                                             &snapshot,
+                                            local.borrow().as_ref(),
                                             &bar_base,
                                             &bar_items,
                                             &panel_hl,
@@ -5599,24 +5705,25 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                         // 面板内容 = 展开瞬间的快照，导航不碰 rime
                         let Some(rime_id) = *current.borrow() else { continue };
                         let Ok(engine) = engine() else { continue };
-                        let (real, _page_size, snapshot) = {
+                        let source = local.borrow();
+                        let (mut all, hl_global, snapshot) = if let Some(list) = source.as_ref() {
+                            (list.titles.clone(), panel_hl.get(), None)
+                        } else {
                             let _guard = OP_LOCK.lock_unpoisoned();
                             let r = engine.get_all_candidates(rime_id).unwrap_or_default();
                             let snap = engine.get_context(rime_id).ok();
-                            (r.0, r.1, snap)
+                            let hl = snap.as_ref().map(|s| s.page_no * s.page_size + s.highlighted).unwrap_or(0);
+                            (r.0, hl, snap)
                         };
-                        if real.is_empty() {
+                        if all.is_empty() {
                             continue;
                         }
-                        let real_count = real.len();
-                        let homophones = collect_homophones(engine, rime_id, &real);
-                        let mut all = real.clone();
-                        all.extend(homophones);
+                        let real_count = all.len();
+                        if source.is_none() {
+                            let homophones = collect_homophones(engine, rime_id, &all);
+                            all.extend(homophones);
+                        }
                         let total = all.len() as i32;
-                        let hl_global = snapshot
-                            .as_ref()
-                            .map(|s| s.page_no * s.page_size + s.highlighted)
-                            .unwrap_or(0);
                         // 诊断日志（%TEMP%\heng-ui.log）：展开内容不足时定位
                         // 是真实候选收集少还是同音词没取到
                         panel_hl.set(hl_global.max(0));
@@ -5699,6 +5806,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                         &engine,
                                         rime_id,
                                         &snapshot,
+                                        local.borrow().as_ref(),
                                         &bar_base,
                                         &bar_items,
                                         &panel_hl,
@@ -5781,12 +5889,13 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                 if let Ok(engine) = engine() {
                                     let _guard = OP_LOCK.lock_unpoisoned();
                                     if let Ok(snapshot) = engine.get_context(rime_id) {
-                                        if !snapshot.candidates.is_empty() {
+                                        if local.borrow().is_some() || !snapshot.candidates.is_empty() {
                                             set_bar_cells(
                                                 &ui,
                                                 &engine,
                                                 rime_id,
                                                 &snapshot,
+                                                local.borrow().as_ref(),
                                                 &bar_base,
                                                 &bar_items,
                                                 &panel_hl,
@@ -5840,6 +5949,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     );
                 }
                 UiCmd::BarSelect(idx) => {
+                    if local.borrow().is_some() { continue; }
                     // 收起横条选词（鼠标点击 / 空格确认 / 数字键）：
                     // 横条列表锚定菜单第一页，idx + bar_base = 全局序号
                     let Some(rime_id) = *current.borrow() else { continue };
@@ -5890,6 +6000,7 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                                 &engine,
                                 rime_id,
                                 &snapshot,
+                                local.borrow().as_ref(),
                                 &bar_base,
                                 &bar_items,
                                 &panel_hl,
@@ -5931,10 +6042,12 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                     );
                 }
                 UiCmd::SelectHL => {
+                    if local.borrow().is_some() { continue; }
                     // 空格/回车：选中面板当前高亮项
                     select_panel_index(&mut backend, panel_hl.get().max(0) as usize);
                 }
                 UiCmd::SelectByRowSeq(seq) => {
+                    if local.borrow().is_some() { continue; }
                     // 展开面板数字键：按「行内序号」选词（每行序号从 1 重排，
                     // 而 items 是全局连续索引 → 必须按行换算，否则任何行都选
                     // 到第一行的第 N 个）。
@@ -6011,12 +6124,13 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                         if let Ok(engine) = engine() {
                             let _guard = OP_LOCK.lock_unpoisoned();
                             if let Ok(snapshot) = engine.get_context(rime_id) {
-                                if !snapshot.candidates.is_empty() {
+                                if local.borrow().is_some() || !snapshot.candidates.is_empty() {
                                     set_bar_cells(
                                         &ui,
                                         &engine,
                                         rime_id,
                                         &snapshot,
+                                        local.borrow().as_ref(),
                                         &bar_base,
                                         &bar_items,
                                         &panel_hl,
@@ -6312,13 +6426,14 @@ fn ui_thread_main(rx: Receiver<UiCmd>, tx: Sender<UiCmd>, alive: Arc<AtomicBool>
                 if let (Some(rime_id), Ok(engine)) = (*current.borrow(), engine()) {
                     let _guard = OP_LOCK.lock_unpoisoned();
                     if let Ok(snapshot) = engine.get_context(rime_id) {
-                        if !snapshot.candidates.is_empty() {
+                        if local.borrow().is_some() || !snapshot.candidates.is_empty() {
                             restore = true;
                             set_bar_cells(
                                 &ui,
                                 &engine,
                                 rime_id,
                                 &snapshot,
+                                local.borrow().as_ref(),
                                 &bar_base,
                                 &bar_items,
                                 &panel_hl,

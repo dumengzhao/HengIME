@@ -451,7 +451,7 @@ pub async fn account_stats(
     axum::Extension(acc): axum::Extension<Account>,
 ) -> Response {
     let now = crate::db::now_unix();
-    let (stats, clipboard_count) = {
+    let (stats, clipboard_count, phrase_count, personal_exists) = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let s = match crate::db::account_stats(&conn, acc.id, now) {
             Ok(s) => s,
@@ -464,7 +464,9 @@ pub async fn account_stats(
             }
         };
         let c = crate::db::count_clipboard_items(&conn, acc.id).unwrap_or(0);
-        (s, c)
+        let p = crate::db::count_account_phrases(&conn, acc.id).unwrap_or(0);
+        let pe = crate::db::has_account_personal(&conn, acc.id).unwrap_or(false);
+        (s, c, p, pe)
     };
     (
         StatusCode::OK,
@@ -475,6 +477,8 @@ pub async fn account_stats(
             "active_24h": stats.active_24h,
             "total_size_bytes": stats.total_size_bytes,
             "clipboard_count": clipboard_count,
+            "phrase_count": phrase_count,
+            "personal_exists": personal_exists,
         })),
     )
         .into_response()
@@ -489,7 +493,7 @@ pub async fn admin_stats(
     axum::Extension(acc): axum::Extension<Account>,
 ) -> Response {
     let now = crate::db::now_unix();
-    let (stats, clipboard_count) = {
+    let (stats, clipboard_count, phrase_count, personal_exists) = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let s = match crate::db::admin_stats(&conn, now) {
             Ok(s) => s,
@@ -502,7 +506,9 @@ pub async fn admin_stats(
             }
         };
         let c = crate::db::count_clipboard_items(&conn, acc.id).unwrap_or(0);
-        (s, c)
+        let p = crate::db::count_account_phrases(&conn, acc.id).unwrap_or(0);
+        let pe = crate::db::has_account_personal(&conn, acc.id).unwrap_or(false);
+        (s, c, p, pe)
     };
     (
         StatusCode::OK,
@@ -515,6 +521,8 @@ pub async fn admin_stats(
             "active_24h": stats.active_24h,
             "total_size_bytes": stats.total_size_bytes,
             "clipboard_count": clipboard_count,
+            "phrase_count": phrase_count,
+            "personal_exists": personal_exists,
         })),
     )
         .into_response()

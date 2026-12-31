@@ -95,6 +95,7 @@ EXPORTS
     heng_select_schema
     heng_set_feature
     heng_set_option
+    heng_set_personal_handler
     heng_set_propagation_policy
     heng_set_screen_info
     heng_set_service_handler
@@ -136,6 +137,8 @@ EXPORTS
     heng_ui_set_active_session
     heng_ui_sync
     heng_ui_sync_ex
+    heng_ui_sync_local
+    heng_ui_local_key
     heng_version
     heng_vkbd_hide
     heng_vkbd_show

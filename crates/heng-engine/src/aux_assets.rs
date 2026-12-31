@@ -335,7 +335,7 @@ impl AuxAssets {
         let mut out = Vec::new();
         if let Some(phrases) = self.custom_phrases.get(raw_input) {
             for (text, _) in phrases {
-                out.push(AuxCandidate::new(text.clone(), None));
+                out.push(AuxCandidate::new(text.clone(), Some("自定义短语")));
             }
         }
 

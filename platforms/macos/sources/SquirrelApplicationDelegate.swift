@@ -439,6 +439,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
 
   func startRime(fullCheck: Bool) {
     print("Initializing heng-core...")
+    // 确保旧版 Application Support 个人信息文件在 heng_create 启动云同步之前完成迁移
+    _ = PersonalStore.shared
     Self.syncSystemAppearanceToCore(reloadTheme: false)
     probeEventTapAccess()
     // M-P4：注册窗口后端。core 只做slint 渲染，窗口贴帧由外壳在主线程执行。
@@ -468,6 +470,16 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
       _ = heng_set_text_handler({ _, action, text in
         guard let text else { return }
         SquirrelApplicationDelegate.handleText(action, String(cString: text))
+      }, nil)
+      // 设置窗口内嵌「个人信息」页 API 桥接：直接读写本机 PersonalStore，不弹出系统窗口
+      _ = heng_set_personal_handler({ _, cmd, args, reply, replyCtx in
+        guard let cmd, let reply else { return }
+        let cmdStr = String(cString: cmd)
+        let argsStr = args.map { String(cString: $0) } ?? "{}"
+        let (ok, json) = PersonalStore.shared.handleApi(cmd: cmdStr, argsJson: argsStr)
+        json.withCString { ptr in
+          reply(replyCtx, ok ? 1 : 0, ptr)
+        }
       }, nil)
       // 跨设备剪贴板同步：监听系统剪贴板变更并自动接收手机/网页推送
       SquirrelApplicationDelegate.startClipboardSyncBridge()
@@ -643,6 +655,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     center.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: nil, using: workspaceWillPowerOff)
 
     let notifCenter = DistributedNotificationCenter.default()
+    notifCenter.addObserver(forName: .init("HengOpenSettings"), object: Bundle.main.bundleIdentifier, queue: .main) { _ in
+      SquirrelInputController.openSettingsPage(nil)
+    }
     notifCenter.addObserver(forName: .init("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main) { _ in
       SquirrelApplicationDelegate.syncSystemAppearanceToCore(reloadTheme: true)
     }
@@ -713,7 +728,7 @@ private extension SquirrelApplicationDelegate {
   // no-op.
   func finalizeStrandedComposition() {
     let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
-    guard !currentInputSourceID.hasPrefix("im.rime.inputmethod.Squirrel") else { return }
+    guard !currentInputSourceID.hasPrefix(SquirrelInstaller.InputMode.prefix) else { return }
     if let inputController = panel?.inputController {
       inputController.deactivateServer(inputController.client())
     }

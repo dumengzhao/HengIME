@@ -94,6 +94,8 @@ pub fn ui_vkbd_visible() -> bool {
 }
 pub fn ui_sync(_rime_id: RimeSessionId, _x: i32, _y: i32) {}
 pub fn ui_sync_ex(_rime_id: RimeSessionId, _x: i32, _y: i32, _top: i32) {}
+pub(crate) fn ui_sync_local(_: RimeSessionId, _: i32, _: i32, _: i32, _: crate::capi::LocalCandidates) -> bool { false }
+pub(crate) fn ui_local_key(_: u64, _: u64, _: i32) -> i32 { -1 }
 pub fn ui_hide() {}
 pub fn ui_toggle() {}
 pub fn ui_set_expanded(_v: bool) {}

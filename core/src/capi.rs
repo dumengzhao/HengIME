@@ -8,6 +8,8 @@
 //!
 //! M0 约束：每进程一个引擎；`heng_destroy` 之后的 librime 调用属未定义行为。
 
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use crate::LockExt;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
@@ -1219,6 +1221,42 @@ pub extern "C" fn heng_ui_sync_ex(
     })
 }
 
+/// 临时显示列表不会进入引擎候选、提交队列或学习记录。
+pub(crate) struct LocalCandidates {
+    pub session: HengSession,
+    pub revision: u64,
+    pub titles: Vec<String>,
+    pub pick: extern "C" fn(HengSession, u64, c_int),
+}
+
+#[no_mangle]
+pub extern "C" fn heng_ui_sync_local(
+    session: HengSession, revision: u64, titles_json: *const c_char,
+    x: c_int, bottom: c_int, top: c_int,
+    pick: Option<extern "C" fn(HengSession, u64, c_int)>,
+) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        let Some(rime_id) = SESSIONS.rime_id(session) else { return HENG_FALSE };
+        let Some(pick) = pick else { return HENG_FALSE };
+        if titles_json.is_null() { return HENG_FALSE; }
+        let bytes = unsafe { CStr::from_ptr(titles_json) }.to_bytes();
+        let Ok(titles) = serde_json::from_slice::<Vec<String>>(bytes) else { return HENG_FALSE };
+        if titles.is_empty() || titles.iter().any(String::is_empty) || !crate::ui::ensure_started() {
+            return HENG_FALSE;
+        }
+        let list = LocalCandidates { session, revision, titles, pick };
+        crate::ui::ui_sync_local(rime_id, x, bottom, top, list) as c_int
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn heng_ui_local_key(session: HengSession, revision: u64, keysym: c_int) -> c_int {
+    ffi_guard!(-1, {
+        if session == 0 || SESSIONS.rime_id(session).is_none() { return -1; }
+        crate::ui::ui_local_key(session, revision, keysym)
+    })
+}
+
 /// 打开设置窗口（v9；运行于 core 内部 UI 线程，窗口属于宿主进程）。
 /// page = 初始页索引 0-5（0=输入方案 1=外观 2=快捷键 3=标点 4=词库 5=关于）。
 #[no_mangle]
@@ -1685,6 +1723,85 @@ pub extern "C" fn heng_set_service_handler(
         *crate::ui::SERVICE_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
         HENG_TRUE
     })
+}
+
+pub type PersonalReplyFn =
+    extern "C" fn(reply_ctx: *mut core::ffi::c_void, ok: c_int, json: *const c_char);
+pub type PersonalHandlerFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    cmd: *const c_char,
+    args_json: *const c_char,
+    reply: Option<PersonalReplyFn>,
+    reply_ctx: *mut core::ffi::c_void,
+);
+
+static PERSONAL_HANDLER: std::sync::LazyLock<std::sync::Mutex<Option<(PersonalHandlerFn, usize)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// 注册本机个人信息补全的设置页 API 处理器（由 macOS 外壳注册，设置窗口内嵌页面直接读写）。
+#[no_mangle]
+pub extern "C" fn heng_set_personal_handler(
+    cb: Option<PersonalHandlerFn>,
+    ctx: *mut core::ffi::c_void,
+) -> c_int {
+    ffi_guard!(HENG_FALSE, {
+        *PERSONAL_HANDLER.lock_unpoisoned() = cb.map(|f| (f, ctx as usize));
+        HENG_TRUE
+    })
+}
+
+pub(crate) fn has_personal_handler() -> bool {
+    PERSONAL_HANDLER.lock_unpoisoned().is_some()
+}
+
+pub(crate) fn call_personal_handler(
+    cmd: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let handler = *PERSONAL_HANDLER.lock_unpoisoned();
+    let Some((cb, ctx)) = handler else {
+        return Err("当前平台未启用个人信息补全".to_string());
+    };
+    let c_cmd = CString::new(cmd).map_err(|_| "命令非法".to_string())?;
+    let args_str = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+    let c_args = CString::new(args_str).map_err(|_| "参数非法".to_string())?;
+
+    struct ReplySlot {
+        result: Option<Result<serde_json::Value, String>>,
+    }
+    extern "C" fn on_reply(reply_ctx: *mut core::ffi::c_void, ok: c_int, json: *const c_char) {
+        if reply_ctx.is_null() {
+            return;
+        }
+        let slot = unsafe { &mut *(reply_ctx as *mut ReplySlot) };
+        let text = if json.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned()
+        };
+        if ok != 0 {
+            slot.result = Some(
+                serde_json::from_str(&text)
+                    .map_err(|e| format!("个人信息接口返回格式错误: {e}")),
+            );
+        } else {
+            slot.result = Some(Err(if text.is_empty() {
+                "操作失败".to_string()
+            } else {
+                text
+            }));
+        }
+    }
+
+    let mut slot = ReplySlot { result: None };
+    cb(
+        ctx as *mut core::ffi::c_void,
+        c_cmd.as_ptr(),
+        c_args.as_ptr(),
+        Some(on_reply),
+        (&mut slot as *mut ReplySlot).cast(),
+    );
+    slot.result.unwrap_or_else(|| Err("宿主未返回结果".to_string()))
 }
 
 /// 导入一个细胞词库文件（v16）：外壳弹文件选择器后回调此函数。
@@ -2665,7 +2782,7 @@ pub extern "C" fn heng_get_candidates(
         } else {
             60
         };
-        let (items, hl, _) = match engine.get_bar_candidates(rime_id, limit) {
+        let (items, hl, _) = match engine.get_mobile_candidates(rime_id, limit) {
             Ok(v) => v,
             Err(e) => {
                 set_err(e);

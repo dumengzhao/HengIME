@@ -1269,6 +1269,115 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
   gap: 8px;
 }
 
+/* ============ 自定义短语 & 个人信息 ============ */
+.phrase-code {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  padding: 2px 8px;
+  border-radius: 6px;
+  display: inline-block;
+}
+.phrase-text {
+  max-width: 440px;
+  word-break: break-word;
+  color: var(--text);
+  font-weight: 500;
+}
+.opt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px 16px;
+}
+.opt-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.opt-toggle input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.opt-num-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text-2);
+}
+.opt-num-row input[type="number"] {
+  width: 68px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  text-align: center;
+}
+.enc-bar {
+  margin-bottom: 16px;
+  padding: 11px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.enc-bar.encrypted {
+  background: var(--success-soft);
+  border-color: rgba(16, 185, 129, .3);
+}
+.enc-bar.plain {
+  background: var(--surface-2);
+}
+.personal-val {
+  font-family: var(--mono);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+}
+.select-input {
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+}
+.select-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
 /* ============ 响应式适配 ============ */
 @media (max-width: 1024px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1396,6 +1505,8 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
   <div class="mobile-tabs">
     <button class="nav-item on" data-tab="devices" onclick="showTab('devices')">设备</button>
     <button class="nav-item" data-tab="clip" onclick="showTab('clip')">云剪贴板</button>
+    <button class="nav-item" data-tab="phrases" onclick="showTab('phrases')">自定义短语</button>
+    <button class="nav-item" data-tab="personal" onclick="showTab('personal')">个人信息</button>
     <button class="nav-item" data-tab="users" onclick="showTab('users')">用户</button>
     <button class="nav-item" data-tab="records" onclick="showTab('records')">同步快照</button>
     <button class="nav-item" data-tab="pwd" onclick="showTab('pwd')">安全与连接</button>
@@ -1420,6 +1531,16 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
         <span>云剪贴板</span>
         <span class="nav-count" id="nav-cnt-clip">0</span>
+      </button>
+      <button class="nav-item" data-tab="phrases" onclick="showTab('phrases')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h7"/><path d="M18 15v6M15 18h6"/></svg>
+        <span>自定义短语</span>
+        <span class="nav-count" id="nav-cnt-phrases">0</span>
+      </button>
+      <button class="nav-item" data-tab="personal" onclick="showTab('personal')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2.2"/><path d="M6.5 16c.5-1.5 1.8-2.2 2.5-2.2s2 .7 2.5 2.2"/><line x1="14" y1="10" x2="18.5" y2="10"/><line x1="14" y1="14" x2="18.5" y2="14"/></svg>
+        <span>个人信息</span>
+        <span class="nav-count" id="nav-cnt-personal">—</span>
       </button>
       <button class="nav-item" data-tab="users" onclick="showTab('users')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
@@ -1626,6 +1747,132 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
               </div>
             </div>
             <div id="clip-body" class="panel-body"><div class="loading-state">正在拉取并本地解密云剪贴板…</div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 标签 1.6：自定义短语 ========== -->
+      <section id="pane-phrases" hidden>
+        <div class="page-head">
+          <div>
+            <h2>自定义短语</h2>
+            <p>跨设备自动同步（沿用词库同步周期）· 输入快捷编码即可直接上屏对应短语</p>
+          </div>
+          <div class="page-head-actions">
+            <button class="btn" onclick="loadPhrases(false)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              刷新
+            </button>
+            <button class="btn btn-primary" onclick="openPhraseModal(null)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              新增短语
+            </button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-bar">
+            <div class="toolbar">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="phrase-search" type="text" placeholder="搜索快捷编码或短语内容…" oninput="renderPhrasesView(true)">
+              </div>
+            </div>
+            <span id="phrase-count-hint" style="font-size:12px;color:var(--muted)"></span>
+          </div>
+          <div id="phrase-body" class="panel-body tight"><div class="loading-state">正在加载自定义短语…</div></div>
+          <div id="phrase-pager"></div>
+        </div>
+      </section>
+
+      <!-- ========== 标签 1.7：个人信息 ========== -->
+      <section id="pane-personal" hidden>
+        <div class="page-head">
+          <div>
+            <h2>个人信息补全</h2>
+            <p>手机号 / 邮箱 / QQ 号 / 自定义内容快捷补全 · 跨设备同步（沿用词库同步周期，与云剪贴板共用端到端加密口令）</p>
+          </div>
+          <div class="page-head-actions">
+            <button class="btn" id="btn-personal-mask" onclick="togglePersonalViewMask()" hidden>列表脱敏：关</button>
+            <button class="btn" id="btn-personal-batch" onclick="openPersonalBatchModal()" hidden>批量导入</button>
+            <button class="btn btn-primary" id="btn-personal-add" onclick="openPersonalEntryModal(null)" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              添加条目
+            </button>
+            <button class="btn" onclick="loadPersonal(false)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              刷新
+            </button>
+          </div>
+        </div>
+
+        <!-- 云端已加密且尚未输入口令时展示解锁卡片（与云剪贴板共用同一口令） -->
+        <div id="personal-locked" class="panel" hidden>
+          <div class="clip-lock-card">
+            <div class="clip-lock-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <h3>云端个人信息已端到端加密</h3>
+            <p>
+              您的个人信息已使用 <code>AES-256-GCM</code> 端到端加密保存，服务器无法解密。
+              请输入您在衡输入法中设置的同一端到端加密口令（与云剪贴板共用，仅在浏览器本地派生密钥）。
+            </p>
+            <div class="clip-lock-form">
+              <div class="field">
+                <label for="personal-pass">端到端加密口令</label>
+                <div class="input-wrap">
+                  <input id="personal-pass" class="input has-eye" type="password" autocomplete="off" placeholder="请输入与各端一致的加密口令">
+                  <button type="button" class="eye-btn" data-eye="personal-pass" aria-label="显示或隐藏口令"></button>
+                </div>
+              </div>
+              <label class="check-row">
+                <input id="personal-remember" type="checkbox">
+                <span>在当前浏览器记住口令（仅存本地 localStorage）</span>
+              </label>
+              <button class="btn btn-primary btn-full" id="btn-personal-unlock" onclick="unlockPersonal()">本地派生密钥并解锁</button>
+              <div id="personal-unlock-msg" class="alert err"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 已加载/已解锁：加密状态条 + 匹配选项 + 条目管理 -->
+        <div id="personal-main" hidden>
+          <div id="personal-enc-bar" class="enc-bar plain"></div>
+
+          <div class="panel">
+            <div class="panel-bar">
+              <span class="panel-title">补全触发与显示选项</span>
+              <button class="btn btn-primary btn-sm" id="btn-personal-opts-save" onclick="savePersonalOptions()">保存选项</button>
+            </div>
+            <div class="panel-body">
+              <div class="opt-grid">
+                <label class="opt-toggle"><span>启用个人信息补全</span><input id="po-enabled" type="checkbox"></label>
+                <label class="opt-toggle"><span>前缀触发补全</span><input id="po-prefix" type="checkbox"></label>
+                <label class="opt-toggle"><span>尾号触发补全</span><input id="po-suffix" type="checkbox"></label>
+                <label class="opt-toggle"><span>忽略字母大小写</span><input id="po-ignoreCase" type="checkbox"></label>
+                <label class="opt-toggle"><span>候选窗脱敏显示</span><input id="po-mask" type="checkbox"></label>
+                <div class="opt-num-row"><span>前缀最少字数（2–8）</span><input id="po-minimum" type="number" min="2" max="8" value="3"></div>
+                <div class="opt-num-row"><span>尾号触发长度（2–8）</span><input id="po-tailLength" type="number" min="2" max="8" value="4"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-bar">
+              <div class="toolbar">
+                <div class="search-box">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="personal-search" type="text" placeholder="搜索号码、邮箱、内容或备注…" oninput="renderPersonalView()">
+                </div>
+                <div class="seg" id="personal-kind-filter">
+                  <button class="on" data-kind="all" onclick="setPersonalKindFilter('all')">全部</button>
+                  <button data-kind="phone" onclick="setPersonalKindFilter('phone')">手机号</button>
+                  <button data-kind="email" onclick="setPersonalKindFilter('email')">邮箱</button>
+                  <button data-kind="qq" onclick="setPersonalKindFilter('qq')">QQ 号</button>
+                  <button data-kind="custom" onclick="setPersonalKindFilter('custom')">自定义</button>
+                </div>
+              </div>
+            </div>
+            <div id="personal-body" class="panel-body tight"><div class="loading-state">正在加载个人信息…</div></div>
           </div>
         </div>
       </section>
@@ -2177,6 +2424,13 @@ let ACTIVE_TAB = "devices";
 let DEVICE_FILTER = "all";
 let CACHED_DEVICES = [];
 let CACHED_USERS = [];
+let CACHED_PHRASES = [];
+
+let PERSONAL_RAW = null;
+let PERSONAL_BOOK = null;
+let PERSONAL_KIND_FILTER = "all";
+let PERSONAL_VIEW_MASK = false;
+let PERSONAL_ENCRYPTED = false;
 
 let CLIP_KEY = null;
 let CLIP_ITEMS = [];
@@ -2372,6 +2626,10 @@ async function loadStats() {
     $("kpi-size").textContent = fmtSize(s.total_size_bytes);
     $("nav-cnt-devices").textContent = s.total_devices;
     if (typeof s.clipboard_count === "number") $("nav-cnt-clip").textContent = s.clipboard_count;
+    if (typeof s.phrase_count === "number") $("nav-cnt-phrases").textContent = s.phrase_count;
+    if (typeof s.personal_exists === "boolean" && PERSONAL_BOOK === null) {
+      $("nav-cnt-personal").textContent = s.personal_exists ? "已同步" : "0";
+    }
     const pill = $("live-pill");
     pill.classList.toggle("live", true);
     if (IS_ROOT) {
@@ -2528,6 +2786,10 @@ async function logout() {
   ACTIVE_TAB = "devices";
   CACHED_DEVICES = [];
   CACHED_USERS = [];
+  CACHED_PHRASES = [];
+  PERSONAL_RAW = null;
+  PERSONAL_BOOK = null;
+  PERSONAL_ENCRYPTED = false;
   CLIP_KEY = null;
   CLIP_ITEMS = [];
   CLIP_LATEST_ID = 0;
@@ -2536,6 +2798,8 @@ async function logout() {
   $("lp").value = "";
   $("clip-pass").value = "";
   $("clip-remember").checked = false;
+  $("personal-pass").value = "";
+  $("personal-remember").checked = false;
   $("dev-body").innerHTML = "";
   $("dev-pager").innerHTML = "";
   $("usr-body").innerHTML = "";
@@ -2543,12 +2807,17 @@ async function logout() {
   $("rec-body").innerHTML = "";
   $("rec-pager").innerHTML = "";
   $("clip-body").innerHTML = "";
+  $("phrase-body").innerHTML = "";
+  $("phrase-pager").innerHTML = "";
+  $("personal-body").innerHTML = "";
   $("kpi-total").textContent = "0";
   $("kpi-online").textContent = "0";
   $("kpi-active").textContent = "0";
   $("kpi-size").textContent = "0 B";
   $("nav-cnt-devices").textContent = "0";
   $("nav-cnt-clip").textContent = "0";
+  $("nav-cnt-phrases").textContent = "0";
+  $("nav-cnt-personal").textContent = "—";
   $("nav-cnt-users").textContent = "—";
   $("app").hidden = true;
   boot();
@@ -2566,7 +2835,7 @@ function preloadUserCount() {
 function showTab(name) {
   if (!IS_ROOT && (name === "users" || name === "records")) name = "devices";
   ACTIVE_TAB = name;
-  for (const t of ["devices", "clip", "users", "records", "pwd"]) {
+  for (const t of ["devices", "clip", "phrases", "personal", "users", "records", "pwd"]) {
     $("pane-" + t).hidden = t !== name;
   }
   document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
@@ -2575,6 +2844,8 @@ function showTab(name) {
   if (name !== "clip") stopClipPolling();
   if (name === "devices") loadDevices(true);
   if (name === "clip") enterClipTab();
+  if (name === "phrases") loadPhrases(true);
+  if (name === "personal") enterPersonalTab();
   if (name === "users") loadUsers(true);
   if (name === "records") loadRecords(true);
 }
@@ -2583,6 +2854,8 @@ function refreshCurrent() {
   loadStats();
   if (ACTIVE_TAB === "devices") loadDevices(false);
   else if (ACTIVE_TAB === "clip") loadClipboard(false);
+  else if (ACTIVE_TAB === "phrases") loadPhrases(false);
+  else if (ACTIVE_TAB === "personal") loadPersonal(false);
   else if (ACTIVE_TAB === "users") loadUsers(false);
   else if (ACTIVE_TAB === "records") loadRecords(false);
   toast("已刷新数据", "info", 1800);
@@ -2590,7 +2863,7 @@ function refreshCurrent() {
 
 // ---------- 分页（彻底修复翻页被重置回第 1 页的 bug） ----------
 const PAGE_SIZE = 12;
-const currentPage = { devices: 0, users: 0, records: 0 };
+const currentPage = { devices: 0, phrases: 0, users: 0, records: 0 };
 
 function paginate(rows, key) {
   const total = rows.length;
@@ -3170,8 +3443,14 @@ function lockClipboard() {
   clearSavedClipPass();
   $("clip-pass").value = "";
   $("clip-remember").checked = false;
+  $("personal-pass").value = "";
+  $("personal-remember").checked = false;
   updateClipUnlockUi();
-  toast("已锁定云剪贴板并清除本地口令缓存", "info");
+  if (PERSONAL_ENCRYPTED) {
+    PERSONAL_BOOK = null;
+    updatePersonalUnlockUi(true);
+  }
+  toast("已锁定端到端加密并清除本地口令缓存", "info");
 }
 
 function toggleClipMask() {
@@ -3429,6 +3708,836 @@ function startClipPolling() {
   })();
 }
 
+// ---------- 自定义短语管理 ----------
+async function loadPhrases(resetPage = false) {
+  if (resetPage) currentPage.phrases = 0;
+  const body = $("phrase-body");
+  if (!CACHED_PHRASES.length) body.innerHTML = '<div class="loading-state">正在加载自定义短语…</div>';
+  try {
+    const data = await api("/api/account/phrases");
+    CACHED_PHRASES = data.items || [];
+    $("nav-cnt-phrases").textContent = CACHED_PHRASES.length;
+    renderPhrasesView(false);
+  } catch (e) {
+    if (e.message) toast("加载自定义短语失败：" + e.message, "error");
+    body.innerHTML = renderEmpty("加载短语失败", e.message || "请检查网络后重试", `<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>`);
+    $("phrase-pager").innerHTML = "";
+  }
+}
+
+function renderPhrasesView(resetPage = false) {
+  if (resetPage) currentPage.phrases = 0;
+  const body = $("phrase-body");
+  const q = ($("phrase-search")?.value || "").trim().toLowerCase();
+  const filtered = q
+    ? CACHED_PHRASES.filter((it) =>
+        (it.code || "").toLowerCase().includes(q) ||
+        (it.text || "").toLowerCase().includes(q))
+    : CACHED_PHRASES;
+  $("phrase-count-hint").textContent = q
+    ? `匹配 ${filtered.length} / ${CACHED_PHRASES.length} 条`
+    : `共 ${CACHED_PHRASES.length} 条`;
+
+  if (!CACHED_PHRASES.length) {
+    body.innerHTML = renderEmpty(
+      "还没有自定义短语",
+      "点击右上角「新增短语」，或在任意已登录设备上添加短语并同步后，所有设备都会自动保持一致。",
+      `<path d="M4 6h16M4 12h10M4 18h7"/><path d="M18 15v6M15 18h6"/>`
+    );
+    $("phrase-pager").innerHTML = "";
+    return;
+  }
+  if (!filtered.length) {
+    body.innerHTML = renderEmpty("没有匹配的自定义短语", "尝试清空搜索词。", `<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>`);
+    $("phrase-pager").innerHTML = "";
+    return;
+  }
+
+  const p = paginate(filtered, "phrases");
+  body.innerHTML = `<div class="table-wrap"><table class="data-table">
+    <thead>
+      <tr>
+        <th>快捷编码</th>
+        <th>上屏内容</th>
+        <th>权重</th>
+        <th>更新时间</th>
+        <th style="text-align:right">操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${p.slice.map((it, idx) => {
+        const globalIdx = p.page * PAGE_SIZE + idx;
+        const tsSec = it.updated_at ? Math.floor(Number(it.updated_at) / 1000) : 0;
+        return `
+          <tr>
+            <td><span class="phrase-code">${esc(it.code)}</span></td>
+            <td><div class="phrase-text">${esc(it.text)}</div></td>
+            <td class="td-num">${Number(it.weight) || 100}</td>
+            <td class="td-num" title="${esc(fmtTime(tsSec))}">${esc(fmtRelative(tsSec))}</td>
+            <td class="td-acts">
+              <button class="btn btn-sm" data-phrase-edit="${globalIdx}">编辑</button>
+              <button class="btn btn-sm btn-danger" data-phrase-del="${globalIdx}">删除</button>
+            </td>
+          </tr>`;
+      }).join("")}
+    </tbody>
+  </table></div>`;
+  renderPagerInto("phrase-pager", p, "phrases", () => renderPhrasesView(false));
+  // 存当前筛选结果供按钮按索引精确取值（避免 data 属性转义换行/引号问题）
+  body._filteredPhrases = filtered;
+}
+
+$("phrase-body").addEventListener("click", (e) => {
+  const list = $("phrase-body")._filteredPhrases || [];
+  const ed = e.target.closest("button[data-phrase-edit]");
+  if (ed) {
+    const it = list[Number(ed.dataset.phraseEdit)];
+    if (it) openPhraseModal(it);
+    return;
+  }
+  const del = e.target.closest("button[data-phrase-del]");
+  if (del) {
+    const it = list[Number(del.dataset.phraseDel)];
+    if (it) openDeletePhraseModal(it);
+  }
+});
+
+function openPhraseModal(editing) {
+  modal.open({
+    title: editing ? "编辑自定义短语" : "新增自定义短语",
+    body: `<div class="field">
+             <label for="m-ph-code">快捷编码（如 yx、dz，不区分大小写）</label>
+             <input id="m-ph-code" class="input" type="text" autocomplete="off" placeholder="例如 yx" value="${esc(editing ? editing.code : "")}">
+           </div>
+           <div class="field">
+             <label for="m-ph-text">上屏内容</label>
+             <input id="m-ph-text" class="input" type="text" autocomplete="off" placeholder="例如 name@example.com" value="${esc(editing ? editing.text : "")}">
+           </div>
+           <div class="field" style="margin-bottom:0">
+             <label for="m-ph-weight">排序权重（1–999999，越大越靠前，默认 100）</label>
+             <input id="m-ph-weight" class="input" type="number" min="1" max="999999" value="${editing ? (Number(editing.weight) || 100) : 100}">
+           </div>
+           <div id="m-ph-err" class="alert err"></div>`,
+    actions: [
+      { label: "取消" },
+      { label: editing ? "保存修改" : "添加短语", kind: "primary", close: false, onClick: async () => {
+        const err = $("m-ph-err");
+        err.textContent = "";
+        const code = $("m-ph-code").value.trim().toLowerCase();
+        const text = $("m-ph-text").value.trim();
+        const weight = Math.max(1, Math.min(999999, parseInt($("m-ph-weight").value, 10) || 100));
+        if (!code) { err.textContent = "请输入快捷编码"; return false; }
+        if (!text) { err.textContent = "请输入上屏内容"; return false; }
+        try {
+          const payload = { code, text, weight };
+          if (editing) {
+            payload.old_code = editing.code;
+            payload.old_text = editing.text;
+          }
+          await api("/api/account/phrases", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          modal.close();
+          toast(editing ? "自定义短语已更新" : "自定义短语已添加", "success");
+          loadPhrases(false);
+          loadStats();
+        } catch (ex) {
+          err.textContent = ex.message;
+          return false;
+        }
+      }},
+    ],
+  });
+}
+
+function openDeletePhraseModal(item) {
+  modal.open({
+    title: "删除自定义短语",
+    body: `<p>确定删除短语 <code>${esc(item.code)}</code> → <b>${esc(item.text)}</b>？</p>
+           <p>删除会同步到所有已连接设备（下次词库同步周期或手动立即同步时自动移除）。</p>`,
+    actions: [
+      { label: "取消" },
+      { label: "确认删除", kind: "danger", onClick: async () => {
+        try {
+          await api("/api/account/phrases", {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: item.code, text: item.text }),
+          });
+          toast("已删除短语 " + item.code, "success");
+          loadPhrases(false);
+          loadStats();
+        } catch (ex) { toast("删除失败：" + ex.message, "error"); }
+      }},
+    ],
+  });
+}
+
+// ---------- 个人信息补全管理（支持明文 JSON 与共享口令 E2EE） ----------
+const PERSONAL_KINDS = {
+  phone: { title: "手机号", hint: "11 位手机号码（以 1 开头）" },
+  email: { title: "邮箱", hint: "name@example.com" },
+  qq: { title: "QQ 号", hint: "5–12 位数字" },
+  custom: { title: "自定义", hint: "以字母或数字开头的单行内容" },
+};
+
+function defaultPersonalBook() {
+  return {
+    entries: [],
+    options: {
+      enabled: true,
+      prefix: true,
+      suffix: true,
+      ignoreCase: true,
+      mask: false,
+      minimum: 3,
+      tailLength: 4,
+    },
+    optionsUpdatedAtMs: 0,
+  };
+}
+
+function normalizePersonalBook(raw) {
+  const def = defaultPersonalBook();
+  if (!raw || typeof raw !== "object") return def;
+  const o = raw.options && typeof raw.options === "object" ? raw.options : {};
+  const entries = Array.isArray(raw.entries)
+    ? raw.entries
+        .filter((e) => e && typeof e === "object" && typeof e.value === "string" && e.value.length > 0)
+        .map((e) => ({
+          id: String(e.id || genUuidUpper()).toUpperCase(),
+          kind: PERSONAL_KINDS[e.kind] ? e.kind : detectPersonalKind(e.value),
+          value: e.value,
+          note: typeof e.note === "string" ? e.note : "",
+          allowSuffix: !!e.allowSuffix,
+          updatedAtMs: Number(e.updatedAtMs) || 0,
+          deleted: !!e.deleted,
+        }))
+    : [];
+  return {
+    entries,
+    options: {
+      enabled: o.enabled !== undefined ? !!o.enabled : true,
+      prefix: o.prefix !== undefined ? !!o.prefix : true,
+      suffix: o.suffix !== undefined ? !!o.suffix : true,
+      ignoreCase: o.ignoreCase !== undefined ? !!o.ignoreCase : true,
+      mask: !!o.mask,
+      minimum: Math.max(2, Math.min(8, parseInt(o.minimum, 10) || 3)),
+      tailLength: Math.max(2, Math.min(8, parseInt(o.tailLength, 10) || 4)),
+    },
+    optionsUpdatedAtMs: Number(raw.optionsUpdatedAtMs) || 0,
+  };
+}
+
+function genUuidUpper() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID().toUpperCase();
+  }
+  const hex = [];
+  for (let i = 0; i < 36; i++) {
+    if (i === 8 || i === 13 || i === 18 || i === 23) hex.push("-");
+    else if (i === 14) hex.push("4");
+    else if (i === 19) hex.push("89AB"[(Math.random() * 4) | 0]);
+    else hex.push("0123456789ABCDEF"[(Math.random() * 16) | 0]);
+  }
+  return hex.join("");
+}
+
+function detectPersonalKind(raw) {
+  const v = String(raw || "").trim();
+  if (v.includes("@")) return "email";
+  if (/^\d+$/.test(v)) {
+    if (v.length === 11 && v.startsWith("1")) return "phone";
+    if (v.length >= 5 && v.length <= 12) return "qq";
+  }
+  return "custom";
+}
+
+function validatePersonalEntry(kind, rawValue, rawNote, existingEntries, editId) {
+  const value = String(rawValue || "").trim();
+  const note = String(rawNote || "").trim();
+  if (/[\x00-\x1f\x7f]/.test(value + note)) {
+    return { err: "内容和备注不能包含换行或控制字符。" };
+  }
+  if (kind === "phone") {
+    if (!/^1\d{10}$/.test(value)) return { err: "手机号应为 11 位数字，以 1 开头。" };
+  } else if (kind === "qq") {
+    if (!/^\d{5,12}$/.test(value)) return { err: "请填写 5 到 12 位数字的 QQ 号。" };
+  } else if (kind === "email") {
+    const parts = value.split("@");
+    if (
+      parts.length !== 2 || !parts[0] || !parts[1].includes(".") ||
+      parts[1].startsWith(".") || parts[1].endsWith(".") || value.includes("..") ||
+      !/^[A-Za-z0-9._+\-@]+$/.test(value)
+    ) {
+      return { err: "请填写完整邮箱地址，例如 name@example.com。" };
+    }
+  } else {
+    if (!/^[A-Za-z0-9]/.test(value)) return { err: "请填写以字母或数字开头的单行内容。" };
+  }
+  const low = value.toLowerCase();
+  const dup = existingEntries.some(
+    (e) => !e.deleted && e.id.toUpperCase() !== String(editId || "").toUpperCase() && e.value.toLowerCase() === low
+  );
+  if (dup) return { err: "这条信息已保存。" };
+  return { value, note };
+}
+
+function maskPersonalValue(entry, mask) {
+  if (!mask) return entry.value;
+  const v = entry.value || "";
+  if (entry.kind === "email") {
+    const at = v.lastIndexOf("@");
+    if (at > 0) return v.slice(0, 1) + "•••" + v.slice(at);
+  }
+  if (v.length <= 5) return "•••" + v.slice(-1);
+  const head = entry.kind === "phone" ? 3 : 1;
+  const tail = v.length > 8 ? 4 : 2;
+  return v.slice(0, head) + "••••" + v.slice(-tail);
+}
+
+function mergePersonalBooks(localDoc, remoteDoc) {
+  const local = normalizePersonalBook(localDoc);
+  const remote = normalizePersonalBook(remoteDoc);
+  const byId = new Map();
+  for (const e of remote.entries) byId.set(e.id.toUpperCase(), { ...e, id: e.id.toUpperCase() });
+  for (const e of local.entries) {
+    const id = e.id.toUpperCase();
+    const prev = byId.get(id);
+    if (!prev || e.updatedAtMs > prev.updatedAtMs || (e.updatedAtMs === prev.updatedAtMs && e.deleted && !prev.deleted)) {
+      byId.set(id, { ...e, id });
+    }
+  }
+  const mergedEntries = [...byId.values()];
+  // 同值去重（两个未删条目值相同，保留较新的）
+  const activeByVal = new Map();
+  for (const e of mergedEntries) {
+    if (e.deleted) continue;
+    const key = e.value.toLowerCase();
+    const prev = activeByVal.get(key);
+    if (!prev) {
+      activeByVal.set(key, e);
+    } else if (e.updatedAtMs > prev.updatedAtMs) {
+      prev.deleted = true;
+      prev.updatedAtMs = e.updatedAtMs;
+      activeByVal.set(key, e);
+    } else {
+      e.deleted = true;
+      e.updatedAtMs = prev.updatedAtMs;
+    }
+  }
+  const useLocalOpt = local.optionsUpdatedAtMs >= remote.optionsUpdatedAtMs;
+  return {
+    entries: mergedEntries,
+    options: useLocalOpt ? { ...local.options } : { ...remote.options },
+    optionsUpdatedAtMs: useLocalOpt ? local.optionsUpdatedAtMs : remote.optionsUpdatedAtMs,
+  };
+}
+
+function updatePersonalUnlockUi(locked) {
+  $("personal-locked").hidden = !locked;
+  $("personal-main").hidden = locked;
+  $("btn-personal-mask").hidden = locked;
+  $("btn-personal-batch").hidden = locked;
+  $("btn-personal-add").hidden = locked;
+}
+
+async function enterPersonalTab() {
+  if (!CLIP_KEY) {
+    const saved = loadSavedClipPass();
+    if (saved && saved.pass && CURRENT_USER) {
+      try {
+        CLIP_KEY = await HengClipCrypto.deriveKey(saved.pass, CURRENT_USER);
+      } catch {}
+    }
+  }
+  await loadPersonal(true);
+}
+
+async function loadPersonal(showLoading = false) {
+  if (showLoading && !PERSONAL_BOOK) {
+    $("personal-locked").hidden = true;
+    $("personal-main").hidden = false;
+    $("personal-body").innerHTML = '<div class="loading-state">正在加载云端个人信息…</div>';
+  }
+  try {
+    const data = await api("/api/account/personal");
+    PERSONAL_RAW = data;
+    PERSONAL_ENCRYPTED = !!data.encrypted;
+    if (!data.exists) {
+      PERSONAL_BOOK = defaultPersonalBook();
+      PERSONAL_ENCRYPTED = !!CLIP_KEY;
+      updatePersonalUnlockUi(false);
+      renderPersonalView();
+      return;
+    }
+    if (data.encrypted) {
+      if (!CLIP_KEY) {
+        PERSONAL_BOOK = null;
+        $("personal-unlock-msg").textContent = "";
+        updatePersonalUnlockUi(true);
+        return;
+      }
+      try {
+        const plain = await HengClipCrypto.decrypt(CLIP_KEY, data.payload);
+        PERSONAL_BOOK = normalizePersonalBook(JSON.parse(plain));
+        updatePersonalUnlockUi(false);
+        renderPersonalView();
+      } catch {
+        PERSONAL_BOOK = null;
+        $("personal-unlock-msg").textContent = "当前口令无法解密云端个人信息，请输入与客户端一致的加密口令。";
+        updatePersonalUnlockUi(true);
+      }
+    } else {
+      PERSONAL_BOOK = normalizePersonalBook(JSON.parse(data.payload));
+      updatePersonalUnlockUi(false);
+      renderPersonalView();
+    }
+  } catch (e) {
+    if (e.message) toast("加载个人信息失败：" + e.message, "error");
+    updatePersonalUnlockUi(false);
+    $("personal-body").innerHTML = renderEmpty("加载个人信息失败", e.message || "请稍后重试", `<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>`);
+  }
+}
+
+async function unlockPersonal() {
+  const msg = $("personal-unlock-msg");
+  msg.textContent = "";
+  const pass = $("personal-pass").value;
+  if (!pass) { msg.textContent = "请输入端到端加密口令"; return; }
+  const btn = $("btn-personal-unlock");
+  btn.disabled = true;
+  btn.textContent = "正在本地派生密钥…";
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    const key = await HengClipCrypto.deriveKey(pass, CURRENT_USER || "admin");
+    if (PERSONAL_RAW && PERSONAL_RAW.exists && PERSONAL_RAW.encrypted) {
+      const plain = await HengClipCrypto.decrypt(key, PERSONAL_RAW.payload);
+      PERSONAL_BOOK = normalizePersonalBook(JSON.parse(plain));
+    }
+    CLIP_KEY = key;
+    saveClipPass(pass, $("personal-remember").checked);
+    $("personal-pass").value = "";
+    updatePersonalUnlockUi(false);
+    renderPersonalView();
+    toast("个人信息已在本地解密解锁（与云剪贴板共用密钥）", "success");
+  } catch {
+    msg.textContent = "口令不匹配，无法解密云端数据，请核对各端加密口令。";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "本地派生密钥并解锁";
+  }
+}
+
+function togglePersonalViewMask() {
+  PERSONAL_VIEW_MASK = !PERSONAL_VIEW_MASK;
+  $("btn-personal-mask").textContent = PERSONAL_VIEW_MASK ? "列表脱敏：开" : "列表脱敏：关";
+  renderPersonalView();
+}
+
+function setPersonalKindFilter(k) {
+  PERSONAL_KIND_FILTER = k;
+  $("personal-kind-filter").querySelectorAll("button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.kind === k);
+  });
+  renderPersonalView();
+}
+
+function renderPersonalEncBar() {
+  const bar = $("personal-enc-bar");
+  const isRemoteEnc = PERSONAL_RAW && PERSONAL_RAW.exists ? !!PERSONAL_RAW.encrypted : PERSONAL_ENCRYPTED;
+  if (isRemoteEnc) {
+    bar.className = "enc-bar encrypted";
+    bar.innerHTML = `
+      <div><b>🔒 端到端加密已启用</b> · 云端仅存 <code>AES-256-GCM</code> 密文（与云剪贴板共用口令）</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-sm" onclick="lockClipboard()">锁定 / 换口令</button>
+      </div>`;
+  } else {
+    bar.className = "enc-bar plain";
+    const actionBtn = CLIP_KEY
+      ? `<button class="btn btn-sm btn-primary" onclick="upgradePersonalToEncrypted()">使用当前口令加密保存</button>`
+      : `<button class="btn btn-sm" onclick="openSetPersonalPassModal()">设置口令并加密保存</button>`;
+    bar.innerHTML = `
+      <div><b>📄 当前为明文 JSON 同步</b> · 各端未设置剪贴板口令时默认明文同步；设置口令后自动升级为端到端加密</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${actionBtn}</div>`;
+  }
+}
+
+function renderPersonalView() {
+  if (!PERSONAL_BOOK) return;
+  renderPersonalEncBar();
+  const opt = PERSONAL_BOOK.options;
+  $("po-enabled").checked = !!opt.enabled;
+  $("po-prefix").checked = !!opt.prefix;
+  $("po-suffix").checked = !!opt.suffix;
+  $("po-ignoreCase").checked = !!opt.ignoreCase;
+  $("po-mask").checked = !!opt.mask;
+  $("po-minimum").value = opt.minimum;
+  $("po-tailLength").value = opt.tailLength;
+
+  const active = PERSONAL_BOOK.entries.filter((e) => !e.deleted);
+  $("nav-cnt-personal").textContent = active.length;
+  const q = ($("personal-search")?.value || "").trim().toLowerCase();
+  const filtered = active.filter((e) => {
+    if (PERSONAL_KIND_FILTER !== "all" && e.kind !== PERSONAL_KIND_FILTER) return false;
+    if (!q) return true;
+    return e.value.toLowerCase().includes(q) || (e.note || "").toLowerCase().includes(q);
+  });
+
+  const body = $("personal-body");
+  if (!active.length) {
+    body.innerHTML = renderEmpty(
+      "还没有配置个人信息条目",
+      "添加手机号、邮箱、QQ 号或常用编号后，所有已登录设备在下次同步时都会自动获得补全能力。",
+      `<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2.2"/><path d="M6.5 16c.5-1.5 1.8-2.2 2.5-2.2s2 .7 2.5 2.2"/>`
+    );
+    return;
+  }
+  if (!filtered.length) {
+    body.innerHTML = renderEmpty("没有匹配的条目", "尝试清空搜索词或切换分类。", `<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>`);
+    return;
+  }
+
+  body.innerHTML = `<div class="table-wrap"><table class="data-table">
+    <thead>
+      <tr>
+        <th>类型</th>
+        <th>内容</th>
+        <th>备注</th>
+        <th>更新时间</th>
+        <th style="text-align:right">操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${filtered.map((e) => {
+        const k = PERSONAL_KINDS[e.kind] || PERSONAL_KINDS.custom;
+        const tsSec = e.updatedAtMs ? Math.floor(e.updatedAtMs / 1000) : 0;
+        const shownVal = maskPersonalValue(e, PERSONAL_VIEW_MASK);
+        const suffixTag = (e.kind === "custom" && e.allowSuffix)
+          ? ` <span class="badge badge-neutral">尾号触发</span>` : "";
+        return `
+          <tr>
+            <td><span class="badge badge-normal">${esc(k.title)}</span>${suffixTag}</td>
+            <td><span class="personal-val">${esc(shownVal)}</span></td>
+            <td>${e.note ? esc(e.note) : '<span style="color:var(--subtle)">—</span>'}</td>
+            <td class="td-num" title="${esc(fmtTime(tsSec))}">${esc(fmtRelative(tsSec))}</td>
+            <td class="td-acts">
+              <button class="btn btn-sm" data-p-copy="${esc(e.id)}">复制</button>
+              <button class="btn btn-sm" data-p-edit="${esc(e.id)}">编辑</button>
+              <button class="btn btn-sm btn-danger" data-p-del="${esc(e.id)}">删除</button>
+            </td>
+          </tr>`;
+      }).join("")}
+    </tbody>
+  </table></div>`;
+}
+
+$("personal-body").addEventListener("click", (e) => {
+  if (!PERSONAL_BOOK) return;
+  const cp = e.target.closest("button[data-p-copy]");
+  if (cp) {
+    const item = PERSONAL_BOOK.entries.find((x) => !x.deleted && x.id === cp.dataset.pCopy);
+    if (item) copyText(item.value, "已复制到剪贴板");
+    return;
+  }
+  const ed = e.target.closest("button[data-p-edit]");
+  if (ed) {
+    const item = PERSONAL_BOOK.entries.find((x) => !x.deleted && x.id === ed.dataset.pEdit);
+    if (item) openPersonalEntryModal(item);
+    return;
+  }
+  const del = e.target.closest("button[data-p-del]");
+  if (del) {
+    const item = PERSONAL_BOOK.entries.find((x) => !x.deleted && x.id === del.dataset.pDel);
+    if (item) openDeletePersonalModal(item);
+  }
+});
+
+async function persistPersonalBook(nextBook, forceEncrypt = null) {
+  // 保存前拉取一次云端最新快照并合并，防止覆盖客户端刚同步的新条目
+  let toSave = normalizePersonalBook(nextBook);
+  let wantEnc = forceEncrypt !== null ? !!forceEncrypt : (PERSONAL_ENCRYPTED && !!CLIP_KEY);
+  try {
+    const latest = await api("/api/account/personal");
+    if (latest.exists) {
+      let remoteDoc = null;
+      if (latest.encrypted) {
+        if (!CLIP_KEY) throw new Error("云端数据已加密，请先输入端到端加密口令");
+        remoteDoc = JSON.parse(await HengClipCrypto.decrypt(CLIP_KEY, latest.payload));
+        wantEnc = true;
+      } else {
+        remoteDoc = JSON.parse(latest.payload);
+      }
+      toSave = mergePersonalBooks(toSave, remoteDoc);
+    }
+  } catch (ex) {
+    if (ex.message && ex.message.includes("加密")) throw ex;
+  }
+
+  const syncObj = {
+    entries: toSave.entries.map((e) => ({
+      id: e.id.toUpperCase(),
+      kind: e.kind,
+      value: e.value,
+      note: e.note || "",
+      allowSuffix: !!e.allowSuffix,
+      updatedAtMs: Number(e.updatedAtMs) || Date.now(),
+      deleted: !!e.deleted,
+    })),
+    options: toSave.options,
+    optionsUpdatedAtMs: Number(toSave.optionsUpdatedAtMs) || 0,
+  };
+  const jsonStr = JSON.stringify(syncObj);
+  let payload = jsonStr;
+  let encrypted = false;
+  if (wantEnc && CLIP_KEY) {
+    const enc = await HengClipCrypto.encrypt(CLIP_KEY, jsonStr);
+    payload = enc.content;
+    encrypted = true;
+  }
+  const maxEntryTs = syncObj.entries.reduce((m, e) => Math.max(m, e.updatedAtMs || 0), 0);
+  const updated_at = Math.max(Date.now(), maxEntryTs, syncObj.optionsUpdatedAtMs || 0);
+  await api("/api/account/personal", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ payload, encrypted, updated_at }),
+  });
+  PERSONAL_BOOK = toSave;
+  PERSONAL_ENCRYPTED = encrypted;
+  PERSONAL_RAW = { exists: true, payload, encrypted, updated_at };
+  renderPersonalView();
+  loadStats();
+}
+
+async function savePersonalOptions() {
+  if (!PERSONAL_BOOK) return;
+  const btn = $("btn-personal-opts-save");
+  btn.disabled = true;
+  try {
+    const next = normalizePersonalBook(PERSONAL_BOOK);
+    next.options = {
+      enabled: $("po-enabled").checked,
+      prefix: $("po-prefix").checked,
+      suffix: $("po-suffix").checked,
+      ignoreCase: $("po-ignoreCase").checked,
+      mask: $("po-mask").checked,
+      minimum: Math.max(2, Math.min(8, parseInt($("po-minimum").value, 10) || 3)),
+      tailLength: Math.max(2, Math.min(8, parseInt($("po-tailLength").value, 10) || 4)),
+    };
+    next.optionsUpdatedAtMs = Math.max(Date.now(), (next.optionsUpdatedAtMs || 0) + 1);
+    await persistPersonalBook(next);
+    toast("个人信息补全选项已保存", "success");
+  } catch (ex) {
+    toast("保存失败：" + ex.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openPersonalEntryModal(editing) {
+  if (!PERSONAL_BOOK) return;
+  const curKind = editing ? editing.kind : "auto";
+  modal.open({
+    title: editing ? "编辑个人信息" : "添加个人信息",
+    body: `<div class="field">
+             <label for="m-p-kind">类型</label>
+             <select id="m-p-kind" class="select-input">
+               ${editing ? "" : `<option value="auto" ${curKind === "auto" ? "selected" : ""}>自动识别（手机 / 邮箱 / QQ / 自定义）</option>`}
+               <option value="phone" ${curKind === "phone" ? "selected" : ""}>手机号（11 位，以 1 开头）</option>
+               <option value="email" ${curKind === "email" ? "selected" : ""}>邮箱（name@example.com）</option>
+               <option value="qq" ${curKind === "qq" ? "selected" : ""}>QQ 号（5–12 位数字）</option>
+               <option value="custom" ${curKind === "custom" ? "selected" : ""}>自定义（以字母或数字开头）</option>
+             </select>
+           </div>
+           <div class="field">
+             <label for="m-p-val">内容</label>
+             <input id="m-p-val" class="input" type="text" autocomplete="off" placeholder="例如 13800138000 或 name@example.com" value="${esc(editing ? editing.value : "")}">
+           </div>
+           <div class="field">
+             <label for="m-p-note">备注（可选，会显示在候选提示中）</label>
+             <input id="m-p-note" class="input" type="text" autocomplete="off" placeholder="例如 工作号 / 常用邮箱" value="${esc(editing ? editing.note : "")}">
+           </div>
+           <label class="check-row" style="margin-bottom:0">
+             <input id="m-p-suffix" type="checkbox" ${editing && editing.allowSuffix ? "checked" : ""}>
+             <span>自定义条目允许尾号数字触发（手机与 QQ 默认支持）</span>
+           </label>
+           <div id="m-p-err" class="alert err"></div>`,
+    actions: [
+      { label: "取消" },
+      { label: editing ? "保存修改" : "添加条目", kind: "primary", close: false, onClick: async () => {
+        const err = $("m-p-err");
+        err.textContent = "";
+        const rawVal = $("m-p-val").value;
+        const rawNote = $("m-p-note").value;
+        const selectedKind = $("m-p-kind").value;
+        const kind = selectedKind === "auto" ? detectPersonalKind(rawVal) : selectedKind;
+        const allowSuffix = $("m-p-suffix").checked;
+        const check = validatePersonalEntry(kind, rawVal, rawNote, PERSONAL_BOOK.entries, editing ? editing.id : null);
+        if (check.err) { err.textContent = check.err; return false; }
+        try {
+          const next = normalizePersonalBook(PERSONAL_BOOK);
+          const now = Date.now();
+          if (editing) {
+            const idx = next.entries.findIndex((x) => x.id.toUpperCase() === editing.id.toUpperCase());
+            if (idx >= 0) {
+              const prevTs = next.entries[idx].updatedAtMs || 0;
+              next.entries[idx] = {
+                ...next.entries[idx],
+                kind,
+                value: check.value,
+                note: check.note,
+                allowSuffix: kind === "custom" ? allowSuffix : false,
+                updatedAtMs: Math.max(now, prevTs + 1),
+                deleted: false,
+              };
+            }
+          } else {
+            next.entries.push({
+              id: genUuidUpper(),
+              kind,
+              value: check.value,
+              note: check.note,
+              allowSuffix: kind === "custom" ? allowSuffix : false,
+              updatedAtMs: now,
+              deleted: false,
+            });
+          }
+          await persistPersonalBook(next);
+          modal.close();
+          toast(editing ? "个人信息条目已更新" : "个人信息条目已添加", "success");
+        } catch (ex) {
+          err.textContent = ex.message;
+          return false;
+        }
+      }},
+    ],
+  });
+}
+
+function openPersonalBatchModal() {
+  if (!PERSONAL_BOOK) return;
+  modal.open({
+    title: "批量导入个人信息",
+    body: `<p style="font-size:12.5px;color:var(--muted);margin-bottom:10px">每行一条，自动识别手机号 / 邮箱 / QQ 号 / 自定义；可用 <code>Tab</code> 分隔备注。</p>
+           <textarea id="m-p-batch" class="clip-compose-box" style="min-height:140px" placeholder="13800138000&#9;工作手机&#10;name@example.com&#9;常用邮箱"></textarea>
+           <div id="m-p-berr" class="alert err"></div>`,
+    actions: [
+      { label: "取消" },
+      { label: "开始导入", kind: "primary", close: false, onClick: async () => {
+        const err = $("m-p-berr");
+        err.textContent = "";
+        const raw = $("m-p-batch").value || "";
+        const lines = raw.split(/\r?\n/);
+        const next = normalizePersonalBook(PERSONAL_BOOK);
+        let added = 0;
+        const now = Date.now();
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const tab = line.indexOf("\t");
+          const v = (tab >= 0 ? line.slice(0, tab) : line).trim();
+          if (!v) continue;
+          const note = tab >= 0 ? line.slice(tab + 1).trim() : "";
+          const kind = detectPersonalKind(v);
+          const check = validatePersonalEntry(kind, v, note, next.entries, null);
+          if (check.err) {
+            err.textContent = `「${v}」校验失败：${check.err}`;
+            return false;
+          }
+          next.entries.push({
+            id: genUuidUpper(),
+            kind,
+            value: check.value,
+            note: check.note,
+            allowSuffix: false,
+            updatedAtMs: now + added,
+            deleted: false,
+          });
+          added++;
+        }
+        if (added === 0) { err.textContent = "请至少输入一条有效内容"; return false; }
+        try {
+          await persistPersonalBook(next);
+          modal.close();
+          toast(`已导入 ${added} 条个人信息`, "success");
+        } catch (ex) {
+          err.textContent = ex.message;
+          return false;
+        }
+      }},
+    ],
+  });
+}
+
+function openDeletePersonalModal(item) {
+  modal.open({
+    title: "删除个人信息条目",
+    body: `<p>确定删除 <b>${esc(item.value)}</b>${item.note ? `（${esc(item.note)}）` : ""}？</p>
+           <p>删除将通过墓碑同步至所有已连接设备。</p>`,
+    actions: [
+      { label: "取消" },
+      { label: "确认删除", kind: "danger", onClick: async () => {
+        try {
+          const next = normalizePersonalBook(PERSONAL_BOOK);
+          const idx = next.entries.findIndex((x) => x.id.toUpperCase() === item.id.toUpperCase());
+          if (idx >= 0) {
+            const prevTs = next.entries[idx].updatedAtMs || 0;
+            next.entries[idx].deleted = true;
+            next.entries[idx].updatedAtMs = Math.max(Date.now(), prevTs + 1);
+          }
+          await persistPersonalBook(next);
+          toast("已删除该条个人信息", "success");
+        } catch (ex) { toast("删除失败：" + ex.message, "error"); }
+      }},
+    ],
+  });
+}
+
+async function upgradePersonalToEncrypted() {
+  if (!PERSONAL_BOOK || !CLIP_KEY) return;
+  try {
+    await persistPersonalBook(PERSONAL_BOOK, true);
+    toast("已使用端到端加密口令加密并保存云端个人信息", "success");
+  } catch (ex) {
+    toast("加密保存失败：" + ex.message, "error");
+  }
+}
+
+function openSetPersonalPassModal() {
+  modal.open({
+    title: "设置端到端加密口令",
+    body: `<p>与「云剪贴板」共用同一端到端加密口令，口令仅在浏览器本地派生密钥，绝不上传服务端。</p>
+           <div class="field">
+             <label for="m-pe-pass">加密口令（请与客户端「剪贴板加密口令」保持一致）</label>
+             <input id="m-pe-pass" class="input" type="password" autocomplete="off" placeholder="请输入端到端加密口令">
+           </div>
+           <label class="check-row" style="margin-bottom:0">
+             <input id="m-pe-rem" type="checkbox">
+             <span>在当前浏览器记住口令（仅存本地 localStorage）</span>
+           </label>
+           <div id="m-pe-err" class="alert err"></div>`,
+    actions: [
+      { label: "取消" },
+      { label: "加密并保存", kind: "primary", close: false, onClick: async () => {
+        const pass = $("m-pe-pass").value;
+        if (!pass) { $("m-pe-err").textContent = "请输入加密口令"; return false; }
+        try {
+          CLIP_KEY = await HengClipCrypto.deriveKey(pass, CURRENT_USER || "admin");
+          saveClipPass(pass, $("m-pe-rem").checked);
+          await persistPersonalBook(PERSONAL_BOOK || defaultPersonalBook(), true);
+          modal.close();
+          toast("已启用端到端加密保存", "success");
+        } catch (ex) {
+          $("m-pe-err").textContent = ex.message;
+          return false;
+        }
+      }},
+    ],
+  });
+}
+
 // ---------- 修改管理员密码 ----------
 async function changePass() {
   const msg = $("pmsg");
@@ -3463,6 +4572,7 @@ $("ih").addEventListener("keydown", (e) => { if (e.key === "Enter") $("ih2").foc
 $("ih2").addEventListener("keydown", (e) => { if (e.key === "Enter") doInit(); });
 $("npw2").addEventListener("keydown", (e) => { if (e.key === "Enter") changePass(); });
 $("clip-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") unlockClipboard(); });
+$("personal-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") unlockPersonal(); });
 $("clip-compose").addEventListener("input", () => {
   $("clip-char-count").textContent = $("clip-compose").value.length + " 字符";
 });

@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::fxhash::FxHashMap;
+use crate::shuangpin::InputScheme;
 use crate::syllable::{lookup_syllable, syllable_str, SyllableId};
 
 /// 衰减系数 λ（每 10,000 次提交权重衰减至 1/e，与 librime 接近）。
@@ -119,6 +120,25 @@ pub struct BigramEntry {
     pub tick: u64,
 }
 
+impl BigramEntry {
+    fn effective_count(&self, now: u64) -> f64 {
+        self.count as f64 * (-DECAY_LAMBDA * now.saturating_sub(self.tick) as f64).exp()
+    }
+}
+
+/// 跨次上屏的搭配只保留在本机，和可同步的分段搭配分开。
+struct LocalPair {
+    stats: BigramEntry,
+    reading: Vec<SyllableId>,
+}
+
+/// 本机最后一次确认的拼音候选。保留真实读音以区分多音字和不同切分。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LastSelection {
+    pub word: String,
+    pub syls: Vec<SyllableId>,
+}
+
 /// 纯 Rust 用户动态词库。
 pub struct UserDb {
     db_name: String,
@@ -128,7 +148,10 @@ pub struct UserDb {
     wal_ops: usize,
     nodes: Vec<UserTrieNode>,
     /// 简易二元搭配统计：`(前词, 后词) -> 频次与逻辑时钟`
-    bigrams: FxHashMap<(String, String), BigramEntry>,
+    bigrams: FxHashMap<String, FxHashMap<String, BigramEntry>>,
+    local_pairs: FxHashMap<String, FxHashMap<String, LocalPair>>,
+    // 方案 → 实际键入的编码 → 最近选词。查询时可以直接借用输入串。
+    selections: FxHashMap<InputScheme, FxHashMap<String, LastSelection>>,
 }
 
 impl UserDb {
@@ -142,6 +165,8 @@ impl UserDb {
             wal_ops: 0,
             nodes: vec![UserTrieNode::default()],
             bigrams: FxHashMap::default(),
+            local_pairs: FxHashMap::default(),
+            selections: FxHashMap::default(),
         }
     }
 
@@ -155,14 +180,11 @@ impl UserDb {
             db_name: db_name.to_string(),
             snapshot_path: Some(snapshot_path.clone()),
             wal_path: Some(wal_path.clone()),
-            tick: 0,
-            wal_ops: 0,
-            nodes: vec![UserTrieNode::default()],
-            bigrams: FxHashMap::default(),
+            ..Self::new_memory()
         };
 
         if snapshot_path.exists() {
-            let _ = db.import_rime_userdb_txt(&snapshot_path);
+            let _ = db.read_userdb_txt(&snapshot_path, true);
         }
         if wal_path.exists() {
             let _ = db.replay_wal(&wal_path);
@@ -276,21 +298,224 @@ impl UserDb {
         self.lookup_entries(syls).iter().find(|e| e.word == word)
     }
 
+    pub(crate) fn last_selection(&self, scheme: InputScheme, code: &str) -> Option<&LastSelection> {
+        let choice = self.selections.get(&scheme)?.get(code)?;
+        if self
+            .get_entry(&choice.syls, &choice.word)
+            .is_some_and(|e| e.deleted)
+        {
+            return None;
+        }
+        Some(choice)
+    }
+
+    /// 只在确认上屏时调用。词频仍由 record_segments 统一更新，不重复计数。
+    pub(crate) fn remember_selection(
+        &mut self,
+        scheme: InputScheme,
+        code: &str,
+        syls: &[SyllableId],
+        word: &str,
+    ) {
+        if code.is_empty()
+            || syls.is_empty()
+            || word.is_empty()
+            || code.contains(['\t', '\n', '\r'])
+            || word.contains(['\t', '\n', '\r'])
+        {
+            return;
+        }
+        let choices = self.selections.entry(scheme).or_default();
+        if choices
+            .get(code)
+            .is_some_and(|s| s.word == word && s.syls == syls)
+        {
+            return;
+        }
+        choices.insert(
+            code.to_owned(),
+            LastSelection {
+                word: word.to_owned(),
+                syls: syls.to_vec(),
+            },
+        );
+        if let Some(path) = &self.wal_path {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(
+                    f,
+                    "S\t{}\t{code}\t{}\t{word}",
+                    scheme.schema_id(),
+                    format_syls(syls)
+                );
+                self.wal_ops += 1;
+            }
+        }
+        self.maybe_compact_wal();
+    }
+
+    fn restore_selection(&mut self, record: &str) {
+        let mut parts = record.split('\t');
+        let Some(scheme) = parts.next().and_then(InputScheme::from_schema_id) else {
+            return;
+        };
+        let (Some(code), Some(reading), Some(word), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        let Some(syls) = reading
+            .split_ascii_whitespace()
+            .map(lookup_syllable)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        if !code.is_empty() && !word.is_empty() && !syls.is_empty() {
+            self.selections.entry(scheme).or_default().insert(
+                code.to_owned(),
+                LastSelection {
+                    word: word.to_owned(),
+                    syls,
+                },
+            );
+        }
+    }
+
+    fn forget_selection(&mut self, syls: &[SyllableId], word: &str) {
+        for choices in self.selections.values_mut() {
+            choices.retain(|_, s| s.word != word || s.syls != syls);
+        }
+        self.local_pairs.remove(word);
+        self.local_pairs.retain(|_, words| {
+            if words.get(word).is_some_and(|pair| pair.reading == syls) {
+                words.remove(word);
+            }
+            !words.is_empty()
+        });
+    }
+
     /// 查询用户级二元搭配加分（用于 Viterbi 相邻词拼接）。
     #[inline]
     pub fn bigram_bonus(&self, prev_word: &str, next_word: &str) -> f32 {
-        let Some(bg) = self
-            .bigrams
-            .get(&(prev_word.to_string(), next_word.to_string()))
-        else {
-            return 0.0;
-        };
-        let dt = self.tick.saturating_sub(bg.tick) as f64;
-        let eff = (bg.count as f64) * (-DECAY_LAMBDA * dt).exp();
+        let shared = self.bigrams.get(prev_word).and_then(|m| m.get(next_word));
+        let local = self
+            .local_pairs
+            .get(prev_word)
+            .and_then(|m| m.get(next_word));
+        let eff = shared.map_or(0.0, |bg| bg.effective_count(self.tick))
+            + local.map_or(0.0, |pair| pair.stats.effective_count(self.tick));
         if eff <= 0.05 {
             return 0.0;
         }
         (((1.0 + eff).ln() * 1.1) as f32).min(2.5)
+    }
+
+    /// 跨次上屏不自动造整词，也不再增加词频或推进逻辑时钟。
+    pub(crate) fn remember_next(&mut self, prev: &str, word: &str, syls: &[SyllableId]) {
+        if prev.is_empty()
+            || prev == word
+            || word.is_empty()
+            || !(1..=8).contains(&syls.len())
+            || prev.contains(['\t', '\n', '\r'])
+            || word.contains(['\t', '\n', '\r'])
+        {
+            return;
+        }
+        let count = self
+            .local_pairs
+            .get(prev)
+            .and_then(|m| m.get(word))
+            .map_or(1, |pair| pair.stats.count.saturating_add(1));
+        self.insert_pair(prev, word, syls.to_vec(), count, self.tick);
+        if let Some(path) = &self.wal_path {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(
+                    f,
+                    "N\t{prev}\t{word}\t{count}\t{}\t{}",
+                    self.tick,
+                    format_syls(syls)
+                );
+                self.wal_ops += 1;
+            }
+        }
+        self.maybe_compact_wal();
+    }
+
+    fn insert_pair(
+        &mut self,
+        prev: &str,
+        word: &str,
+        reading: Vec<SyllableId>,
+        count: u32,
+        tick: u64,
+    ) {
+        const MAX_FOLLOWERS: usize = 32;
+        let words = self.local_pairs.entry(prev.to_owned()).or_default();
+        words.insert(
+            word.to_owned(),
+            LocalPair {
+                stats: BigramEntry { count, tick },
+                reading,
+            },
+        );
+        if words.len() > MAX_FOLLOWERS {
+            let oldest = words
+                .iter()
+                .min_by_key(|(word, pair)| (pair.stats.tick, *word))
+                .map(|(word, _)| word.clone())
+                .unwrap();
+            words.remove(&oldest);
+        }
+    }
+
+    fn restore_pair(&mut self, record: &str) {
+        let mut fields = record.split('\t');
+        let (Some(prev), Some(word), Some(count), Some(tick), Some(code), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next().and_then(|s| s.parse().ok()),
+            fields.next().and_then(|s| s.parse().ok()),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return;
+        };
+        let Some(reading) = code
+            .split_ascii_whitespace()
+            .map(lookup_syllable)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        if !prev.is_empty() && !word.is_empty() && (1..=8).contains(&reading.len()) {
+            self.insert_pair(prev, word, reading, count, tick);
+        }
+    }
+
+    /// 只展示重复使用过且未被删除的后词。相同频次按最近使用顺序排列。
+    pub(crate) fn predictions(&self, prev: &str) -> Vec<LastSelection> {
+        let Some(words) = self.local_pairs.get(prev) else {
+            return Vec::new();
+        };
+        let mut ranked: Vec<_> = words
+            .iter()
+            .filter_map(|(word, pair)| {
+                let score = pair.stats.effective_count(self.tick);
+                if score < 1.5 || self.get_entry(&pair.reading, word)?.deleted {
+                    return None;
+                }
+                Some((score, word, &pair.reading))
+            })
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+        ranked
+            .into_iter()
+            .take(3)
+            .map(|(_, word, syls)| LastSelection {
+                word: word.clone(),
+                syls: syls.clone(),
+            })
+            .collect()
     }
 
     // ---------- 写入与学习 ----------
@@ -339,8 +564,13 @@ impl UserDb {
                 let bg_count = {
                     let bg = self
                         .bigrams
-                        .entry((prev.clone(), next.clone()))
-                        .or_insert(BigramEntry { count: 0, tick: now });
+                        .entry(prev.clone())
+                        .or_default()
+                        .entry(next.clone())
+                        .or_insert(BigramEntry {
+                            count: 0,
+                            tick: now,
+                        });
                     bg.count = bg.count.saturating_add(1);
                     bg.tick = now;
                     bg.count
@@ -372,6 +602,7 @@ impl UserDb {
         if syls.is_empty() || word.is_empty() {
             return;
         }
+        self.forget_selection(syls, word);
         self.tick += 1;
         let now = self.tick;
         let node_idx = self.ensure_node(syls);
@@ -485,6 +716,14 @@ impl UserDb {
     }
 
     fn merge_entry_in_mem(&mut self, syls: &[SyllableId], incoming: UserEntry) {
+        if incoming.deleted
+            && (!self.selections.is_empty() || !self.local_pairs.is_empty())
+            && self
+                .get_entry(syls, &incoming.word)
+                .is_none_or(|e| incoming.tick >= e.tick)
+        {
+            self.forget_selection(syls, &incoming.word);
+        }
         if incoming.tick > self.tick {
             self.tick = incoming.tick;
         }
@@ -589,7 +828,11 @@ impl UserDb {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("E\t") {
+            if let Some(rest) = line.strip_prefix("N\t") {
+                self.restore_pair(rest);
+            } else if let Some(rest) = line.strip_prefix("S\t") {
+                self.restore_selection(rest);
+            } else if let Some(rest) = line.strip_prefix("E\t") {
                 if let Some((syls, entry)) = parse_rime_userdb_line(rest) {
                     self.merge_entry_in_mem(&syls, entry);
                 }
@@ -604,7 +847,9 @@ impl UserDb {
                         }
                         let bg = self
                             .bigrams
-                            .entry((p.to_string(), n.to_string()))
+                            .entry(p.to_owned())
+                            .or_default()
+                            .entry(n.to_owned())
                             .or_insert(BigramEntry { count: 0, tick: 0 });
                         if tick >= bg.tick {
                             bg.count = bg.count.max(count);
@@ -622,7 +867,7 @@ impl UserDb {
         let Some(ref snap) = self.snapshot_path else {
             return Ok(());
         };
-        self.export_rime_userdb_txt(snap)?;
+        self.write_userdb_txt(snap, true)?;
         if let Some(ref wal) = self.wal_path {
             let _ = fs::remove_file(wal);
         }
@@ -632,6 +877,10 @@ impl UserDb {
 
     /// 导出标准 Rime `.userdb.txt` 格式（可用于本机快照，也可直接写入 `sync/<id>/rime_ice.userdb.txt` 跨端同步）。
     pub fn export_rime_userdb_txt(&self, out_path: &Path) -> io::Result<()> {
+        self.write_userdb_txt(out_path, false)
+    }
+
+    fn write_userdb_txt(&self, out_path: &Path, local_snapshot: bool) -> io::Result<()> {
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -651,8 +900,35 @@ impl UserDb {
             self.write_subtree_txt(0, &mut syl_stack, &mut w)?;
 
             // 将 Bigram 以注释扩展行保存（librime 解析器忽略 `#` 开头行，保持 100% 向前兼容）
-            for ((prev, next), bg) in &self.bigrams {
-                writeln!(w, "#@heng_bg\t{prev}\t{next}\t{}\t{}", bg.count, bg.tick)?;
+            for (prev, words) in &self.bigrams {
+                for (next, bg) in words {
+                    writeln!(w, "#@heng_bg\t{prev}\t{next}\t{}\t{}", bg.count, bg.tick)?;
+                }
+            }
+            // 原始输入编码只写本地快照，不随 Rime 词频导出或上传。
+            if local_snapshot {
+                for (prev, words) in &self.local_pairs {
+                    for (word, pair) in words {
+                        writeln!(
+                            w,
+                            "#@heng_next\t{prev}\t{word}\t{}\t{}\t{}",
+                            pair.stats.count,
+                            pair.stats.tick,
+                            format_syls(&pair.reading)
+                        )?;
+                    }
+                }
+                for (scheme, choices) in &self.selections {
+                    for (code, choice) in choices {
+                        writeln!(
+                            w,
+                            "#@heng_last\t{}\t{code}\t{}\t{}",
+                            scheme.schema_id(),
+                            format_syls(&choice.syls),
+                            choice.word
+                        )?;
+                    }
+                }
             }
             w.flush()?;
         }
@@ -689,6 +965,10 @@ impl UserDb {
 
     /// 导入并合并一个标准 Rime `.userdb.txt` 文件（支持词条级 LWW 合并 + `#@heng_bg` 二元扩展）。
     pub fn import_rime_userdb_txt(&mut self, path: &Path) -> io::Result<usize> {
+        self.read_userdb_txt(path, false)
+    }
+
+    fn read_userdb_txt(&mut self, path: &Path, local_snapshot: bool) -> io::Result<usize> {
         let f = File::open(path)?;
         let reader = BufReader::new(f);
         let mut merged = 0usize;
@@ -696,6 +976,18 @@ impl UserDb {
         for line in reader.lines().map_while(Result::ok) {
             let line = line.trim_end_matches(&['\r', '\n'][..]);
             if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("#@heng_next\t") {
+                if local_snapshot {
+                    self.restore_pair(rest);
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("#@heng_last\t") {
+                if local_snapshot {
+                    self.restore_selection(rest);
+                }
                 continue;
             }
             if let Some(rest) = line.strip_prefix("#@/tick\t") {
@@ -714,7 +1006,9 @@ impl UserDb {
                     if let (Ok(count), Ok(tick)) = (c.parse::<u32>(), t.parse::<u64>()) {
                         let bg = self
                             .bigrams
-                            .entry((p.to_string(), n.to_string()))
+                            .entry(p.to_owned())
+                            .or_default()
+                            .entry(n.to_owned())
                             .or_insert(BigramEntry { count: 0, tick: 0 });
                         if tick >= bg.tick {
                             bg.count = bg.count.max(count);

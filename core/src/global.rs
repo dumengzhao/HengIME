@@ -408,8 +408,13 @@ impl SessionRegistry {
 
     /// 绑定/改绑归属应用（焦点切换时由前端调用）。
     pub fn set_owner(&self, id: u64, owner: String) -> bool {
-        if !SESSION_MAP.lock_unpoisoned().contains_key(&id) {
+        let Some(rime_id) = self.rime_id(id) else {
             return false;
+        };
+        if self.owner(id).as_deref() != Some(owner.as_str()) {
+            if let Some(engine) = engine_opt() {
+                engine.reset_context(rime_id);
+            }
         }
         OWNER_MAP.lock_unpoisoned().insert(id, owner);
         true

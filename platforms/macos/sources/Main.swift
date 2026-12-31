@@ -84,6 +84,11 @@ struct SquirrelApp {
         case "--sync":
           DistributedNotificationCenter.default().postNotificationName(.init("SquirrelSyncNotification"), object: nil, userInfo: nil, deliverImmediately: true)
           return true
+        case "--settings":
+          DistributedNotificationCenter.default().postNotificationName(
+            .init("HengOpenSettings"), object: Bundle.main.bundleIdentifier,
+            userInfo: nil, deliverImmediately: true)
+          return true
         case "--ascii":
           DistributedNotificationCenter.default().postNotificationName(.init("SquirrelToggleASCIIModeNotification"), object: "ascii", userInfo: nil, deliverImmediately: true)
           return true
@@ -169,6 +174,7 @@ Perform actions:
   --quit                     quit all Squirrel process
   --reload                   deploy
   --sync                     sync user data
+  --settings                 open settings in the running input method
   --build                    build all schemas in current directory
   --ascii                    turn on ASCII mode
   --nascii                   turn off ASCII mode
