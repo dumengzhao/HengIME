@@ -269,6 +269,7 @@ pub struct Session {
     confirmed: Vec<ConfirmedSegment>,
     /// 仅限本会话连续上屏的最后一个词。空闲联想不占用组词候选、预编辑或选词键。
     previous_word: String,
+    penultimate_word: String,
     previous_at: Option<Instant>,
     predictions: Vec<LastSelection>,
     confirmed_bytes: usize,
@@ -381,6 +382,7 @@ impl Session {
             caret_pos: 0,
             confirmed: Vec::new(),
             previous_word: String::new(),
+            penultimate_word: String::new(),
             previous_at: None,
             predictions: Vec::new(),
             confirmed_bytes: 0,
@@ -1386,6 +1388,8 @@ impl Session {
             .filter(|s| !s.syls.is_empty() && !s.canonical_text.is_empty())
             .map(|s| (s.syls.clone(), s.canonical_text.clone()))
             .collect();
+        self.expire_context();
+        self.penultimate_word.clear();
         let previous = std::mem::take(&mut self.previous_word);
         self.previous_at = None;
         if segs.is_empty() {
@@ -1399,6 +1403,11 @@ impl Session {
         if continuous {
             let (syls, word) = segs.last().unwrap();
             if syls.len() <= 8 {
+                self.penultimate_word.clone_from(if segs.len() > 1 {
+                    &segs[segs.len() - 2].1
+                } else {
+                    &previous
+                });
                 self.previous_word.clone_from(word);
                 self.previous_at = Some(Instant::now());
             }
@@ -1434,6 +1443,7 @@ impl Session {
     /// 宿主切换焦点时丢弃前词，保留正在编辑的拼音和输入方案。
     pub fn reset_context(&mut self) {
         self.previous_word.clear();
+        self.penultimate_word.clear();
         self.previous_at = None;
         self.predictions.clear();
     }
@@ -1456,11 +1466,29 @@ impl Session {
         let Some(db) = self.userdb.as_ref().and_then(|db| db.read().ok()) else {
             return Vec::new();
         };
-        self.predictions = db.predictions(&self.previous_word);
-        self.predictions
-            .iter()
-            .map(|p| self.display_word(&p.word))
-            .collect()
+        // 先保留个人高频和近期搭配。两词上下文细化通用词典排序，
+        // 例如“天气”常接“预报”，而“今天 / 天气”优先接“不错”。
+        let personal = db.predictions(&self.previous_word);
+        let contextual = if self.penultimate_word.is_empty() {
+            Vec::new()
+        } else {
+            self.aux.followers(&format!("{}/{}", self.penultimate_word, self.previous_word))
+        };
+        let general = self.aux.followers(&self.previous_word);
+        let mut display = Vec::with_capacity(10);
+        self.predictions.clear();
+        for choice in personal.into_iter().chain(contextual).chain(general) {
+            if db.get_entry(&choice.syls, &choice.word).is_some_and(|e| e.deleted) {
+                continue;
+            }
+            let word = self.display_word(&choice.word);
+            if !display.contains(&word) {
+                display.push(word);
+                self.predictions.push(choice);
+                if display.len() == 10 { break; }
+            }
+        }
+        display
     }
 
     fn display_word(&self, word: &str) -> String {
@@ -1473,15 +1501,16 @@ impl Session {
 
     /// 只响应显式点选。没有键入编码，不改写同码首选。
     pub fn select_next_word(&mut self, idx: usize) -> bool {
+        self.expire_context();
         let Some(choice) = self.predictions.get(idx) else {
             return false;
         };
         let Some(mut db) = self.userdb.as_ref().and_then(|db| db.write().ok()) else {
             return false;
         };
-        if !db
+        if db
             .get_entry(&choice.syls, &choice.word)
-            .is_some_and(|e| !e.deleted)
+            .is_some_and(|e| e.deleted)
         {
             return false;
         }
@@ -1494,6 +1523,7 @@ impl Session {
         }
         self.pending_commit
             .push_str(&self.display_word(&choice.word));
+        self.penultimate_word.clone_from(&self.previous_word);
         self.previous_word.clone_from(&choice.word);
         self.previous_at = Some(Instant::now());
         self.predictions.clear();

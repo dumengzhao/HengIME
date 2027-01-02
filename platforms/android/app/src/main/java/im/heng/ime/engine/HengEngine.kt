@@ -239,9 +239,15 @@ object HengEngine {
         return HengNative.nativeClipboardPush(text)
     }
 
-    fun clipboardList(limit: Int = 30): List<CloudClipboardItem> {
-        if (!initialized) return emptyList()
-        return HengJsonParser.parseClipboardList(HengNative.nativeClipboardList(limit))
+    fun watchClipboard(enabled: Boolean) {
+        if (initialized) HengNative.nativeWatchClipboard(enabled)
+    }
+
+    fun takeClipboardChange(): Boolean = initialized && HengNative.nativeTakeClipboardChange()
+
+    fun clipboardList(limit: Int = 30): List<CloudClipboardItem>? {
+        if (!initialized) return null
+        return HengJsonParser.parseClipboardList(HengNative.nativeClipboardList(limit) ?: return null)
     }
 
     fun clipboardPin(id: Long, pinned: Boolean): Boolean {
@@ -257,6 +263,14 @@ object HengEngine {
     fun clipboardClear(): Boolean {
         if (!initialized) return false
         return HengNative.nativeClipboardClear()
+    }
+
+    fun hapticLevel(context: Context): Int =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt("haptic_level", 3).coerceIn(1, 5)
+
+    fun setHapticLevel(context: Context, level: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt("haptic_level", level.coerceIn(1, 5)).apply()
     }
 
     fun isHapticEnabled(context: Context): Boolean =

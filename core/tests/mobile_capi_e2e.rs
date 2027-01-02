@@ -263,6 +263,30 @@ fn mobile_prebuilt_hdict_and_v18_capi_end_to_end() {
         heng_free_string(text);
         committed
     };
+    let followers = || {
+        let mut ptr = ptr::null_mut();
+        assert_eq!(heng_get_candidates(sid, 60, &mut ptr), HENG_TRUE);
+        let state: serde_json::Value =
+            unsafe { serde_json::from_slice(CStr::from_ptr(ptr).to_bytes()).unwrap() };
+        heng_free_string(ptr);
+        assert_eq!(state["input"], "");
+        assert_eq!(state["preedit"], "");
+        state["candidates"].as_array().unwrap().clone()
+    };
+    // 全新词库无需学习即可联想。连续点选用两个前词，不能把“天气预报”排给“今天天气”。
+    heng_core::capi::heng_clear(sid);
+    assert_eq!(choose_first("tianqi"), "天气");
+    assert_eq!(followers()[0], "预报");
+    heng_core::capi::heng_clear(sid);
+    assert_eq!(choose_first("jintian"), "今天");
+    let first = followers();
+    assert_eq!(first.len(), 10);
+    assert_eq!(first[0], "天气");
+    assert_eq!(choose_first(""), "天气");
+    assert_eq!(followers()[0], "不错");
+    assert_eq!(choose_first(""), "不错");
+    heng_core::capi::heng_clear(sid);
+    assert!(followers().is_empty());
     for _ in 0..2 {
         heng_core::capi::heng_clear(sid);
         assert_eq!(choose_first("nihao"), "你好");

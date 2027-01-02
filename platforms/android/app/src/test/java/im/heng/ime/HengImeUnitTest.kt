@@ -123,10 +123,18 @@ class HengImeUnitTest {
         assertEquals("分词", t9Comp[0][0].label)
         assertEquals(KeyAction.T9_SPLIT, t9Comp[0][0].action)
 
-        // Screenshot 4: 7 Emoji icon categories
-        assertEquals(7, KeyboardLayout.emojiCategories.size)
-        assertEquals("常用", KeyboardLayout.emojiCategories[0].title)
-        assertTrue(KeyboardLayout.emojiCategories.all { it.items.size >= 40 })
+        fun groups(name: String) = java.io.File("../../../tools/mobile-keyboard/$name.tsv")
+            .useLines { KeyboardLayout.parseGroups(it) }
+        val emoji = groups("emoji")
+        assertEquals("常用", emoji.first().title)
+        assertEquals(3944, emoji.drop(1).flatMap { it.items }.distinct().size)
+        assertTrue(emoji.any { "👨‍👩‍👧‍👦" in it.items })
+        assertTrue(emoji.any { "🇨🇳" in it.items })
+        assertTrue(emoji.any { "👍🏽" in it.items })
+        val symbols = groups("symbols")
+        assertTrue(symbols.size >= 25)
+        assertTrue(symbols.flatMap { it.items }.distinct().size > 4000)
+        assertTrue(symbols.any { "……" in it.items })
 
         // Screenshot 5: Toolbar customization defaults
         assertEquals(4, ToolbarTool.defaultIds.size)
@@ -134,7 +142,6 @@ class HengImeUnitTest {
         assertEquals(ToolbarTool.EMOJI, ToolbarTool.fromId("emoji"))
         assertTrue(ToolbarTool.entries.size >= 10)
 
-        assertTrue(KeyboardLayout.symbolCategories.size >= 5)
         assertEquals(0x61, Keysym.fromChar('a'))
         assertEquals(0xff08, Keysym.BACKSPACE)
     }

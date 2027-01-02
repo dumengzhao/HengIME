@@ -492,7 +492,7 @@ impl UserDb {
         }
     }
 
-    /// 只展示重复使用过且未被删除的后词。相同频次按最近使用顺序排列。
+    /// 高频搭配优先，其次是最近 128 次提交内的新搭配。
     pub(crate) fn predictions(&self, prev: &str) -> Vec<LastSelection> {
         let Some(words) = self.local_pairs.get(prev) else {
             return Vec::new();
@@ -501,17 +501,23 @@ impl UserDb {
             .iter()
             .filter_map(|(word, pair)| {
                 let score = pair.stats.effective_count(self.tick);
-                if score < 1.5 || self.get_entry(&pair.reading, word)?.deleted {
+                if (score < 1.5 && self.tick.saturating_sub(pair.stats.tick) > 128)
+                    || self.get_entry(&pair.reading, word)?.deleted
+                {
                     return None;
                 }
-                Some((score, word, &pair.reading))
+                Some((score >= 1.5, score, pair.stats.tick, word, &pair.reading))
             })
             .collect();
-        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+        ranked.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| if a.0 { b.1.total_cmp(&a.1) } else { b.2.cmp(&a.2) })
+                .then(a.3.cmp(b.3))
+        });
         ranked
             .into_iter()
-            .take(3)
-            .map(|(_, word, syls)| LastSelection {
+            .take(10)
+            .map(|(_, _, _, word, syls)| LastSelection {
                 word: word.clone(),
                 syls: syls.clone(),
             })

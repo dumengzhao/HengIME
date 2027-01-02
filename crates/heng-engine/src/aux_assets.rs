@@ -144,6 +144,7 @@ pub struct AuxAssets {
     pub custom_phrases: FxHashMap<String, Vec<(String, u32)>>,
     pub pinned_cands: FxHashMap<String, Vec<String>>,
     pub symbols_v: FxHashMap<String, Vec<String>>,
+    next_words: Option<memmap2::Mmap>,
     radical_path: Option<PathBuf>,
     radical_index: OnceLock<RadicalIndex>,
 }
@@ -158,6 +159,7 @@ impl AuxAssets {
             custom_phrases: FxHashMap::default(),
             pinned_cands,
             symbols_v: FxHashMap::default(),
+            next_words: None,
             radical_path: None,
             radical_index: OnceLock::new(),
         }
@@ -167,6 +169,10 @@ impl AuxAssets {
     pub fn load(shared_dir: Option<&Path>, user_dir: Option<&Path>) -> Self {
         let mut assets = Self::empty();
         if let Some(shared) = shared_dir {
+            // 安装包内的只读排序索引。升级时替换目录，不在原文件上修改。
+            assets.next_words = File::open(shared.join("next_words.tsv"))
+                .ok()
+                .and_then(|file| unsafe { memmap2::Mmap::map(&file).ok() });
             assets.english = EnglishDict::load_from_rime_shared(shared);
             assets.opencc = OpenCc::load_from_rime_shared(shared);
             assets.load_custom_phrase_file(&shared.join("custom_phrase.txt"));
@@ -188,6 +194,34 @@ impl AuxAssets {
             list.sort_by_key(|item| std::cmp::Reverse(item.1));
         }
         assets
+    }
+
+    /// 在按 UTF-8 排序的变长行上二分，只解析命中行。键为前词或“前前词/前词”。
+    pub(crate) fn followers(&self, key: &str) -> Vec<crate::userdb::LastSelection> {
+        let Some(map) = &self.next_words else { return Vec::new() };
+        let mut rows = &map[..];
+        while !rows.is_empty() {
+            let mid = rows.len() / 2;
+            let start = rows[..mid].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let end = rows[mid..].iter().position(|&b| b == b'\n').map_or(rows.len(), |i| mid + i);
+            let row = &rows[start..end];
+            let head = row.split(|&b| b == b'\t').next().unwrap_or_default();
+            match head.cmp(key.as_bytes()) {
+                std::cmp::Ordering::Less => rows = rows.get(end + 1..).unwrap_or_default(),
+                std::cmp::Ordering::Greater => rows = &rows[..start],
+                std::cmp::Ordering::Equal => {
+                    return std::str::from_utf8(row).unwrap_or_default().split('\t').skip(1)
+                        .filter_map(|field| {
+                            let (word, code) = field.split_once(' ')?;
+                            let syls = code.split_whitespace().map(crate::syllable::lookup_syllable)
+                                .collect::<Option<Vec<_>>>()?;
+                            if word.is_empty() || syls.len() != word.chars().count() { return None; }
+                            Some(crate::userdb::LastSelection { word: word.into(), syls })
+                        }).take(10).collect();
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// 供单元测试向内存部件拆字表注入词条。

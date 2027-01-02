@@ -6,6 +6,7 @@
  */
 #include <jni.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -503,4 +504,25 @@ Java_im_heng_ime_engine_HengNative_nativeClipboardClear(JNIEnv *env, jclass claz
     (void)env;
     (void)clazz;
     return heng_clipboard_clear() ? JNI_TRUE : JNI_FALSE;
+}
+
+/* Only signal a list change. Never retain clipboard text or a Java service reference
+ * on the native long-poll thread. */
+static atomic_int clip_changed;
+
+static void notify_cloud_clip(void *ctx, const char *text, const char *device, const char *platform) {
+    (void)ctx; (void)text; (void)device; (void)platform;
+    atomic_store(&clip_changed, 1);
+}
+
+JNIEXPORT void JNICALL
+Java_im_heng_ime_engine_HengNative_nativeWatchClipboard(JNIEnv *env, jclass clazz, jboolean enabled) {
+    (void)env; (void)clazz;
+    heng_set_clipboard_handler(enabled ? notify_cloud_clip : NULL, NULL);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_im_heng_ime_engine_HengNative_nativeTakeClipboardChange(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return atomic_exchange(&clip_changed, 0) ? JNI_TRUE : JNI_FALSE;
 }

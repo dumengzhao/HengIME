@@ -376,7 +376,7 @@ object PersonalInfoStore {
     private fun legacyFile(context: Context): File =
         File(File(context.applicationContext.filesDir, "personal_info"), "items.json")
 
-    private fun storageFile(context: Context): File {
+    internal fun storageFile(context: Context): File {
         val dir = File(File(context.applicationContext.filesDir, "rime-user"), ".heng")
         if (!dir.exists()) dir.mkdirs()
         return File(dir, "personal.json")
@@ -406,7 +406,7 @@ object PersonalInfoStore {
                 }
             }
             val mtime = if (f.isFile) f.lastModified() else -1L
-            if (!loaded || mtime != loadedMtime) {
+            if (forceCheck || !loaded || mtime != loadedMtime) {
                 cached = if (f.isFile) {
                     runCatching { PersonalBook.fromJson(f.readText()) }.getOrDefault(PersonalBook())
                 } else {

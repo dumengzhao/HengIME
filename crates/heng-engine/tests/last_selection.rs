@@ -253,9 +253,13 @@ fn next_word_is_local_persistent_and_never_claims_an_idle_key() {
     {
         let db = open();
         let mut s = session(db.clone());
-        for _ in 0..2 {
+        for round in 0..2 {
             commit_word(&mut s, "zhongguo", "中国");
-            assert!(s.next_words().is_empty());
+            if round == 0 {
+                assert!(s.next_words().is_empty());
+            } else {
+                assert_eq!(s.next_words(), ["医师"]);
+            }
             commit_word(&mut s, "yishi", "医师");
             s.clear();
         }
@@ -349,4 +353,17 @@ fn exact_custom_phrases_precede_recent_pinyin_and_never_train_it() {
     assert!(s.next_words().is_empty());
     s.set_aux(Arc::new(AuxAssets::empty()));
     head(&mut s, "yishi", "医师");
+}
+
+#[test]
+fn repeated_pairs_outrank_newer_single_use_pairs() {
+    let mut s = session(Arc::new(RwLock::new(UserDb::new_memory())));
+    for (code, word) in [("nihao", "你好"), ("nihao", "你好"), ("yishi", "医师"), ("hao", "好")] {
+        s.clear();
+        commit_word(&mut s, "zhongguo", "中国");
+        commit_word(&mut s, code, word);
+    }
+    s.clear();
+    commit_word(&mut s, "zhongguo", "中国");
+    assert_eq!(s.next_words(), ["你好", "好", "医师"]);
 }

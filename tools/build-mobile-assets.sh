@@ -38,8 +38,12 @@ done
 cp -R "$SRC_DIR/en_dicts/." "$OUT_DIR/en_dicts/"
 cp -R "$SRC_DIR/opencc/." "$OUT_DIR/opencc/"
 
+python3 "$ROOT_DIR/tools/build-mobile-predictions.py" "$SRC_DIR" "$OUT_DIR/next_words.tsv"
+
+cp "$ROOT_DIR"/tools/mobile-keyboard/{emoji.tsv,symbols.tsv,UNICODE-LICENSE.txt} "$OUT_DIR/"
+
 # Write asset version stamp so Android/iOS can detect asset upgrades cheaply
-shasum -a 256 "$OUT_DIR/build/rime_ice.hdict" | awk '{print $1}' > "$OUT_DIR/asset_version.txt"
+cat "$OUT_DIR/build/rime_ice.hdict" "$OUT_DIR/next_words.tsv" "$OUT_DIR/emoji.tsv" "$OUT_DIR/symbols.tsv" | shasum -a 256 | awk '{print $1}' > "$OUT_DIR/asset_version.txt"
 
 echo "[mobile-assets] ready at $OUT_DIR"
 du -sh "$OUT_DIR" "$OUT_DIR/build/rime_ice.hdict"

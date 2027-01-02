@@ -47,6 +47,8 @@ object HengNative {
     @JvmStatic external fun nativeClipboardSetConfig(enabled: Boolean, passphrase: String?): Boolean
     @JvmStatic external fun nativeClipboardConfig(): String?
     @JvmStatic external fun nativeClipboardPush(text: String): Boolean
+    @JvmStatic external fun nativeWatchClipboard(enabled: Boolean)
+    @JvmStatic external fun nativeTakeClipboardChange(): Boolean
     @JvmStatic external fun nativeClipboardList(limit: Int): String?
     @JvmStatic external fun nativeClipboardPin(id: Long, pinned: Boolean): Boolean
     @JvmStatic external fun nativeClipboardDelete(id: Long): Boolean

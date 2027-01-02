@@ -512,9 +512,11 @@ impl Shared {
     /// 清令牌、停自动同步，`server_url`/`username` 保留供重新登录回显；状态写
     /// `revoked`，设置页据此提示「已被服务端断开，请重新登录」。与 `logout()`
     /// 的差别只在状态文案：一个是用户自己点的，一个是被服务端踢的。
-    fn drop_login(&self, reason: &str) {
+    fn drop_login(&self, request_token: &str, reason: &str) {
         {
             let mut cfg = self.config.lock_unpoisoned();
+            // 旧请求可能在切换账号或重新登录之后才返回。
+            if cfg.token != request_token { return; }
             cfg.token.clear();
             cfg.enabled = false;
         }
@@ -524,10 +526,10 @@ impl Shared {
 
     /// 一轮同步失败的统一出口：登录态没了就清令牌（状态 `revoked`），其余按
     /// 普通失败记账。两者都返回 `Failed`，区别只在本地怎么收场。
-    fn note_failure(&self, e: SyncError) -> SyncOutcome {
+    fn note_failure(&self, request_token: &str, e: SyncError) -> SyncOutcome {
         match e {
             SyncError::AuthLost(msg) => {
-                self.drop_login(&msg);
+                self.drop_login(request_token, &msg);
                 SyncOutcome::Failed(msg)
             }
             SyncError::Other(msg) => {
@@ -762,7 +764,7 @@ fn check_login_once() {
     let base = cfg.server_url.trim_end_matches('/').to_string();
     let auth = format!("Bearer {}", cfg.token);
     if let Err(SyncError::AuthLost(msg)) = register_device(&http_agent(), &base, &auth, &id) {
-        shared.drop_login(&msg);
+        shared.drop_login(&cfg.token, &msg);
     }
 }
 
@@ -852,13 +854,13 @@ fn session_pull() {
         // 会话启动这条轻量路径也可能撞上「已被断开」：同样清登录态，
         // 否则用户要等到下一轮定时同步才会看到提示
         if let SyncError::AuthLost(msg) = e {
-            shared.drop_login(&msg);
+            shared.drop_login(&cfg.token, &msg);
         }
         return;
     }
     // 顺带同步自定义短语与个人信息（不碰会话门闩，不新增定时器）
     if let Err(SyncError::AuthLost(msg)) = sync_aux_data(&agent, &base, &auth, &cfg, shared) {
-        shared.drop_login(&msg);
+        shared.drop_login(&cfg.token, &msg);
         return;
     }
     shared.last_aux_sync_at.store(now_unix(), Ordering::Relaxed);
@@ -1003,12 +1005,12 @@ fn run_sync(shared: &Shared, force: bool) -> SyncOutcome {
         let last_aux = shared.last_aux_sync_at.load(Ordering::Relaxed);
         if force || now - last_aux >= MIN_TRIGGER_INTERVAL_SECS {
             if let Err(e) = register_device(&agent, &base, &auth, &id) {
-                return shared.note_failure(e);
+                return shared.note_failure(&cfg.token, e);
             }
             if let Err(SyncError::AuthLost(msg)) =
                 sync_aux_data(&agent, &base, &auth, &cfg, shared)
             {
-                return shared.note_failure(SyncError::AuthLost(msg));
+                return shared.note_failure(&cfg.token, SyncError::AuthLost(msg));
             }
             shared.last_aux_sync_at.store(now, Ordering::Relaxed);
         }
@@ -1019,12 +1021,12 @@ fn run_sync(shared: &Shared, force: bool) -> SyncOutcome {
 
     // 1. 注册/更新本机设备
     if let Err(e) = register_device(&agent, &base, &auth, &id) {
-        return shared.note_failure(e);
+        return shared.note_failure(&cfg.token, e);
     }
 
     // 1.5 沿用同一同步定时器同步自定义短语与个人信息（不新增后台定时器）
     if let Err(SyncError::AuthLost(msg)) = sync_aux_data(&agent, &base, &auth, &cfg, shared) {
-        return shared.note_failure(SyncError::AuthLost(msg));
+        return shared.note_failure(&cfg.token, SyncError::AuthLost(msg));
     }
     shared.last_aux_sync_at.store(now_unix(), Ordering::Relaxed);
 
@@ -1032,7 +1034,7 @@ fn run_sync(shared: &Shared, force: bool) -> SyncOutcome {
     //    不持门闩：只写 sync/<其他设备>/，librime 只在第 3 步读它们。
     let downloaded = match pull_snapshots(&agent, &base, &auth, &id, shared) {
         Ok(n) => n,
-        Err(e) => return shared.note_failure(e),
+        Err(e) => return shared.note_failure(&cfg.token, e),
     };
 
     // 3. 导出 + 合并 + 重导本机快照 —— 整轮唯一持门闩的一段
@@ -1060,7 +1062,7 @@ fn run_sync(shared: &Shared, force: bool) -> SyncOutcome {
     //    `running` 串行，没有别的写者）
     let uploaded = match push_snapshots(&agent, &base, &auth, &id, shared) {
         Ok(n) => n,
-        Err(e) => return shared.note_failure(e),
+        Err(e) => return shared.note_failure(&cfg.token, e),
     };
 
     // 5. 收尾
@@ -2247,7 +2249,7 @@ pub fn clipboard_push(text: &str) -> Result<bool, String> {
         .map_err(|e| {
             let se = classify_http(e, "剪贴板推送失败");
             if let SyncError::AuthLost(ref msg) = se {
-                shared.drop_login(msg);
+                shared.drop_login(&cfg.token, msg);
             }
             se.message()
         })?
@@ -2289,7 +2291,7 @@ pub fn clipboard_list(limit: usize) -> Result<Vec<ClipboardEntry>, String> {
         .map_err(|e| {
             let se = classify_http(e, "剪贴板拉取失败");
             if let SyncError::AuthLost(ref msg) = se {
-                shared.drop_login(msg);
+                shared.drop_login(&cfg.token, msg);
             }
             se.message()
         })?
@@ -2352,7 +2354,7 @@ pub fn clipboard_pin(id: i64, pinned: bool) -> Result<(), String> {
         .map_err(|e| {
             let se = classify_http(e, "剪贴板置顶操作失败");
             if let SyncError::AuthLost(ref msg) = se {
-                shared.drop_login(msg);
+                shared.drop_login(&cfg.token, msg);
             }
             se.message()
         })?;
@@ -2374,7 +2376,7 @@ pub fn clipboard_delete(id: i64) -> Result<(), String> {
         .map_err(|e| {
             let se = classify_http(e, "剪贴板删除失败");
             if let SyncError::AuthLost(ref msg) = se {
-                shared.drop_login(msg);
+                shared.drop_login(&cfg.token, msg);
             }
             se.message()
         })?;
@@ -2396,7 +2398,7 @@ pub fn clipboard_clear() -> Result<usize, String> {
         .map_err(|e| {
             let se = classify_http(e, "剪贴板清空失败");
             if let SyncError::AuthLost(ref msg) = se {
-                shared.drop_login(msg);
+                shared.drop_login(&cfg.token, msg);
             }
             se.message()
         })?
@@ -2463,7 +2465,7 @@ fn clip_poller_loop(shared: &'static Shared) {
                 }
                 Err(e) => {
                     if let SyncError::AuthLost(msg) = classify_http(e, "剪贴板初始化失败") {
-                        shared.drop_login(&msg);
+                        shared.drop_login(&cfg.token, &msg);
                         continue;
                     }
                     let g = shared.clip_ctl.lock_unpoisoned();
@@ -2522,7 +2524,7 @@ fn clip_poller_loop(shared: &'static Shared) {
             }
             Err(e) => {
                 if let SyncError::AuthLost(msg) = classify_http(e, "剪贴板长轮询失败") {
-                    shared.drop_login(&msg);
+                    shared.drop_login(&cfg.token, &msg);
                     continue;
                 }
                 let g = shared.clip_ctl.lock_unpoisoned();
@@ -2552,11 +2554,7 @@ impl SyncError {
     }
 }
 
-/// 把 ureq 的失败分类。判定**靠响应体里的 `code`**，不靠文案：服务端只在
-/// 需要客户端分支处理时才填这个字段（目前只有 `device_revoked`）。
-///
-/// 401 一律算登录态丢失：服务端在「令牌不在库里」和「口令被改过」两种情况下
-/// 都回 401，两者对客户端的处置相同。
+/// 仅信任明确的令牌失效或设备撤销响应，网关也可能返回 401。
 fn classify_http(e: ureq::Error, what: &str) -> SyncError {
     match e {
         ureq::Error::Status(code, resp) => {
@@ -2575,7 +2573,7 @@ fn classify_http(e: ureq::Error, what: &str) -> SyncError {
 
 /// 状态码 + `code` 标签 → 处置方式（纯函数，便于单测覆盖三种分支）。
 fn classify_status(code: u16, tag: &str, text: &str, what: &str) -> SyncError {
-    if code == 401 {
+    if code == 401 && (tag == "invalid_token" || (tag.is_empty() && text == "令牌无效或已过期")) {
         SyncError::AuthLost(format!("登录已失效（{text}），请重新登录"))
     } else if code == 403 && tag == "device_revoked" {
         SyncError::AuthLost(text.to_string())
@@ -2589,7 +2587,7 @@ mod tests {
     use super::*;
 
     /// 服务端撤登录态的两种码都要落到「清令牌」这一路；其余按普通失败退避。
-    /// 判定靠 `code` 不靠文案 —— 改文案不该影响客户端行为。
+    /// 兼容旧版服务端无 code 的令牌过期响应。
     #[test]
     fn classify_status_splits_auth_lost_from_retryable() {
         assert!(matches!(
@@ -2606,6 +2604,10 @@ mod tests {
             classify_status(403, "not_root", "该账号不是系统管理员", "设备注册失败"),
             SyncError::Other(_)
         ));
+        assert!(matches!(classify_status(401, "invalid_token", "expired", "同步"), SyncError::AuthLost(_)));
+        for code in [401, 408, 429, 502, 503, 504] {
+            assert!(matches!(classify_status(code, "", "gateway", "同步"), SyncError::Other(_)));
+        }
         // 5xx / 404 一律重试
         assert!(matches!(classify_status(500, "", "内部错误", "上传"), SyncError::Other(_)));
         assert!(matches!(classify_status(404, "", "设备未注册", "上传"), SyncError::Other(_)));
@@ -2724,6 +2726,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("heng-sync-trig-{}-{}", now_unix(), std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Shared::new(dir)
+    }
+
+    #[test]
+    fn offline_and_stale_auth_responses_keep_login() {
+        let shared = trigger_shared();
+        {
+            let mut config = shared.config.lock_unpoisoned();
+            config.token = "new".into();
+            config.enabled = true;
+        }
+        shared.note_failure("new", SyncError::Other("offline".into()));
+        shared.note_failure("old", SyncError::AuthLost("expired".into()));
+        let cfg = shared.config.lock_unpoisoned();
+        assert_eq!(cfg.token, "new");
+        assert!(cfg.enabled);
     }
 
     /// 字数触发闸：累计不过阈值不触发；过阈值且间隔闸已开 → 触发；

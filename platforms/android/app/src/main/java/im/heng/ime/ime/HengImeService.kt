@@ -56,8 +56,40 @@ class HengImeService : InputMethodService(), KeyboardListener {
     private var cloudClips: List<CloudClipboardItem> = emptyList()
     @Volatile
     private var lastPushedClipText: String? = null
-    @Volatile
-    private var lastCloudPullMs: Long = 0L
+    private var pullPending = false
+    @Volatile private var polling = false
+    private var nextRefresh = 0L
+    private val pollClipboard = object : Runnable {
+        override fun run() {
+            if (!polling) return
+            // 只检查本地变更标记。请求进行中保留标记，避免漏掉后到的内容。
+            if (!pullPending && (HengEngine.takeClipboardChange() || SystemClock.uptimeMillis() >= nextRefresh)) {
+                refreshCloudClipboardAsync()
+            }
+            mainHandler.postDelayed(this, 500L)
+        }
+    }
+
+    private fun startPolling() {
+        if (polling) return
+        polling = true
+        nextRefresh = 0L
+        HengEngine.watchClipboard(true)
+        pollClipboard.run()
+    }
+
+    private fun stopPolling() {
+        if (!polling) return
+        polling = false
+        HengEngine.watchClipboard(false)
+        mainHandler.removeCallbacks(pollClipboard)
+    }
+
+    override fun onWindowHidden() {
+        stopPolling()
+        super.onWindowHidden()
+    }
+
     private var dismissedRemoteClipId: Long = -1L
     private var clipboardManager: ClipboardManager? = null
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -118,10 +150,11 @@ class HengImeService : InputMethodService(), KeyboardListener {
         }
         syncToolbarUi()
         rootView?.setMode(if (isT9Schema && !asciiMode) KeyboardMode.T9 else KeyboardMode.ALPHA)
-        refreshCloudClipboardAsync(force = false)
+        startPolling()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        stopPolling()
         super.onFinishInputView(finishingInput)
         if (sessionId != 0L) {
             HengEngine.clear(sessionId)
@@ -134,6 +167,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
 
     override fun onWindowShown() {
         super.onWindowShown()
+        startPolling()
         if (sessionId != 0L) {
             val prevSchema = schemaId
             refreshEngineFlags()
@@ -162,6 +196,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
     override fun onDestroy() {
         HengEngine.removeSchemaChangeListener(schemaChangeListener)
         runCatching { clipboardManager?.removePrimaryClipChangedListener(clipListener) }
+        stopPolling()
         clipExecutor.shutdownNow()
         if (sessionId != 0L) {
             HengEngine.endSession(sessionId)
@@ -411,7 +446,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onRefreshCloudClipboard() {
-        refreshCloudClipboardAsync(force = true)
+        refreshCloudClipboardAsync()
     }
 
     override fun onTogglePinCloudClip(cloudId: Long, pinned: Boolean) {
@@ -513,26 +548,32 @@ class HengImeService : InputMethodService(), KeyboardListener {
         }
     }
 
-    private fun refreshCloudClipboardAsync(force: Boolean) {
-        val nowMs = SystemClock.uptimeMillis()
-        if (!force && nowMs - lastCloudPullMs < 2500L) return
-        lastCloudPullMs = nowMs
+    private fun refreshCloudClipboardAsync() {
+        if (pullPending || clipExecutor.isShutdown) return
+        pullPending = true
+        nextRefresh = SystemClock.uptimeMillis() + 15_000L
         clipExecutor.execute {
-            refreshCloudClipboardSync()
+            try {
+                if (polling) refreshCloudClipboardSync()
+            } finally {
+                mainHandler.post { pullPending = false }
+            }
         }
     }
 
     private fun refreshCloudClipboardSync() {
         val cfg = HengEngine.clipboardConfig()
         if (!cfg.enabled || !cfg.hasPassphrase || !cfg.syncReady) {
+            val changed = cloudClips.isNotEmpty()
             cloudClips = emptyList()
             mainHandler.post {
                 rootView?.setPendingPasteSuggestion(null)
-                rootView?.refreshClipboardPanelIfOpen()
+                if (changed) rootView?.refreshClipboardPanelIfOpen()
             }
             return
         }
-        val items = HengEngine.clipboardList(30)
+        val items = HengEngine.clipboardList(30) ?: return
+        val changed = items != cloudClips
         cloudClips = items
         val nowSec = System.currentTimeMillis() / 1000L
         val freshestRemote = items
@@ -541,7 +582,6 @@ class HengImeService : InputMethodService(), KeyboardListener {
 
         val suggestion = if (
             freshestRemote != null &&
-            freshestRemote.id != dismissedRemoteClipId &&
             (nowSec - freshestRemote.createdAt) in -60L..180L
         ) {
             DisplayClipboardItem(
@@ -559,8 +599,9 @@ class HengImeService : InputMethodService(), KeyboardListener {
         }
 
         mainHandler.post {
-            rootView?.setPendingPasteSuggestion(suggestion)
-            rootView?.refreshClipboardPanelIfOpen()
+            if (!polling) return@post
+            rootView?.setPendingPasteSuggestion(suggestion?.takeUnless { it.cloudId == dismissedRemoteClipId })
+            if (changed) rootView?.refreshClipboardPanelIfOpen()
         }
     }
 

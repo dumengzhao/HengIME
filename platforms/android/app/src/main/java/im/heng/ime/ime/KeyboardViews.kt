@@ -26,6 +26,8 @@ import android.widget.LinearLayout
 import android.widget.OverScroller
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.viewpager.widget.PagerAdapter
+import androidx.viewpager.widget.ViewPager
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -88,7 +90,7 @@ interface KeyboardListener {
  * - Screenshot 1: Exact 9-key T9 layout (4-row left punct/pinyin card, clean white 3×3 tiles,
  *   4 equal-height right action keys [⌫ / 重输 / ☺ / 换行], bottom [符号 / 123 / 空格 / 中英 / 换行])
  * - Screenshots 2 & 3: 2-page 4×2 rounded-square feature menu with ⌃ + 云同步 pill + settings slider
- * - Screenshot 4: Full Emoji panel with dense 5×8 grid + bottom bar (green ← pill, 7 category icons, ⌫)
+ * - Paged emoji and symbol grids with a scrollable category strip.
  * - Screenshot 5: WYSIWYG 定制工具栏 editor (green ✓ + pinned circles with `-` badges + white sheet)
  * - In-keyboard Keyboard Picker, Quick Phrases, Clipboard, Categorized Symbols, and 3×4 Numpad
  */
@@ -582,9 +584,10 @@ class HengKeyboardRootView(
         // Fresh remote clipboard arrival -> sleek one-tap paste capsule in the top toolbar
         val pasteSuggestion = pendingPasteSuggestion
         if (pasteSuggestion != null && pasteSuggestion.decryptOk && pasteSuggestion.text.isNotEmpty()) {
-            val singleLine = pasteSuggestion.text.replace('\n', ' ').trim()
+            val singleLine = pasteSuggestion.text.replace('\n', ' ').replace('\r', ' ').trim()
             val pill = LinearLayout(context).apply {
                 orientation = HORIZONTAL
+                isBaselineAligned = false
                 gravity = Gravity.CENTER_VERTICAL
                 background = GradientDrawable().apply {
                     setColor(col(R.color.kb_cand_hl_bg))
@@ -595,7 +598,9 @@ class HengKeyboardRootView(
             }
             val labelTv = TextView(context).apply {
                 text = "粘贴自 ${pasteSuggestion.sourceLabel}：$singleLine"
-                maxLines = 1
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                includeFontPadding = false
+                isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
                 applyImeTextStyle(13.5f, HengFonts.Weight.MEDIUM)
                 setTextColor(col(R.color.kb_cand_hl_text))
@@ -606,6 +611,8 @@ class HengKeyboardRootView(
             }
             val closeBtn = TextView(context).apply {
                 text = "×"
+                contentDescription = "关闭粘贴提示"
+                includeFontPadding = false
                 gravity = Gravity.CENTER
                 applyImeTextStyle(16f, HengFonts.Weight.BOLD)
                 setTextColor(col(R.color.kb_icon_tint))
@@ -615,7 +622,7 @@ class HengKeyboardRootView(
                 }
             }
             pill.addView(labelTv, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-            pill.addView(closeBtn, LayoutParams(dp(28), dp(28)))
+            pill.addView(closeBtn, LayoutParams(dp(32), LayoutParams.MATCH_PARENT))
             toolbarRow.addView(
                 pill,
                 LayoutParams(0, dp(36), 1f).apply {
@@ -1790,166 +1797,149 @@ class HengKeyboardRootView(
     }
 
     // =========================================================================
-    // Screenshot 4: Emoji Panel (Header + 5×8 Grid + Green ← Pill + 7 Icons + ⌫)
-    // =========================================================================
+    // Keep only the current and adjacent grids mounted, including for skin-tone variants.
+    private fun groups(name: String) = context.assets.open("rime-shared/$name.tsv")
+        .bufferedReader().useLines(KeyboardLayout::parseGroups)
 
-    private fun renderEmojiPanel() {
+    private val emojis by lazy { groups("emoji") }
+    private val symbols by lazy { groups("symbols") }
+    private fun renderEmojiPanel() = renderCharacterPanel(true)
+    private fun renderSymbolsPanel() = renderCharacterPanel(false)
+
+    private fun renderCharacterPanel(emoji: Boolean) {
         panelOverlay.removeAllViews()
+        val cats = if (emoji) emojis.toMutableList() else symbols.toMutableList()
+        val recent = if (emoji) listener.onRequestRecentEmojis() else emptyList()
+        if (recent.isNotEmpty()) {
+            cats[0] = cats.first().copy(items = (recent + cats.first().items).distinct().take(40))
+        }
+        val cols = if (emoji) 8 else 6
+        val rows = 5
+        val size = rows * cols
+        val starts = cats.runningFold(0) { n, cat -> n + (cat.items.size + size - 1) / size }
+        fun category(page: Int) = starts.indexOfLast { it <= page }.coerceAtMost(cats.lastIndex)
         val root = LinearLayout(context).apply {
             orientation = VERTICAL
             setBackgroundColor(col(R.color.kb_bg))
         }
-
-        val cats = KeyboardLayout.emojiCategories
-        val safeCat = emojiCategoryIndex.coerceIn(0, cats.lastIndex)
-        emojiCategoryIndex = safeCat
-        val cat = cats[safeCat]
-
-        val recent = if (safeCat == 0) listener.onRequestRecentEmojis() else emptyList()
-        val displayEmojis = if (safeCat == 0 && recent.isNotEmpty()) {
-            (recent + cat.items.filterNot { it in recent }).take(40)
-        } else {
-            cat.items
+        val title = TextView(context).apply {
+            applyImeTextStyle(13f, HengFonts.Weight.MEDIUM)
+            setTextColor(col(R.color.kb_icon_tint))
         }
-
-        // Top subtle header (Screenshot 4: left "常用", right subtle action)
+        val clear = TextView(context).apply {
+            text = "清空最近"
+            gravity = Gravity.CENTER
+            applyImeTextStyle(13f)
+            setTextColor(col(R.color.kb_icon_tint))
+            setOnClickListener {
+                performKeyHaptic()
+                listener.onClearRecentEmojis()
+                renderEmojiPanel()
+            }
+        }
         val header = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+            setPadding(dp(14), 0, dp(12), 0)
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(6), dp(16), dp(2))
+            addView(title, LayoutParams(0, -2, 1f))
+            addView(clear, LayoutParams(-2, -1))
         }
-        header.addView(
-            TextView(context).apply {
-                text = cat.title
-                applyImeTextStyle(13.5f)
-                setTextColor(col(R.color.brand_text_secondary))
-            },
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
-        )
-        if (safeCat == 0 && recent.isNotEmpty()) {
-            header.addView(
-                TextView(context).apply {
-                    text = "清空最近"
-                    applyImeTextStyle(12.5f)
-                    setTextColor(col(R.color.brand_text_secondary))
-                    setPadding(dp(8), dp(2), dp(4), dp(2))
-                    setOnClickListener {
-                        performKeyHaptic()
-                        listener.onClearRecentEmojis()
-                        renderEmojiPanel()
-                    }
-                },
-                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
-            )
-        }
-        root.addView(header, LayoutParams(LayoutParams.MATCH_PARENT, dp(32)))
-
-        // Dense 8-column scrollable emoji grid (5 visible rows, matching Screenshot 4 density)
-        val scroll = ScrollView(context).apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = OVER_SCROLL_NEVER
-        }
-        val grid = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(dp(8), dp(2), dp(8), dp(4))
-        }
-        val cols = 8
-        var i = 0
-        while (i < displayEmojis.size) {
-            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-            for (c in 0 until cols) {
-                val idx = i + c
-                if (idx < displayEmojis.size) {
-                    val em = displayEmojis[idx]
-                    val tv = TextView(context).apply {
-                        text = em
-                        gravity = Gravity.CENTER
-                        applyImeTextStyle(25f)
-                        setOnClickListener {
-                            performKeyHaptic()
-                            listener.onRecordRecentEmoji(em)
-                            listener.onDirectCommit(em)
+        root.addView(header, LayoutParams(-1, dp(28)))
+        val pager = ViewPager(context).apply { overScrollMode = OVER_SCROLL_NEVER }
+        pager.adapter = object : PagerAdapter() {
+            override fun getCount() = starts.last()
+            override fun isViewFromObject(view: View, obj: Any) = view === obj
+            override fun destroyItem(container: ViewGroup, position: Int, obj: Any) {
+                container.removeView(obj as View)
+            }
+            override fun instantiateItem(container: ViewGroup, position: Int): Any {
+                val group = category(position)
+                val offset = (position - starts[group]) * size
+                val grid = LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    setPadding(dp(6), 0, dp(6), dp(3))
+                }
+                repeat(rows) { r ->
+                    val row = LinearLayout(context).apply { isBaselineAligned = false }
+                    repeat(cols) { c ->
+                        val item = cats[group].items.getOrNull(offset + r * cols + c)
+                        val key = if (item == null) View(context) else TextView(context).apply {
+                            text = item
+                            gravity = Gravity.CENTER
+                            includeFontPadding = false
+                            maxLines = 1
+                            applyImeTextStyle(if (emoji) 25f else if (item.length > 3) 12f else 18f)
+                            setTextColor(col(R.color.kb_key_text))
+                            if (!emoji) background = makeKeyDrawable(false, false, false)
+                            setOnClickListener {
+                                performKeyHaptic()
+                                if (emoji) listener.onRecordRecentEmoji(item)
+                                listener.onDirectCommit(item)
+                            }
                         }
+                        row.addView(key, LayoutParams(0, -1, 1f).apply {
+                            if (!emoji) setMargins(dp(2), dp(2), dp(2), dp(2))
+                        })
                     }
-                    row.addView(tv, LayoutParams(0, dp(45), 1f))
-                } else {
-                    row.addView(View(context), LayoutParams(0, dp(45), 1f))
+                    grid.addView(row, LayoutParams(-1, 0, 1f))
+                }
+                container.addView(grid)
+                return grid
+            }
+        }
+        root.addView(pager, LayoutParams(-1, 0, 1f))
+        val strip = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+        val tabs = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        strip.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            val width = right - left
+            if (width > 0 && width != oldRight - oldLeft) {
+                val slot = width / maxOf(1, width / dp(50))
+                for (i in cats.indices) {
+                    val tab = tabs.getChildAt(i)
+                    tab.layoutParams = tab.layoutParams.apply { this.width = slot - dp(4) }
                 }
             }
-            grid.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            i += cols
         }
-        scroll.addView(grid, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        root.addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-
-        // Bottom bar (Screenshot 4 exact layout): Green ← pill | 7 category icons | ⌫
-        val bottomBar = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(4), dp(10), dp(8))
-        }
-        bottomBar.addView(
-            makeGreenBackPill {
-                performKeyHaptic()
-                setMode(mainKeyboardMode())
-            },
-            LayoutParams(dp(54), dp(36))
-        )
-
-        val tabsRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        cats.forEachIndexed { idx, ec ->
-            val selected = idx == safeCat
-            val tabBox = FrameLayout(context).apply {
-                background = if (selected) {
-                    GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(col(R.color.kb_key_func_bg))
-                        alpha = 150
-                    }
-                } else {
-                    null
-                }
+        strip.addView(tabs, FrameLayout.LayoutParams(-2, -1))
+        cats.forEachIndexed { i, cat ->
+            val tab = TextView(context).apply {
+                text = cat.title
+                gravity = Gravity.CENTER
+                applyImeTextStyle(14f, HengFonts.Weight.MEDIUM)
                 setOnClickListener {
                     performKeyHaptic()
-                    emojiCategoryIndex = idx
-                    renderEmojiPanel()
+                    pager.setCurrentItem(starts[i], false)
                 }
             }
-            val iv = ImageView(context).apply {
-                setImageDrawable(
-                    WeIconDrawable(
-                        ec.icon,
-                        if (selected) col(R.color.kb_key_text) else col(R.color.kb_icon_tint),
-                        1.85f,
-                        density
-                    )
-                )
-            }
-            tabBox.addView(iv, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
-            val slot = FrameLayout(context)
-            slot.addView(tabBox, FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER))
-            tabsRow.addView(slot, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            tabs.addView(tab, LayoutParams(dp(54), dp(32)).apply { marginStart = dp(4) })
         }
-        bottomBar.addView(
-            tabsRow,
-            LayoutParams(0, dp(38), 1f).apply {
-                marginStart = dp(4)
-                marginEnd = dp(4)
+        fun update(page: Int) {
+            val group = category(page)
+            if (emoji) emojiCategoryIndex = group else symbolCategoryIndex = group
+            title.text = "${cats[group].title}   ${page - starts[group] + 1} / ${starts[group+1] - starts[group]}"
+            clear.visibility = if (group == 0 && recent.isNotEmpty()) VISIBLE else GONE
+            for (i in cats.indices) {
+                val tab = tabs.getChildAt(i) as TextView
+                tab.isSelected = i == group
+                tab.setTextColor(col(if (tab.isSelected) R.color.kb_cand_hl_text else R.color.kb_icon_tint))
+                tab.background = if (tab.isSelected) GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    setColor(col(R.color.kb_cand_hl_bg))
+                } else null
             }
-        )
-
-        // Right outlined backspace button with long-press repeat
-        val bsView = buildPanelBackspaceIcon()
-        bottomBar.addView(bsView, LayoutParams(dp(38), dp(36)))
-
-        root.addView(bottomBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(48)))
-        panelOverlay.addView(
-            root,
-            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        )
+            val selected = tabs.getChildAt(group)
+            strip.post {
+                val slot = selected.width + dp(4)
+                strip.smoothScrollTo((group - strip.width / slot / 2) * slot, 0)
+            }
+        }
+        pager.addOnPageChangeListener(object : ViewPager.SimpleOnPageChangeListener() {
+            override fun onPageSelected(position: Int) = update(position)
+        })
+        root.addView(buildSimpleBottomBar({ setMode(mainKeyboardMode()) }, true, strip), LayoutParams(-1, dp(48)))
+        panelOverlay.addView(root, FrameLayout.LayoutParams(-1, -1))
+        val initial = starts[if (emoji) emojiCategoryIndex else symbolCategoryIndex]
+        pager.setCurrentItem(initial, false)
+        update(initial)
     }
 
     // =========================================================================
@@ -2255,122 +2245,6 @@ class HengKeyboardRootView(
     }
 
     // =========================================================================
-    // Categorized Symbols Panel
-    // =========================================================================
-
-    private fun renderSymbolsPanel() {
-        panelOverlay.removeAllViews()
-        val root = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setBackgroundColor(col(R.color.kb_bg))
-        }
-
-        val cats = KeyboardLayout.symbolCategories
-        val safeCat = symbolCategoryIndex.coerceIn(0, cats.lastIndex)
-        symbolCategoryIndex = safeCat
-
-        // Category tab bar
-        val tabBar = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(4))
-        }
-        cats.forEachIndexed { idx, cat ->
-            val selected = idx == safeCat
-            val tab = TextView(context).apply {
-                text = cat.title
-                gravity = Gravity.CENTER
-                applyImeTextStyle(
-                    14f,
-                    if (selected) HengFonts.Weight.MEDIUM else HengFonts.Weight.REGULAR
-                )
-                setTextColor(if (selected) col(R.color.kb_cand_hl_text) else col(R.color.kb_icon_tint))
-                background = GradientDrawable().apply {
-                    setColor(if (selected) col(R.color.kb_cand_hl_bg) else col(R.color.kb_circle_bg))
-                    cornerRadius = dp(16).toFloat()
-                }
-                setOnClickListener {
-                    performKeyHaptic()
-                    symbolCategoryIndex = idx
-                    renderSymbolsPanel()
-                }
-            }
-            tabBar.addView(
-                tab,
-                LayoutParams(0, dp(34), 1f).apply {
-                    if (idx > 0) marginStart = dp(6)
-                }
-            )
-        }
-        root.addView(tabBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(48)))
-
-        // 5-col grid of crisp white symbol keys
-        val scroll = ScrollView(context).apply { isVerticalScrollBarEnabled = false }
-        val grid = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-        }
-        val items = cats[safeCat].items
-        val cols = 5
-        var i = 0
-        while (i < items.size) {
-            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-            for (c in 0 until cols) {
-                val idx = i + c
-                if (idx < items.size) {
-                    val sym = items[idx]
-                    val tv = TextView(context).apply {
-                        text = sym
-                        gravity = Gravity.CENTER
-                        applyImeTextStyle(18.5f)
-                        setTextColor(col(R.color.kb_key_text))
-                        background = makeKeyDrawable(isFunction = false, isAccent = false, pressed = false)
-                        setOnClickListener {
-                            performKeyHaptic()
-                            listener.onDirectCommit(sym)
-                        }
-                    }
-                    row.addView(
-                        tv,
-                        LayoutParams(0, dp(42), 1f).apply {
-                            if (c > 0) marginStart = dp(5)
-                        }
-                    )
-                } else {
-                    row.addView(
-                        View(context),
-                        LayoutParams(0, dp(42), 1f).apply {
-                            if (c > 0) marginStart = dp(5)
-                        }
-                    )
-                }
-            }
-            grid.addView(
-                row,
-                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(5)
-                }
-            )
-            i += cols
-        }
-        scroll.addView(grid, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        root.addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-
-        root.addView(
-            buildSimpleBottomBar(
-                onBack = { setMode(mainKeyboardMode()) },
-                showBackspace = true
-            ),
-            LayoutParams(LayoutParams.MATCH_PARENT, dp(48))
-        )
-
-        panelOverlay.addView(
-            root,
-            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        )
-    }
-
-    // =========================================================================
     // Clipboard & Quick Phrases Panels
     // =========================================================================
 
@@ -2644,7 +2518,7 @@ class HengKeyboardRootView(
         return bar
     }
 
-    private fun buildSimpleBottomBar(onBack: () -> Unit, showBackspace: Boolean): View {
+    private fun buildSimpleBottomBar(onBack: () -> Unit, showBackspace: Boolean, center: View? = null): View {
         val bar = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2654,7 +2528,7 @@ class HengKeyboardRootView(
             performKeyHaptic()
             onBack()
         }, LayoutParams(dp(54), dp(36)))
-        bar.addView(View(context), LayoutParams(0, 1, 1f))
+        bar.addView(center ?: View(context), LayoutParams(0, dp(36), 1f))
         if (showBackspace) {
             bar.addView(buildPanelBackspaceIcon(), LayoutParams(dp(42), dp(36)))
         }
@@ -3229,7 +3103,7 @@ class HengKeyboardRootView(
 
     private fun performKeyHaptic() {
         if (!hapticEnabled) return
-        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        KeyFeedback.play(this, HengEngine.hapticLevel(context))
     }
 
     private fun performCursorTickHaptic() {
