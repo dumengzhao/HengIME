@@ -5,7 +5,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -13,6 +16,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
@@ -23,6 +27,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -62,6 +67,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusSelectBadge: TextView
     private lateinit var schemaValueView: TextView
     private lateinit var engineInfoView: TextView
+    private lateinit var englishPrioritySwitch: SwitchCompat
+    private lateinit var emojiCandidatesSwitch: SwitchCompat
+    private lateinit var typoCorrectionSwitch: SwitchCompat
+    private lateinit var traditionalSwitch: SwitchCompat
+    private var engineUiUpdating = false
     private lateinit var deviceIdView: TextView
     private lateinit var syncStatusView: TextView
     private lateinit var accountSummary: TextView
@@ -80,6 +90,12 @@ class MainActivity : AppCompatActivity() {
     private val fuzzySwitches = LinkedHashMap<String, SwitchCompat>()
     private var fuzzyUpdatingUi = false
 
+    private lateinit var hapticSwitch: SwitchCompat
+    private lateinit var hapticLevelsGroup: RadioGroup
+    private val hapticLevelButtons = ArrayList<RadioButton>()
+    private lateinit var hapticTestButton: Button
+    private var hapticUpdatingUi = false
+
     private lateinit var personalSwitch: SwitchCompat
     private lateinit var personalDescView: TextView
     private lateinit var personalFilterRow: LinearLayout
@@ -96,7 +112,8 @@ class MainActivity : AppCompatActivity() {
 
     private enum class Page { HOME, PERSONAL, PHRASES, CLOUD, FUZZY, HAPTICS, UPDATES }
     private var page = Page.HOME
-    private val pages = mutableMapOf<Page, ScrollView>()
+    private val pages = mutableMapOf<Page, View>()
+    private val pageScrolls = mutableMapOf<Page, ScrollView>()
     private var observer: android.os.FileObserver? = null
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private val reloadList = Runnable {
@@ -104,6 +121,30 @@ class MainActivity : AppCompatActivity() {
             Page.PERSONAL -> refreshPersonalSection()
             Page.PHRASES -> refreshPhraseSection()
             else -> Unit
+        }
+    }
+    private val refreshSettingsRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            refreshEngineSettingsUi()
+        }
+    }
+    private val delayedSyncRefresh = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            if (::syncStatusView.isInitialized) refreshSyncViews()
+            reloadList.run()
+        }
+    }
+    private val settingsChangeListener: (String) -> Unit = { key ->
+        handler.removeCallbacks(refreshSettingsRunnable)
+        handler.post(refreshSettingsRunnable)
+        if (key == HengEngine.EVENT_SYNC) {
+            handler.post {
+                if (!isFinishing && !isDestroyed && ::syncStatusView.isInitialized) {
+                    refreshSyncViews()
+                }
+            }
+            handler.removeCallbacks(delayedSyncRefresh)
+            handler.postDelayed(delayedSyncRefresh, 1500L)
         }
     }
     private val back = object : androidx.activity.OnBackPressedCallback(false) {
@@ -115,10 +156,14 @@ class MainActivity : AppCompatActivity() {
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0)
             it.clearFocus()
         }
-        if (next == Page.HAPTICS) hapticSwitch.isChecked = HengEngine.isHapticEnabled(this)
+        val changed = page != next
         page = next
         back.isEnabled = next != Page.HOME
         pages.forEach { (key, view) -> view.visibility = if (key == next) View.VISIBLE else View.GONE }
+        if (changed && next != Page.HOME) {
+            pageScrolls[next]?.scrollTo(0, 0)
+        }
+        refreshEngineSettingsUi()
         watchList()
         if (next == Page.CLOUD) refreshSyncViews()
     }
@@ -176,10 +221,12 @@ class MainActivity : AppCompatActivity() {
 
         val content = buildContentView(engineOk)
         setContentView(content)
+        HengEngine.addSettingsChangeListener(settingsChangeListener)
         onBackPressedDispatcher.addCallback(this, back)
         showPage(Page.entries.firstOrNull { it.name == savedInstanceState?.getString("settingsPage") } ?: Page.HOME)
         ViewCompat.requestApplyInsets(content)
         refreshStatusBadges()
+        refreshEngineSettingsUi()
         refreshSyncViews()
         if (updatePrefs.getBoolean("auto", false) &&
             System.currentTimeMillis() - updatePrefs.getLong("checked", 0L) >= 86_400_000L) checkUpdates()
@@ -212,14 +259,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        hapticSwitch.isChecked = HengEngine.isHapticEnabled(this)
         refreshStatusBadges()
-        refreshSchemaLabel()
+        refreshEngineSettingsUi()
         watchList()
         if (::syncStatusView.isInitialized) refreshSyncViews()
     }
 
     override fun onDestroy() {
+        HengEngine.removeSettingsChangeListener(settingsChangeListener)
+        handler.removeCallbacks(refreshSettingsRunnable)
+        handler.removeCallbacks(delayedSyncRefresh)
+        stopWatching()
         if (previewSession != 0L) {
             HengEngine.endSession(previewSession)
             previewSession = 0L
@@ -356,47 +406,70 @@ class MainActivity : AppCompatActivity() {
         schemaRow.addView(schemaValueView)
         settingsCard.addView(schemaRow)
 
-        settingsCard.addView(makeSwitchRow(
+        val (engRow, engSw) = makeTrackedSwitchRow(
             "英文词优先",
             "中英混输时优先匹配高频英文词",
             HengEngine.getFeature(HengFeatures.ENGLISH_PRIORITY)
         ) { checked ->
-            HengEngine.setFeature(HengFeatures.ENGLISH_PRIORITY, checked)
-        })
+            if (!engineUiUpdating) {
+                HengEngine.setFeature(HengFeatures.ENGLISH_PRIORITY, checked)
+            }
+        }
+        englishPrioritySwitch = engSw
+        settingsCard.addView(engRow)
 
-        settingsCard.addView(makeSwitchRow(
+        val (emojiRow, emojiSw) = makeTrackedSwitchRow(
             "表情候选",
             "输入中文热词时自动附带对应 Emoji 候选",
             HengEngine.getFeature(HengFeatures.EMOJI_CANDIDATES)
         ) { checked ->
-            HengEngine.setFeature(HengFeatures.EMOJI_CANDIDATES, checked)
-        })
+            if (!engineUiUpdating) {
+                HengEngine.setFeature(HengFeatures.EMOJI_CANDIDATES, checked)
+            }
+        }
+        emojiCandidatesSwitch = emojiSw
+        settingsCard.addView(emojiRow)
 
-        settingsCard.addView(makeSwitchRow(
+        val (typoRow, typoSw) = makeTrackedSwitchRow(
             "快打拼写纠错",
             "自动纠正相邻按键顺序手误（如 wozneme → 我怎么）",
             HengEngine.getFeature(HengFeatures.TYPO_CORRECTION)
         ) { checked ->
-            HengEngine.setFeature(HengFeatures.TYPO_CORRECTION, checked)
-        })
+            if (!engineUiUpdating) {
+                HengEngine.setFeature(HengFeatures.TYPO_CORRECTION, checked)
+            }
+        }
+        typoCorrectionSwitch = typoSw
+        settingsCard.addView(typoRow)
 
-        settingsCard.addView(makeSwitchRow(
+        val (tradRow, tradSw) = makeTrackedSwitchRow(
             "默认繁体输出",
             "通过内置纯 Rust OpenCC 实时简繁转换",
-            previewSession != 0L && HengEngine.getOption(previewSession, HengOptions.TRADITIONALIZATION)
+            previewSession != 0L && HengEngine.syncAndGetOption(previewSession, HengOptions.TRADITIONALIZATION)
         ) { checked ->
-            if (previewSession != 0L) {
+            if (!engineUiUpdating && previewSession != 0L) {
                 HengEngine.setOption(previewSession, HengOptions.TRADITIONALIZATION, checked)
             }
-        })
+        }
+        traditionalSwitch = tradSw
+        settingsCard.addView(tradRow)
 
         root.addView(settingsCard, cardMarginParams())
 
         // Secondary settings pages
         pages[Page.HOME] = scroll
+        pageScrolls[Page.HOME] = scroll
         val more = makeCard("更多设置")
         root.addView(more, cardMarginParams())
-        fun addPage(id: Page, label: String, hint: String, body: View) {
+        var moreItemCount = 0
+        fun addPage(id: Page, label: String, hint: String, vararg bodies: View) {
+            if (moreItemCount > 0) {
+                more.addView(View(this).apply {
+                    setBackgroundColor(color(R.color.brand_divider))
+                    alpha = 0.5f
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
+            }
+            moreItemCount++
             val row = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(12), 0, dp(12))
@@ -410,47 +483,88 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 addView(TextView(this@MainActivity).apply {
                     text = label
-                    textSize = 16f
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f)
+                    typeface = HengFonts.regular()
                     setTextColor(color(R.color.brand_text_primary))
                 })
                 addView(makeStatusLine(hint))
             }
-            row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(labels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             row.addView(TextView(this).apply {
                 text = "›"
-                textSize = 24f
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22f)
+                typeface = HengFonts.regular()
                 setTextColor(color(R.color.brand_text_secondary))
+                setPadding(dp(8), 0, 0, 0)
             })
             more.addView(row)
+
             val detail = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(16), dp(12), dp(16), dp(24))
             }
-            val nav = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-            nav.addView(makeSecondaryButton("‹ 返回") { showPage(Page.HOME) })
-            nav.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-            if (id == Page.PERSONAL || id == Page.PHRASES) {
-                nav.addView(makeSecondaryButton("刷新") {
-                    reloadList.run()
-                    Toast.makeText(this, "已刷新本机列表", Toast.LENGTH_SHORT).show()
-                })
-                nav.addView(makeActionButton("立即同步") { performSyncNow() })
+            for (body in bodies) {
+                detail.addView(body, cardMarginParams())
             }
-            detail.addView(nav)
-            detail.addView(body, cardMarginParams())
-            val view = ScrollView(this).apply {
+            val subScroll = ScrollView(this).apply {
+                clipToPadding = false
+                addView(
+                    detail,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            val pageRoot = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(color(R.color.brand_surface))
                 visibility = View.GONE
-                addView(detail)
+                addView(
+                    makeSubpageTopBar(label),
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+                addView(
+                    subScroll,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
+                    )
+                )
             }
-            pages[id] = view
-            container.addView(view)
+            pages[id] = pageRoot
+            pageScrolls[id] = subScroll
+            container.addView(
+                pageRoot,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
         }
-        addPage(Page.PERSONAL, "个人信息补全", "手机号、邮箱、尾号匹配与隐私", buildPersonalCard())
-        addPage(Page.PHRASES, "自定义短语", "管理编码和常用语", buildPhraseCard())
+        addPage(
+            Page.PERSONAL,
+            "个人信息补全",
+            "手机号、邮箱、尾号匹配与隐私",
+            buildPersonalCard(),
+            buildPersonalPreviewCard(),
+            makeSyncFooterCard("保存在 rime-user/.heng/personal.json，密码框自动停用；沿用词库同步周期跨设备同步，设置剪贴板加密口令后自动端到端加密。")
+        )
+        addPage(
+            Page.PHRASES,
+            "自定义短语",
+            "管理编码和常用语",
+            buildPhraseCard(),
+            makeSyncFooterCard("保存在 custom_phrase.txt，修改后自动重新部署生效；沿用词库同步周期跨设备同步。")
+        )
         addPage(Page.HAPTICS, "按键震动", "震动开关、强度与试按", buildHapticCard())
         addPage(Page.FUZZY, "模糊音", "设置易混淆的声母和韵母", buildFuzzyCard())
 
-        val syncCard = makeCard("云同步（词库 & 剪贴板）")
+        val syncCard = makeCard("账号与词库同步")
         val devIdRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -498,13 +612,17 @@ class MainActivity : AppCompatActivity() {
         userInput = makeField("用户名", InputType.TYPE_CLASS_TEXT)
         passInput = makeField("密码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         accountSummary = makeStatusLine("").apply {
-            textSize = 16f
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            typeface = HengFonts.medium()
             setTextColor(color(R.color.brand_text_primary))
         }
         syncCard.addView(accountSummary)
         syncCard.addView(serverInput, fieldMarginParams())
         syncCard.addView(userInput, fieldMarginParams())
         syncCard.addView(passInput, fieldMarginParams())
+
+        syncStatusView = makeStatusLine("同步状态：未配置")
+        syncCard.addView(syncStatusView)
 
         val syncBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -518,22 +636,13 @@ class MainActivity : AppCompatActivity() {
             userInput.text.clear()
             refreshSyncViews()
         }
-        syncBtnRow.addView(changeAccount, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        syncBtnRow.addView(loginButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
-        syncBtnRow.addView(syncButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        syncBtnRow.addView(changeAccount, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        syncBtnRow.addView(loginButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        syncBtnRow.addView(syncButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
         syncCard.addView(syncBtnRow, buttonMarginParams())
 
-        syncStatusView = makeStatusLine("同步状态：未配置")
-        syncCard.addView(syncStatusView)
-
-        // Divider + Cross-Device E2EE Clipboard Sync section
-        syncCard.addView(View(this).apply {
-            setBackgroundColor(color(R.color.brand_divider))
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-            topMargin = dp(12)
-            bottomMargin = dp(10)
-        })
-
+        // Separate card for Cross-Device E2EE Clipboard Sync
+        val clipCard = makeCard("跨设备剪贴板同步")
         val clipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -541,9 +650,9 @@ class MainActivity : AppCompatActivity() {
         }
         val clipTitleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         clipTitleCol.addView(TextView(this).apply {
-            text = "跨设备剪贴板同步（端到端加密）"
+            text = "启用端到端加密剪贴板"
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
-            typeface = HengFonts.medium()
+            typeface = HengFonts.regular()
             setTextColor(color(R.color.brand_text_primary))
         })
         clipTitleCol.addView(TextView(this).apply {
@@ -561,25 +670,105 @@ class MainActivity : AppCompatActivity() {
         }
         clipRow.addView(clipTitleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         clipRow.addView(clipSwitch)
-        syncCard.addView(clipRow)
+        clipCard.addView(clipRow)
 
         clipPassInput = makeField(
             "本地加密口令（与 Mac / Web 控制台保持一致，绝不上传服务端）",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
-        syncCard.addView(clipPassInput, fieldMarginParams())
-
-        val btnSaveClip = makeActionButton("保存剪贴板加密设置") { saveClipboardConfig() }
-        syncCard.addView(btnSaveClip, buttonMarginParams())
+        clipCard.addView(clipPassInput, fieldMarginParams())
 
         clipStatusView = makeStatusLine("剪贴板同步：未开启")
-        syncCard.addView(clipStatusView)
+        clipCard.addView(clipStatusView)
 
-        addPage(Page.CLOUD, "账号与云同步", "服务端登录、词库和剪贴板同步", syncCard)
+        val btnSaveClip = makeActionButton("保存剪贴板加密设置") { saveClipboardConfig() }
+        clipCard.addView(btnSaveClip, buttonMarginParams())
+
+        addPage(Page.CLOUD, "账号与云同步", "服务端登录、词库和剪贴板同步", syncCard, clipCard)
         addPage(Page.UPDATES, "版本更新", "当前版本 ${installed.versionName} · GitHub", buildUpdates())
 
-        refreshSchemaLabel()
+        refreshEngineSettingsUi()
         return container
+    }
+
+    private fun makeSubpageTopBar(title: String): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(color(R.color.brand_surface))
+            val bar = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), 0, dp(16), 0)
+            }
+            val backBtn = object : View(this@MainActivity) {
+                private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = dpF(2.1f)
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                    color = color(R.color.brand_text_primary)
+                }
+                private val arrowPath = Path()
+                override fun onDraw(canvas: Canvas) {
+                    super.onDraw(canvas)
+                    val cx = width / 2f
+                    val cy = height / 2f
+                    val halfLen = dpF(7.5f)
+                    val head = dpF(6.5f)
+                    arrowPath.reset()
+                    arrowPath.moveTo(cx + halfLen, cy)
+                    arrowPath.lineTo(cx - halfLen, cy)
+                    arrowPath.moveTo(cx - halfLen + head, cy - head)
+                    arrowPath.lineTo(cx - halfLen, cy)
+                    arrowPath.lineTo(cx - halfLen + head, cy + head)
+                    canvas.drawPath(arrowPath, strokePaint)
+                }
+            }.apply {
+                contentDescription = "返回"
+                isClickable = true
+                isFocusable = true
+                val ripple = TypedValue()
+                theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true)
+                setBackgroundResource(ripple.resourceId)
+                setOnClickListener { showPage(Page.HOME) }
+            }
+            bar.addView(backBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
+            bar.addView(TextView(this@MainActivity).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f)
+                typeface = HengFonts.bold()
+                setTextColor(color(R.color.brand_text_primary))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+            })
+            addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)))
+            addView(View(this@MainActivity).apply {
+                setBackgroundColor(color(R.color.brand_divider))
+                alpha = 0.6f
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
+        }
+
+    private fun makeSyncFooterCard(description: String): LinearLayout {
+        val card = makeCard("数据与同步")
+        card.addView(makeStatusLine(description))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        row.addView(
+            makeSecondaryButton("刷新列表") {
+                reloadList.run()
+                Toast.makeText(this, "已刷新本机列表", Toast.LENGTH_SHORT).show()
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        row.addView(
+            makeActionButton("立即同步") { performSyncNow() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        card.addView(row, buttonMarginParams())
+        return card
     }
 
     private val updateWorker = Executors.newSingleThreadExecutor()
@@ -594,7 +783,7 @@ class MainActivity : AppCompatActivity() {
     private val official get() = packageName == "im.heng.ime.release"
 
     private fun buildUpdates(): View {
-        val card = makeCard("版本更新")
+        val card = makeCard(null)
         card.addView(makeStatusLine("当前版本  ${installed.versionName} · ${if (official) "正式版" else "调试版"} · arm64"))
         card.addView(makeSwitchRow("自动检查更新", "打开设置时每天最多检查一次，只访问 GitHub。",
             updatePrefs.getBoolean("auto", false)) { enabled ->
@@ -709,73 +898,74 @@ class MainActivity : AppCompatActivity() {
 
 
 
-    private lateinit var hapticSwitch: SwitchCompat
     private fun buildHapticCard(): View {
-        val card = makeCard("按键震动")
-        val levels = RadioGroup(this)
-        val test = makeActionButton("试按一下") {
+        val card = makeCard(null)
+        hapticLevelButtons.clear()
+        val initialEnabled = HengEngine.isHapticEnabled(this)
+        val initialLevel = HengEngine.hapticLevel(this)
+        hapticTestButton = makeActionButton("试按一下") {
             KeyFeedback.play(window.decorView, HengEngine.hapticLevel(this))
         }
-        hapticSwitch = SwitchCompat(this).apply {
-            text = "启用按键震动"
-            setPadding(0, dp(12), 0, dp(12))
-            setTextColor(color(R.color.brand_text_primary))
-            isChecked = HengEngine.isHapticEnabled(this@MainActivity)
-            setOnCheckedChangeListener { _, enabled ->
+        val (hapticRow, sw) = makeTrackedSwitchRow(
+            "启用按键震动",
+            "开启后按键提供触觉反馈，关闭后保留当前档位",
+            initialEnabled
+        ) { enabled ->
+            if (!hapticUpdatingUi) {
                 HengEngine.setHapticEnabled(this@MainActivity, enabled)
-                test.isEnabled = enabled
-                test.alpha = if (enabled) 1f else 0.45f
             }
+            hapticTestButton.isEnabled = enabled
+            hapticTestButton.alpha = if (enabled) 1f else 0.45f
         }
-        card.addView(hapticSwitch)
-        card.addView(makeStatusLine("震动强度 · 关闭后保留当前档位"))
+        hapticSwitch = sw
+        card.addView(hapticRow)
+
+        card.addView(View(this).apply {
+            setBackgroundColor(color(R.color.brand_divider))
+            alpha = 0.5f
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+            topMargin = dp(6)
+            bottomMargin = dp(8)
+        })
+
+        card.addView(TextView(this).apply {
+            text = "震动强度"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            typeface = HengFonts.medium()
+            setTextColor(color(R.color.brand_text_secondary))
+            setPadding(0, 0, 0, dp(4))
+        })
+        hapticLevelsGroup = RadioGroup(this)
         KeyFeedback.levels.forEachIndexed { i, label ->
-            levels.addView(RadioButton(this).apply {
+            val rb = RadioButton(this).apply {
                 id = View.generateViewId()
                 text = "${i + 1} 档    $label"
-                minHeight = dp(48)
+                minHeight = dp(46)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f)
+                typeface = HengFonts.regular()
                 setTextColor(color(R.color.brand_text_primary))
-                isChecked = HengEngine.hapticLevel(context) == i + 1
                 setOnClickListener {
                     HengEngine.setHapticLevel(context, i + 1)
                     if (hapticSwitch.isChecked) KeyFeedback.play(this, i + 1)
                 }
-            })
+            }
+            hapticLevelButtons.add(rb)
+            hapticLevelsGroup.addView(rb)
         }
-        card.addView(levels)
-        test.isEnabled = hapticSwitch.isChecked
-        test.alpha = if (test.isEnabled) 1f else 0.45f
-        card.addView(test, buttonMarginParams())
+        hapticLevelButtons.getOrNull(initialLevel - 1)?.let { hapticLevelsGroup.check(it.id) }
+        card.addView(hapticLevelsGroup)
+
+        hapticTestButton.isEnabled = initialEnabled
+        hapticTestButton.alpha = if (initialEnabled) 1f else 0.45f
+        card.addView(hapticTestButton, buttonMarginParams())
         card.addView(makeStatusLine("实际效果取决于系统触感设置和手机马达。"))
         return card
     }
 
     private fun buildFuzzyCard(): LinearLayout {
-        val card = makeCard("模糊音设置（即时生效）")
+        val card = makeCard(null)
         fuzzySwitches.clear()
-
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(2), 0, dp(8))
-        }
-        val applyAll: (String, (HengFeatures.FuzzySpec) -> Boolean) -> Unit = { label, pred ->
-            fuzzyUpdatingUi = true
-            for (spec in HengFeatures.FUZZY_SPECS) {
-                val on = pred(spec)
-                HengEngine.setFeature(spec.key, on)
-                fuzzySwitches[spec.key]?.isChecked = on
-            }
-            fuzzyUpdatingUi = false
-            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
-        }
-        quickRow.addView(makeMiniChip("全开") { applyAll("已开启全部模糊音") { true } })
-        quickRow.addView(makeMiniChip("恢复默认") { applyAll("已恢复默认模糊音") { it.defaultOn } }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(8)
-        })
-        quickRow.addView(makeMiniChip("全关") { applyAll("已关闭全部模糊音") { false } }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(8)
-        })
-        card.addView(quickRow)
+        card.addView(makeStatusLine("开启易混淆的声母或韵母组合，修改后即时生效"))
 
         val specs = HengFeatures.FUZZY_SPECS
         for (i in specs.indices step 2) {
@@ -824,13 +1014,41 @@ class MainActivity : AppCompatActivity() {
             }
             card.addView(pairRow)
         }
+
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val applyAll: (String, (HengFeatures.FuzzySpec) -> Boolean) -> Unit = { label, pred ->
+            fuzzyUpdatingUi = true
+            for (spec in HengFeatures.FUZZY_SPECS) {
+                val on = pred(spec)
+                HengEngine.setFeature(spec.key, on)
+                fuzzySwitches[spec.key]?.isChecked = on
+            }
+            fuzzyUpdatingUi = false
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+        }
+        quickRow.addView(
+            makeSecondaryButton("全部开启") { applyAll("已开启全部模糊音") { true } },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        quickRow.addView(
+            makeSecondaryButton("恢复默认") { applyAll("已恢复默认模糊音") { it.defaultOn } },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        quickRow.addView(
+            makeSecondaryButton("全部关闭") { applyAll("已关闭全部模糊音") { false } },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        card.addView(quickRow)
         return card
     }
 
     // ---------- 个人信息补全（跨设备同步，复用词库同步定时任务） ----------
 
     private fun buildPersonalCard(): LinearLayout {
-        val card = makeCard("个人信息补全")
+        val card = makeCard(null)
 
         val headRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -865,29 +1083,37 @@ class MainActivity : AppCompatActivity() {
         headRow.addView(personalSwitch)
         card.addView(headRow)
 
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(2), 0, dp(8))
+        val filterScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
         }
-        btnRow.addView(makeActionButton("+ 添加信息") { showPersonalEditorDialog(null) },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        btnRow.addView(makeSecondaryButton("批量添加") { showPersonalBatchDialog() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        btnRow.addView(makeSecondaryButton("匹配与隐私") { showPersonalOptionsDialog() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        card.addView(btnRow)
-
         personalFilterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(2), 0, dp(6))
+            setPadding(0, dp(4), 0, dp(8))
         }
-        card.addView(personalFilterRow)
+        filterScroll.addView(personalFilterRow)
+        card.addView(filterScroll)
 
         personalListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         card.addView(personalListContainer)
 
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        btnRow.addView(makeActionButton("+ 添加信息") { showPersonalEditorDialog(null) },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        btnRow.addView(makeSecondaryButton("批量添加") { showPersonalBatchDialog() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        btnRow.addView(makeSecondaryButton("匹配与隐私") { showPersonalOptionsDialog() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(btnRow)
+        return card
+    }
+
+    private fun buildPersonalPreviewCard(): LinearLayout {
+        val card = makeCard("实时匹配预览")
         personalPreviewInput = makeField("试一试：输入前缀或数字尾号预览匹配结果", InputType.TYPE_CLASS_TEXT)
         personalPreviewInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -903,8 +1129,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, 0)
         }
         card.addView(personalPreviewList)
-
-        card.addView(makeStatusLine("说明：保存在 rime-user/.heng/personal.json，密码框自动停用；沿用词库同步周期跨设备同步，设置剪贴板加密口令后自动端到端加密。"))
         return card
     }
 
@@ -946,7 +1170,7 @@ class MainActivity : AppCompatActivity() {
         val visible = active.filter { personalFilter == null || it.kind == personalFilter }
         if (visible.isEmpty()) {
             personalListContainer.addView(makeStatusLine(
-                personalFilter?.let { "还没有保存${it.title}" } ?: "还没有保存个人信息，点上方「+ 添加信息」开始"
+                personalFilter?.let { "还没有保存${it.title}" } ?: "还没有保存个人信息，点下方「+ 添加信息」开始"
             ))
         } else {
             for (entry in visible) {
@@ -1214,31 +1438,24 @@ class MainActivity : AppCompatActivity() {
     // ---------- 自定义短语（编码 -> 短语，custom_phrase.txt） ----------
 
     private fun buildPhraseCard(): LinearLayout {
-        val card = makeCard("自定义短语（编码 → 短语）")
+        val card = makeCard(null)
         phraseSummaryView = makeStatusLine("已配置 0 条 · 输入快捷编码直接出词")
         card.addView(phraseSummaryView)
 
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(6))
-        }
         phraseSearchInput = makeField("搜索编码或内容…", InputType.TYPE_CLASS_TEXT)
         phraseSearchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) { renderPhraseList() }
         })
-        topBar.addView(phraseSearchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dp(8)
-        })
-        topBar.addView(makeActionButton("+ 添加") { showPhraseEditorDialog(null) })
-        card.addView(topBar)
+        card.addView(phraseSearchInput, fieldMarginParams().apply { bottomMargin = dp(8) })
 
         phraseListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         card.addView(phraseListContainer)
+
+        card.addView(makeActionButton("+ 添加自定义短语") { showPhraseEditorDialog(null) }, buttonMarginParams())
         return card
     }
 
@@ -1395,6 +1612,13 @@ class MainActivity : AppCompatActivity() {
         Button(this).apply {
             text = label
             isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(42)
+            minimumHeight = dp(42)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
             typeface = HengFonts.medium()
             setTextColor(color(R.color.brand_text_primary))
@@ -1491,6 +1715,13 @@ class MainActivity : AppCompatActivity() {
         }
         changeAccount.visibility = if (loggedIn) View.VISIBLE else View.GONE
         changeAccount.text = if (switchingAccount) "取消切换" else "切换账号"
+        (loginButton.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            val targetMargin = if (loggedIn) dp(8) else 0
+            if (lp.marginStart != targetMargin) {
+                lp.marginStart = targetMargin
+                loginButton.requestLayout()
+            }
+        }
         syncButton.visibility = if (showForm) View.GONE else View.VISIBLE
         if (cfg.serverUrl.isNotEmpty() && serverInput.text.isEmpty()) {
             serverInput.setText(cfg.serverUrl)
@@ -1580,7 +1811,47 @@ class MainActivity : AppCompatActivity() {
         refreshClipboardViews()
     }
 
+    private fun refreshEngineSettingsUi() {
+        refreshSchemaLabel()
+        if (::englishPrioritySwitch.isInitialized) {
+            engineUiUpdating = true
+            englishPrioritySwitch.isChecked = HengEngine.getFeature(HengFeatures.ENGLISH_PRIORITY)
+            emojiCandidatesSwitch.isChecked = HengEngine.getFeature(HengFeatures.EMOJI_CANDIDATES)
+            typoCorrectionSwitch.isChecked = HengEngine.getFeature(HengFeatures.TYPO_CORRECTION)
+            if (previewSession != 0L) {
+                traditionalSwitch.isChecked =
+                    HengEngine.syncAndGetOption(previewSession, HengOptions.TRADITIONALIZATION)
+            }
+            engineUiUpdating = false
+        }
+        if (fuzzySwitches.isNotEmpty()) {
+            fuzzyUpdatingUi = true
+            for ((key, sw) in fuzzySwitches) {
+                sw.isChecked = HengEngine.getFeature(key)
+            }
+            fuzzyUpdatingUi = false
+        }
+        refreshHapticUi()
+    }
+
+    private fun refreshHapticUi() {
+        if (!::hapticSwitch.isInitialized) return
+        val enabled = HengEngine.isHapticEnabled(this)
+        val level = HengEngine.hapticLevel(this)
+        hapticUpdatingUi = true
+        hapticSwitch.isChecked = enabled
+        hapticTestButton.isEnabled = enabled
+        hapticTestButton.alpha = if (enabled) 1f else 0.45f
+        hapticLevelButtons.getOrNull(level - 1)?.let { btn ->
+            if (hapticLevelsGroup.checkedRadioButtonId != btn.id) {
+                hapticLevelsGroup.check(btn.id)
+            }
+        }
+        hapticUpdatingUi = false
+    }
+
     private fun refreshSchemaLabel() {
+        if (!::schemaValueView.isInitialized) return
         val name = if (previewSession != 0L) {
             HengEngine.getStatus(previewSession).schemaName
         } else {
@@ -1599,7 +1870,7 @@ class MainActivity : AppCompatActivity() {
         statusSelectBadge.text = if (selected) "✓ 步骤 2：衡输入法已设为当前键盘" else "○ 步骤 2：点击下方按钮切换为衡输入法"
     }
 
-    private fun makeCard(title: String): LinearLayout =
+    private fun makeCard(title: String?): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
@@ -1608,21 +1879,23 @@ class MainActivity : AppCompatActivity() {
                 cornerRadius = dp(14).toFloat()
                 setColor(color(R.color.brand_card))
             }
-            addView(TextView(this@MainActivity).apply {
-                text = title
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
-                typeface = HengFonts.bold()
-                setTextColor(color(R.color.brand_text_primary))
-                setPadding(0, 0, 0, dp(6))
-            })
+            if (!title.isNullOrEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = title
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+                    typeface = HengFonts.bold()
+                    setTextColor(color(R.color.brand_text_primary))
+                    setPadding(0, 0, 0, dp(6))
+                })
+            }
         }
 
-    private fun makeSwitchRow(
+    private fun makeTrackedSwitchRow(
         title: String,
         subtitle: String,
         initial: Boolean,
         onToggle: (Boolean) -> Unit
-    ): View {
+    ): Pair<View, SwitchCompat> {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1647,14 +1920,28 @@ class MainActivity : AppCompatActivity() {
         }
         row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(sw)
-        return row
+        return row to sw
     }
+
+    private fun makeSwitchRow(
+        title: String,
+        subtitle: String,
+        initial: Boolean,
+        onToggle: (Boolean) -> Unit
+    ): View = makeTrackedSwitchRow(title, subtitle, initial, onToggle).first
 
     private fun makeActionButton(label: String, onClick: () -> Unit): Button =
         Button(this).apply {
             text = label
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(42)
+            minimumHeight = dp(42)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
             typeface = HengFonts.medium()
             setTextColor(color(R.color.brand_on_primary))
             background = GradientDrawable().apply {
@@ -1717,4 +2004,11 @@ class MainActivity : AppCompatActivity() {
             value.toFloat(),
             resources.displayMetrics
         ).toInt()
+
+    private fun dpF(value: Float): Float =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value,
+            resources.displayMetrics
+        )
 }

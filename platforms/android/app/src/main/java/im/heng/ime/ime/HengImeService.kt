@@ -100,6 +100,11 @@ class HengImeService : InputMethodService(), KeyboardListener {
             onExternalSchemaChanged(newSchemaId)
         }
     }
+    private val settingsChangeListener: (String) -> Unit = { key ->
+        mainHandler.post {
+            onExternalSettingChanged(key)
+        }
+    }
 
     private val isT9Schema: Boolean get() = schemaId == "t9"
 
@@ -110,6 +115,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
             refreshEngineFlags()
         }
         HengEngine.addSchemaChangeListener(schemaChangeListener)
+        HengEngine.addSettingsChangeListener(settingsChangeListener)
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         runCatching {
             clipboardManager?.addPrimaryClipChangedListener(clipListener)
@@ -168,11 +174,12 @@ class HengImeService : InputMethodService(), KeyboardListener {
     override fun onWindowShown() {
         super.onWindowShown()
         startPolling()
+        rootView?.hapticEnabled = HengEngine.isHapticEnabled(this)
         if (sessionId != 0L) {
             val prevSchema = schemaId
             refreshEngineFlags()
+            syncToolbarUi()
             if (prevSchema != schemaId) {
-                syncToolbarUi()
                 rootView?.setMode(if (isT9Schema && !asciiMode) KeyboardMode.T9 else KeyboardMode.ALPHA)
             }
         }
@@ -195,6 +202,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
 
     override fun onDestroy() {
         HengEngine.removeSchemaChangeListener(schemaChangeListener)
+        HengEngine.removeSettingsChangeListener(settingsChangeListener)
         runCatching { clipboardManager?.removePrimaryClipChangedListener(clipListener) }
         stopPolling()
         clipExecutor.shutdownNow()
@@ -318,6 +326,29 @@ class HengImeService : InputMethodService(), KeyboardListener {
             moved = true
         }
         return moved
+    }
+
+    private fun onExternalSettingChanged(key: String) {
+        when {
+            key == HengEngine.EVENT_OPTION_PREFIX + HengOptions.TRADITIONALIZATION -> {
+                if (sessionId != 0L) {
+                    val latest = HengEngine.syncAndGetOption(sessionId, HengOptions.TRADITIONALIZATION)
+                    if (tradMode != latest) {
+                        tradMode = latest
+                        syncToolbarUi()
+                        if (isComposing) refreshComposition()
+                    }
+                }
+            }
+            key == HengEngine.EVENT_HAPTIC -> {
+                val enabled = HengEngine.isHapticEnabled(this)
+                rootView?.hapticEnabled = enabled
+                syncToolbarUi()
+            }
+            key.startsWith(HengEngine.EVENT_FEATURE_PREFIX) || key == HengEngine.EVENT_SYNC -> {
+                syncToolbarUi()
+            }
+        }
     }
 
     private fun onExternalSchemaChanged(newSchemaId: String) {
@@ -1001,7 +1032,7 @@ class HengImeService : InputMethodService(), KeyboardListener {
         if (schemaId != "t9") {
             HengEngine.setLast26KeySchema(this, schemaId)
         }
-        tradMode = HengEngine.getOption(sessionId, HengOptions.TRADITIONALIZATION)
+        tradMode = HengEngine.syncAndGetOption(sessionId, HengOptions.TRADITIONALIZATION)
     }
 
     private fun syncToolbarUi() {

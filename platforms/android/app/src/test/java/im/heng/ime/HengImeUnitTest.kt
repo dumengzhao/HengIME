@@ -1,6 +1,7 @@
 package im.heng.ime
 
 import im.heng.ime.engine.CustomPhraseStore
+import im.heng.ime.engine.HengEngine
 import im.heng.ime.engine.HengFeatures
 import im.heng.ime.engine.HengJsonParser
 import im.heng.ime.engine.Keysym
@@ -282,5 +283,28 @@ class HengImeUnitTest {
 
         assertEquals(8, HengFeatures.FUZZY_SPECS.size)
         assertFalse(HengFeatures.FUZZY_SPECS.first { it.key == HengFeatures.FUZZY_F_H }.defaultOn)
+    }
+
+    @Test
+    fun settingsChangeListenersReceiveAndStopReceivingEvents() {
+        val seen = ArrayList<String>()
+        val listener: (String) -> Unit = { key -> seen.add(key) }
+        HengEngine.addSettingsChangeListener(listener)
+        try {
+            HengEngine.notifySettingChanged(HengEngine.EVENT_SCHEMA)
+            HengEngine.notifySettingChanged(HengEngine.EVENT_HAPTIC)
+            HengEngine.notifySettingChanged(HengEngine.EVENT_FEATURE_PREFIX + HengFeatures.ENGLISH_PRIORITY)
+        } finally {
+            HengEngine.removeSettingsChangeListener(listener)
+        }
+        HengEngine.notifySettingChanged(HengEngine.EVENT_SYNC)
+        assertEquals(
+            listOf(
+                HengEngine.EVENT_SCHEMA,
+                HengEngine.EVENT_HAPTIC,
+                HengEngine.EVENT_FEATURE_PREFIX + HengFeatures.ENGLISH_PRIORITY
+            ),
+            seen
+        )
     }
 }

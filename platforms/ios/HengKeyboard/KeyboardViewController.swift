@@ -138,8 +138,16 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        HengPaths.startObservingSettingsChanges()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleExternalSettingsChanged),
+            name: .hengSettingsDidChange,
+            object: nil
+        )
         if HengBridge.shared.ensureInitialized() {
             sessionId = HengBridge.shared.startSession(appId: "im.heng.ime.keyboard")
+            HengBridge.shared.syncSharedSettingsToEngine(session: sessionId)
             refreshEngineFlags()
         }
         currentMode = defaultMainMode
@@ -156,6 +164,7 @@ final class KeyboardViewController: UIInputViewController {
         if sessionId != 0 {
             HengBridge.shared.redeploy()
             HengBridge.shared.clear(session: sessionId)
+            HengBridge.shared.syncSharedSettingsToEngine(session: sessionId)
             refreshEngineFlags()
         }
         shiftState = .off
@@ -190,10 +199,28 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self, name: .hengSettingsDidChange, object: nil)
         stopBackspaceRepeat()
         if sessionId != 0 {
             HengBridge.shared.endSession(sessionId)
             sessionId = 0
+        }
+    }
+
+    @objc private func handleExternalSettingsChanged() {
+        guard sessionId != 0 else { return }
+        let prevSchema = schemaId
+        let prevTrad = tradMode
+        HengBridge.shared.syncSharedSettingsToEngine(session: sessionId)
+        refreshEngineFlags()
+        rebuildToolbarRow()
+        if currentMode == .menu {
+            renderMenuPanel()
+        } else if prevSchema != schemaId && (currentMode == .alpha || currentMode == .t9 || currentMode == .keyboardPicker) {
+            setMode(defaultMainMode)
+        }
+        if prevTrad != tradMode && candidateState.isComposing {
+            refreshComposition()
         }
     }
 
@@ -1795,7 +1822,9 @@ final class KeyboardViewController: UIInputViewController {
         if !cfg.configured {
             syncBannerText = "请在App配置"
         } else {
-            syncBannerText = HengBridge.shared.syncNow() ? "已触发同步" : "同步未就绪"
+            let ok = HengBridge.shared.syncNow()
+            syncBannerText = ok ? "已触发同步" : "同步未就绪"
+            if ok { HengPaths.notifySettingsChanged() }
         }
         if currentMode == .menu { renderMenuPanel() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -1867,6 +1896,7 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             schemaId = target
         }
+        HengPaths.sharedSelectedSchemaId = target
         setMode(defaultMainMode)
     }
 
@@ -1886,6 +1916,7 @@ final class KeyboardViewController: UIInputViewController {
         if sessionId != 0 {
             HengBridge.shared.setOption(session: sessionId, option: HengOptions.traditionalization, value: tradMode)
         }
+        HengPaths.sharedTraditionalMode = tradMode
         rebuildToolbarRow()
         if currentMode == .menu { renderMenuPanel() }
         refreshComposition()
@@ -1901,22 +1932,25 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func handleToggleTypo() {
         triggerHaptic()
-        let cur = HengBridge.shared.getFeature(HengFeatures.typoCorrection)
-        HengBridge.shared.setFeature(HengFeatures.typoCorrection, value: !cur)
+        let next = !HengBridge.shared.getFeature(HengFeatures.typoCorrection)
+        HengBridge.shared.setFeature(HengFeatures.typoCorrection, value: next)
+        HengPaths.sharedTypoCorrection = next
         if currentMode == .menu { renderMenuPanel() }
     }
 
     @objc private func handleToggleEnglishPriority() {
         triggerHaptic()
-        let cur = HengBridge.shared.getFeature(HengFeatures.englishPriority)
-        HengBridge.shared.setFeature(HengFeatures.englishPriority, value: !cur)
+        let next = !HengBridge.shared.getFeature(HengFeatures.englishPriority)
+        HengBridge.shared.setFeature(HengFeatures.englishPriority, value: next)
+        HengPaths.sharedEnglishPriority = next
         if currentMode == .menu { renderMenuPanel() }
     }
 
     @objc private func handleToggleEmojiCand() {
         triggerHaptic()
-        let cur = HengBridge.shared.getFeature(HengFeatures.emojiCandidates)
-        HengBridge.shared.setFeature(HengFeatures.emojiCandidates, value: !cur)
+        let next = !HengBridge.shared.getFeature(HengFeatures.emojiCandidates)
+        HengBridge.shared.setFeature(HengFeatures.emojiCandidates, value: next)
+        HengPaths.sharedEmojiCandidates = next
         if currentMode == .menu { renderMenuPanel() }
     }
 

@@ -1,9 +1,22 @@
+import CoreFoundation
 import Foundation
 import Security
 #if canImport(UIKit)
 import UIKit
 #endif
 import HengCore
+
+public extension Notification.Name {
+    static let hengSettingsDidChange = Notification.Name("im.heng.ime.settingsDidChange")
+}
+
+private let hengDarwinSettingsNotifyName = "im.heng.ime.settingsChanged" as CFString
+
+private let hengDarwinSettingsCallback: CFNotificationCallback = { _, _, _, _, _ in
+    DispatchQueue.main.async {
+        NotificationCenter.default.post(name: .hengSettingsDidChange, object: nil)
+    }
+}
 
 public enum HengKeysym {
     public static let backspace: Int32 = 0xff08
@@ -107,7 +120,13 @@ public struct HengSyncStatus: Equatable {
 public enum HengPaths {
     public static let appGroupId = "group.im.heng.ime"
     private static let hapticKey = "heng_haptic_enabled"
+    private static let hapticLevelKey = "heng_haptic_level"
     private static let last26SchemaKey = "heng_last_26_schema"
+    private static let selectedSchemaKey = "heng_selected_schema"
+    private static let englishPriorityKey = "heng_english_priority"
+    private static let emojiCandidatesKey = "heng_emoji_candidates"
+    private static let typoCorrectionKey = "heng_typo_correction"
+    private static let traditionalModeKey = "heng_traditional_mode"
     private static let toolbarItemsKey = "heng_toolbar_items_v1"
     private static let heightLevelKey = "heng_keyboard_height_level"
     private static let recentEmojisKey = "heng_recent_emojis_v1"
@@ -115,6 +134,33 @@ public enum HengPaths {
     private static let deviceHwIdKey = "heng_device_hw_id_v1"
     private static let keychainService = "im.heng.ime.device-id"
     private static let keychainAccount = "hardware-id"
+    private static let darwinObserverLock = NSLock()
+    private static var darwinObserverRegistered = false
+
+    public static func startObservingSettingsChanges() {
+        darwinObserverLock.lock()
+        defer { darwinObserverLock.unlock() }
+        guard !darwinObserverRegistered else { return }
+        darwinObserverRegistered = true
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            nil,
+            hengDarwinSettingsCallback,
+            hengDarwinSettingsNotifyName,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    public static func notifySettingsChanged() {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(hengDarwinSettingsNotifyName),
+            nil,
+            nil,
+            true
+        )
+    }
 
     private static let defaultQuickPhrases: [String] = [
         "好的，收到！",
@@ -140,8 +186,15 @@ public enum HengPaths {
     }
 
     public static var hapticLevel: Int {
-        get { min(5, max(1, sharedDefaults().object(forKey: "heng_haptic_level") as? Int ?? 3)) }
-        set { sharedDefaults().set(min(5, max(1, newValue)), forKey: "heng_haptic_level") }
+        get { min(5, max(1, sharedDefaults().object(forKey: hapticLevelKey) as? Int ?? 3)) }
+        set {
+            let clamped = min(5, max(1, newValue))
+            let defaults = sharedDefaults()
+            if defaults.object(forKey: hapticLevelKey) as? Int != clamped {
+                defaults.set(clamped, forKey: hapticLevelKey)
+                notifySettingsChanged()
+            }
+        }
     }
 
     @MainActor public static func playHaptic(level: Int) {
@@ -157,7 +210,66 @@ public enum HengPaths {
             return defaults.bool(forKey: hapticKey)
         }
         set {
-            sharedDefaults().set(newValue, forKey: hapticKey)
+            let defaults = sharedDefaults()
+            if defaults.object(forKey: hapticKey) as? Bool != newValue {
+                defaults.set(newValue, forKey: hapticKey)
+                notifySettingsChanged()
+            }
+        }
+    }
+
+    public static var sharedSelectedSchemaId: String? {
+        get { sharedDefaults().string(forKey: selectedSchemaKey) }
+        set {
+            let defaults = sharedDefaults()
+            if defaults.string(forKey: selectedSchemaKey) != newValue {
+                defaults.set(newValue, forKey: selectedSchemaKey)
+                notifySettingsChanged()
+            }
+        }
+    }
+
+    public static var sharedEnglishPriority: Bool? {
+        get { sharedDefaults().object(forKey: englishPriorityKey) as? Bool }
+        set {
+            let defaults = sharedDefaults()
+            if defaults.object(forKey: englishPriorityKey) as? Bool != newValue {
+                defaults.set(newValue, forKey: englishPriorityKey)
+                notifySettingsChanged()
+            }
+        }
+    }
+
+    public static var sharedEmojiCandidates: Bool? {
+        get { sharedDefaults().object(forKey: emojiCandidatesKey) as? Bool }
+        set {
+            let defaults = sharedDefaults()
+            if defaults.object(forKey: emojiCandidatesKey) as? Bool != newValue {
+                defaults.set(newValue, forKey: emojiCandidatesKey)
+                notifySettingsChanged()
+            }
+        }
+    }
+
+    public static var sharedTypoCorrection: Bool? {
+        get { sharedDefaults().object(forKey: typoCorrectionKey) as? Bool }
+        set {
+            let defaults = sharedDefaults()
+            if defaults.object(forKey: typoCorrectionKey) as? Bool != newValue {
+                defaults.set(newValue, forKey: typoCorrectionKey)
+                notifySettingsChanged()
+            }
+        }
+    }
+
+    public static var sharedTraditionalMode: Bool? {
+        get { sharedDefaults().object(forKey: traditionalModeKey) as? Bool }
+        set {
+            let defaults = sharedDefaults()
+            if defaults.object(forKey: traditionalModeKey) as? Bool != newValue {
+                defaults.set(newValue, forKey: traditionalModeKey)
+                notifySettingsChanged()
+            }
         }
     }
 
@@ -542,6 +654,38 @@ public final class HengBridge {
         defer { lock.unlock() }
         guard initialized else { return false }
         return key.withCString { heng_set_feature($0, value ? 1 : 0) != 0 }
+    }
+
+    /// Reconciles cross-process App Group settings (written by either Host App or Keyboard Extension)
+    /// into this process's Rust engine state without posting another notification.
+    public func syncSharedSettingsToEngine(session: UInt64) {
+        guard ensureInitialized() else { return }
+        if let sid = HengPaths.sharedSelectedSchemaId, !sid.isEmpty {
+            let cur = session != 0 ? getStatus(session: session).schemaId : ""
+            if cur != sid {
+                selectSchema(session: 0, schemaId: sid)
+                if session != 0 {
+                    selectSchema(session: session, schemaId: sid)
+                }
+            }
+        }
+        if let ep = HengPaths.sharedEnglishPriority,
+           getFeature(HengFeatures.englishPriority) != ep {
+            setFeature(HengFeatures.englishPriority, value: ep)
+        }
+        if let ec = HengPaths.sharedEmojiCandidates,
+           getFeature(HengFeatures.emojiCandidates) != ec {
+            setFeature(HengFeatures.emojiCandidates, value: ec)
+        }
+        if let tc = HengPaths.sharedTypoCorrection,
+           getFeature(HengFeatures.typoCorrection) != tc {
+            setFeature(HengFeatures.typoCorrection, value: tc)
+        }
+        if session != 0,
+           let trad = HengPaths.sharedTraditionalMode,
+           getOption(session: session, option: HengOptions.traditionalization) != trad {
+            setOption(session: session, option: HengOptions.traditionalization, value: trad)
+        }
     }
 
     @discardableResult

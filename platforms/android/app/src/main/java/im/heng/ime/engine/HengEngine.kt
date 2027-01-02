@@ -29,8 +29,17 @@ object HengEngine {
         "好的，没问题"
     )
 
+    const val EVENT_SCHEMA = "schema"
+    const val EVENT_HAPTIC = "haptic"
+    const val EVENT_SYNC = "sync"
+    const val EVENT_OPTION_PREFIX = "option:"
+    const val EVENT_FEATURE_PREFIX = "feature:"
+
     private val lock = Any()
     private val schemaListeners = CopyOnWriteArraySet<(String) -> Unit>()
+    private val settingsListeners = CopyOnWriteArraySet<(String) -> Unit>()
+    @Volatile
+    private var latestTraditional: Boolean? = null
     @Volatile
     private var initialized = false
     @Volatile
@@ -42,6 +51,20 @@ object HengEngine {
 
     fun removeSchemaChangeListener(listener: (String) -> Unit) {
         schemaListeners.remove(listener)
+    }
+
+    fun addSettingsChangeListener(listener: (String) -> Unit) {
+        settingsListeners.add(listener)
+    }
+
+    fun removeSettingsChangeListener(listener: (String) -> Unit) {
+        settingsListeners.remove(listener)
+    }
+
+    internal fun notifySettingChanged(key: String) {
+        for (l in settingsListeners) {
+            runCatching { l(key) }
+        }
     }
 
     fun ensureInitialized(context: Context): Boolean {
@@ -149,9 +172,38 @@ object HengEngine {
         HengNative.nativeGetOption(session, option) > 0
     }
 
-    fun setOption(session: Long, option: String, value: Boolean): Boolean = synchronized(lock) {
-        if (!initialized || session == 0L) return false
-        HengNative.nativeSetOption(session, option, value)
+    fun setOption(session: Long, option: String, value: Boolean): Boolean {
+        val ok = synchronized(lock) {
+            if (!initialized || session == 0L) return false
+            HengNative.nativeSetOption(session, option, value)
+        }
+        if (ok && option == HengOptions.TRADITIONALIZATION) {
+            latestTraditional = value
+            notifySettingChanged(EVENT_OPTION_PREFIX + option)
+        }
+        return ok
+    }
+
+    /**
+     * Reads the latest cross-session value of an option (syncing [session] if another
+     * component such as IME or Settings updated it on a different session).
+     */
+    fun syncAndGetOption(session: Long, option: String): Boolean {
+        if (option == HengOptions.TRADITIONALIZATION) {
+            val cached = latestTraditional
+            if (cached != null) {
+                synchronized(lock) {
+                    if (initialized && session != 0L) {
+                        val current = HengNative.nativeGetOption(session, option) > 0
+                        if (current != cached) {
+                            HengNative.nativeSetOption(session, option, cached)
+                        }
+                    }
+                }
+                return cached
+            }
+        }
+        return getOption(session, option)
     }
 
     fun getStatus(session: Long): EngineStatus = synchronized(lock) {
@@ -173,6 +225,7 @@ object HengEngine {
             for (l in schemaListeners) {
                 runCatching { l(schemaId) }
             }
+            notifySettingChanged(EVENT_SCHEMA)
         }
         return ok
     }
@@ -182,24 +235,42 @@ object HengEngine {
         HengNative.nativeGetFeature(key)
     }
 
-    fun setFeature(key: String, value: Boolean): Boolean = synchronized(lock) {
-        if (!initialized) return false
-        HengNative.nativeSetFeature(key, value)
+    fun setFeature(key: String, value: Boolean): Boolean {
+        val ok = synchronized(lock) {
+            if (!initialized) return false
+            HengNative.nativeSetFeature(key, value)
+        }
+        if (ok) {
+            notifySettingChanged(EVENT_FEATURE_PREFIX + key)
+        }
+        return ok
     }
 
-    fun syncConfigure(serverUrl: String, username: String, password: String): Boolean = synchronized(lock) {
-        if (!initialized) return false
-        HengNative.nativeSyncConfigure(serverUrl, username, password)
+    fun syncConfigure(serverUrl: String, username: String, password: String): Boolean {
+        val ok = synchronized(lock) {
+            if (!initialized) return false
+            HengNative.nativeSyncConfigure(serverUrl, username, password)
+        }
+        if (ok) notifySettingChanged(EVENT_SYNC)
+        return ok
     }
 
-    fun syncSetEnabled(enabled: Boolean): Boolean = synchronized(lock) {
-        if (!initialized) return false
-        HengNative.nativeSyncSetEnabled(enabled)
+    fun syncSetEnabled(enabled: Boolean): Boolean {
+        val ok = synchronized(lock) {
+            if (!initialized) return false
+            HengNative.nativeSyncSetEnabled(enabled)
+        }
+        if (ok) notifySettingChanged(EVENT_SYNC)
+        return ok
     }
 
-    fun syncNow(): Boolean = synchronized(lock) {
-        if (!initialized) return false
-        HengNative.nativeSyncNow()
+    fun syncNow(): Boolean {
+        val ok = synchronized(lock) {
+            if (!initialized) return false
+            HengNative.nativeSyncNow()
+        }
+        if (ok) notifySettingChanged(EVENT_SYNC)
+        return ok
     }
 
     fun syncConfig(): SyncConfig = synchronized(lock) {
@@ -226,7 +297,9 @@ object HengEngine {
     // so they intentionally avoid holding HengEngine.lock to never block typing.
     fun clipboardSetConfig(enabled: Boolean, passphrase: String?): Boolean {
         if (!initialized) return false
-        return HengNative.nativeClipboardSetConfig(enabled, passphrase)
+        val ok = HengNative.nativeClipboardSetConfig(enabled, passphrase)
+        if (ok) notifySettingChanged(EVENT_SYNC)
+        return ok
     }
 
     fun clipboardConfig(): ClipboardConfig {
@@ -266,11 +339,19 @@ object HengEngine {
     }
 
     fun hapticLevel(context: Context): Int =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt("haptic_level", 3).coerceIn(1, 5)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt("haptic_level", 3)
+            .coerceIn(1, 5)
 
     fun setHapticLevel(context: Context, level: Int) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putInt("haptic_level", level.coerceIn(1, 5)).apply()
+        val clamped = level.coerceIn(1, 5)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("haptic_level", clamped)
+            .apply()
+        notifySettingChanged(EVENT_HAPTIC)
     }
 
     fun isHapticEnabled(context: Context): Boolean =
@@ -284,6 +365,7 @@ object HengEngine {
             .edit()
             .putBoolean(PREF_HAPTIC, enabled)
             .apply()
+        notifySettingChanged(EVENT_HAPTIC)
     }
 
     fun getLast26KeySchema(context: Context): String =

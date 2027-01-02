@@ -38,6 +38,10 @@ pub struct UserEntry {
     pub tick: u64,
     /// 墓碑标记：用户显式删除/降权（在 Rime `.userdb.txt` 中记为 `c=-1`）
     pub deleted: bool,
+    /// 只读导入词库叠加层标记（来自 `sync/_shared/<other>.userdb.txt`）：
+    /// 参与解码候选，但绝不导出回个人主词库，服务端删除文件后客户端可干净移除；
+    /// 一旦用户真正选中上屏或删除，会提升为普通个人词条/墓碑。
+    pub imported: bool,
 }
 
 impl UserEntry {
@@ -46,6 +50,9 @@ impl UserEntry {
     pub fn effective_dee(&self, now_tick: u64) -> f64 {
         if self.deleted {
             return 0.0;
+        }
+        if self.imported {
+            return self.dee.clamp(0.5, 4.0);
         }
         let dt = now_tick.saturating_sub(self.tick) as f64;
         self.dee * (-DECAY_LAMBDA * dt).exp()
@@ -196,6 +203,8 @@ impl UserDb {
                 let _ = db.flush();
             }
         }
+        // 加载服务端导入的只读扩展词库叠加层（sync/_shared/<other>.userdb.txt）
+        let _ = db.reload_imported_overlays(&user_dir.join("sync"));
         Ok(db)
     }
 
@@ -617,6 +626,7 @@ impl UserDb {
             existing.deleted = true;
             existing.dee = 0.0;
             existing.tick = now;
+            existing.imported = false;
             existing.clone()
         } else {
             let e = UserEntry {
@@ -625,6 +635,7 @@ impl UserDb {
                 dee: 0.0,
                 tick: now,
                 deleted: true,
+                imported: false,
             };
             node.entries.push(e.clone());
             e
@@ -676,16 +687,24 @@ impl UserDb {
 
         let node = &mut self.nodes[cur as usize];
         let result = if let Some(existing) = node.entries.iter_mut().find(|e| e.word == word) {
-            let dt = now.saturating_sub(existing.tick) as f64;
-            let decayed = if existing.deleted {
-                0.0
+            if existing.imported {
+                existing.imported = false;
+                existing.commits = 1;
+                existing.dee = 1.0;
+                existing.tick = now;
+                existing.deleted = false;
             } else {
-                existing.dee * (-DECAY_LAMBDA * dt).exp()
-            };
-            existing.commits = existing.commits.saturating_add(1);
-            existing.dee = decayed + 1.0;
-            existing.tick = now;
-            existing.deleted = false;
+                let dt = now.saturating_sub(existing.tick) as f64;
+                let decayed = if existing.deleted {
+                    0.0
+                } else {
+                    existing.dee * (-DECAY_LAMBDA * dt).exp()
+                };
+                existing.commits = existing.commits.saturating_add(1);
+                existing.dee = decayed + 1.0;
+                existing.tick = now;
+                existing.deleted = false;
+            }
             existing.clone()
         } else {
             let e = UserEntry {
@@ -694,6 +713,7 @@ impl UserDb {
                 dee: 1.0,
                 tick: now,
                 deleted: false,
+                imported: false,
             };
             node.entries.push(e.clone());
             e
@@ -722,15 +742,16 @@ impl UserDb {
     }
 
     fn merge_entry_in_mem(&mut self, syls: &[SyllableId], incoming: UserEntry) {
-        if incoming.deleted
+        if !incoming.imported
+            && incoming.deleted
             && (!self.selections.is_empty() || !self.local_pairs.is_empty())
             && self
                 .get_entry(syls, &incoming.word)
-                .is_none_or(|e| incoming.tick >= e.tick)
+                .is_none_or(|e| e.imported || incoming.tick >= e.tick)
         {
             self.forget_selection(syls, &incoming.word);
         }
-        if incoming.tick > self.tick {
+        if !incoming.imported && incoming.tick > self.tick {
             self.tick = incoming.tick;
         }
         let mut path = Vec::with_capacity(syls.len() + 1);
@@ -757,22 +778,35 @@ impl UserDb {
         let keep_commits = if let Some(existing) =
             node.entries.iter_mut().find(|e| e.word == incoming.word)
         {
-            // 按逻辑时钟取较新，同时保留更高的 commits（对齐 Rime userdb 合并语义）
-            if incoming.tick >= existing.tick {
-                let merged_commits = if incoming.deleted {
-                    0
-                } else {
-                    existing.commits.max(incoming.commits)
-                };
-                existing.commits = merged_commits;
-                existing.dee = incoming.dee;
-                existing.tick = incoming.tick;
-                existing.deleted = incoming.deleted;
-            } else if !existing.deleted && !incoming.deleted {
-                existing.commits = existing.commits.max(incoming.commits);
-                existing.dee = existing.dee.max(incoming.dee);
+            if incoming.imported {
+                // 只读导入词库绝不覆盖已有个人词条或个人删除墓碑
+                if existing.imported {
+                    existing.commits = existing.commits.max(incoming.commits);
+                    existing.dee = existing.dee.max(incoming.dee);
+                }
+                existing.commits
+            } else if existing.imported {
+                // 个人词条（或墓碑）始终优胜于只读导入层
+                *existing = incoming;
+                existing.commits
+            } else {
+                // 按逻辑时钟取较新，同时保留更高的 commits（对齐 Rime userdb 合并语义）
+                if incoming.tick >= existing.tick {
+                    let merged_commits = if incoming.deleted {
+                        0
+                    } else {
+                        existing.commits.max(incoming.commits)
+                    };
+                    existing.commits = merged_commits;
+                    existing.dee = incoming.dee;
+                    existing.tick = incoming.tick;
+                    existing.deleted = incoming.deleted;
+                } else if !existing.deleted && !incoming.deleted {
+                    existing.commits = existing.commits.max(incoming.commits);
+                    existing.dee = existing.dee.max(incoming.dee);
+                }
+                existing.commits
             }
-            existing.commits
         } else {
             let c = incoming.commits;
             node.entries.push(incoming);
@@ -952,6 +986,9 @@ impl UserDb {
         if !syl_stack.is_empty() && !node.entries.is_empty() {
             let code = format_syls(syl_stack);
             for e in &node.entries {
+                if e.imported {
+                    continue;
+                }
                 let c_val: i64 = if e.deleted { -1 } else { e.commits as i64 };
                 // Rime 标准 `.userdb.txt` 习惯在编码列尾带一个空格
                 writeln!(
@@ -1035,7 +1072,79 @@ impl UserDb {
         Ok(merged)
     }
 
-    /// 扫描 Rime `sync/` 目录合并所有设备的 `*.userdb.txt`，再把合并结果导出到本机设备目录。
+    /// 重载 `sync/_shared/` 下除主词库（`<db_name>.userdb.txt`）以外的只读导入词库叠加层。
+    /// 先清除旧叠加层，再重新扫描当前存在的文件——服务端删除某份导入词库后，客户端立刻干净移除。
+    pub fn reload_imported_overlays(&mut self, sync_root: &Path) -> io::Result<usize> {
+        for node in &mut self.nodes {
+            node.entries.retain(|e| !e.imported);
+        }
+        self.recompute_subtree_max_commits(0);
+
+        let shared_dir = sync_root.join("_shared");
+        if !shared_dir.is_dir() {
+            return Ok(0);
+        }
+        let primary_name = format!("{}.userdb.txt", self.db_name);
+        let mut files: Vec<PathBuf> = fs::read_dir(&shared_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".userdb.txt") && n != primary_name)
+            })
+            .collect();
+        files.sort();
+
+        let mut loaded = 0usize;
+        for path in files {
+            let Ok(f) = File::open(&path) else { continue };
+            let reader = BufReader::new(f);
+            for line in reader.lines().map_while(Result::ok) {
+                let line = line.trim_end_matches(&['\r', '\n'][..]);
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((syls, mut entry)) = parse_rime_userdb_line(line) {
+                    if entry.deleted {
+                        continue;
+                    }
+                    entry.imported = true;
+                    entry.commits = entry.commits.max(1);
+                    self.merge_entry_in_mem(&syls, entry);
+                    loaded += 1;
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    fn recompute_subtree_max_commits(&mut self, node_idx: u32) -> u32 {
+        let children: Vec<u32> = self.nodes[node_idx as usize]
+            .children
+            .iter()
+            .map(|&(_, c)| c)
+            .collect();
+        let mut max_c = self.nodes[node_idx as usize]
+            .entries
+            .iter()
+            .filter(|e| !e.deleted)
+            .map(|e| e.commits)
+            .max()
+            .unwrap_or(0);
+        for c in children {
+            let child_max = self.recompute_subtree_max_commits(c);
+            if child_max > max_c {
+                max_c = child_max;
+            }
+        }
+        self.nodes[node_idx as usize].subtree_max_commits = max_c;
+        max_c
+    }
+
+    /// 扫描 Rime `sync/` 目录合并所有设备的 `*.userdb.txt`，再把合并结果导出到本机设备目录，
+    /// 并重载 `sync/_shared/` 下除主词库之外的只读导入词库叠加层。
     /// 完全对齐 `core/src/sync.rs` 的「合并 + 导出」契约！
     pub fn sync_with_dir(&mut self, sync_root: &Path, self_id: &str) -> io::Result<usize> {
         let mut merged_total = 0usize;
@@ -1056,6 +1165,7 @@ impl UserDb {
         let export_path = self_dir.join(format!("{}.userdb.txt", self.db_name));
         self.export_rime_userdb_txt(&export_path)?;
         let _ = self.flush();
+        let _ = self.reload_imported_overlays(sync_root);
         Ok(merged_total)
     }
 }
@@ -1118,6 +1228,7 @@ fn parse_rime_userdb_line(line: &str) -> Option<(Vec<SyllableId>, UserEntry)> {
             dee: if deleted { 0.0 } else { dee.max(0.0) },
             tick,
             deleted,
+            imported: false,
         },
     ))
 }
@@ -1222,6 +1333,49 @@ mod tests {
             .expect("legacy sync userdb should be migrated automatically");
         assert_eq!(entry.commits, 9);
         assert!(dir.join("rime_ice.heng_userdb.txt").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imported_overlay_loads_without_polluting_personal_export_and_cleans_up_on_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "heng_userdb_overlay_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let shared = dir.join("sync/_shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(
+            shared.join("medical.userdb.txt"),
+            "# Rime user dictionary\n#@/db_name\tmedical\n#@/tick\t10\na mo xi lin \t阿莫西林\tc=1 d=1.0 t=10\ntou bao \t头孢\tc=1 d=1.0 t=10\n",
+        )
+        .unwrap();
+
+        let mut db = UserDb::open(&dir, "rime_ice").unwrap();
+        // 导入词条在启动时即作为只读叠加层生效，且不推进主词库 tick
+        let overlay = db
+            .get_entry(&syls("a mo xi lin"), "阿莫西林")
+            .expect("imported overlay should be loaded on open");
+        assert!(overlay.imported);
+        assert!(overlay.effective_dee(999_999) >= 0.5);
+        assert_eq!(db.tick(), 0);
+
+        // 用户实际选了一次「头孢」→ 提升为个人词条
+        db.record_commit(&syls("tou bao"), "头孢");
+        assert!(!db.get_entry(&syls("tou bao"), "头孢").unwrap().imported);
+
+        // 同步导出：个人主词库文件里只能有「头孢」，不能混入未用过的只读词「阿莫西林」
+        db.sync_with_dir(&dir.join("sync"), "this-mac").unwrap();
+        let exported = fs::read_to_string(dir.join("sync/this-mac/rime_ice.userdb.txt")).unwrap();
+        assert!(exported.contains("头孢"));
+        assert!(!exported.contains("阿莫西林"));
+
+        // 服务端删除 medical.userdb.txt 后，客户端再次同步即可干净移除只读词，保留已提升的个人词
+        fs::remove_file(shared.join("medical.userdb.txt")).unwrap();
+        db.sync_with_dir(&dir.join("sync"), "this-mac").unwrap();
+        assert!(db.get_entry(&syls("a mo xi lin"), "阿莫西林").is_none());
+        assert!(db.get_entry(&syls("tou bao"), "头孢").is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

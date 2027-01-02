@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var engineReady = false
     @State private var engineVersion = ""
     @State private var engineError: String?
@@ -76,42 +78,62 @@ struct ContentView: View {
                 }
 
                 Section(header: Text("输入方案与核心设置")) {
-                    Picker("当前输入方案", selection: $selectedSchemaId) {
+                    Picker("当前输入方案", selection: Binding(
+                        get: { selectedSchemaId },
+                        set: { newId in
+                            selectedSchemaId = newId
+                            if newId != "t9" {
+                                HengPaths.last26KeySchema = newId
+                            }
+                            HengBridge.shared.selectSchema(session: 0, schemaId: newId)
+                            if session != 0 {
+                                HengBridge.shared.selectSchema(session: session, schemaId: newId)
+                            }
+                            HengPaths.sharedSelectedSchemaId = newId
+                        }
+                    )) {
                         ForEach(schemas) { item in
                             Text(item.name).tag(item.id)
                         }
                     }
-                    .onChange(of: selectedSchemaId) { newId in
-                        if newId != "t9" {
-                            HengPaths.last26KeySchema = newId
-                        }
-                        HengBridge.shared.selectSchema(session: 0, schemaId: newId)
-                        if session != 0 {
-                            HengBridge.shared.selectSchema(session: session, schemaId: newId)
-                        }
-                    }
 
-                    Toggle("英文词优先", isOn: $englishPriority)
-                        .onChange(of: englishPriority) { v in
+                    Toggle("英文词优先", isOn: Binding(
+                        get: { englishPriority },
+                        set: { v in
+                            englishPriority = v
                             HengBridge.shared.setFeature(HengFeatures.englishPriority, value: v)
+                            HengPaths.sharedEnglishPriority = v
                         }
+                    ))
 
-                    Toggle("表情候选", isOn: $emojiCandidates)
-                        .onChange(of: emojiCandidates) { v in
+                    Toggle("表情候选", isOn: Binding(
+                        get: { emojiCandidates },
+                        set: { v in
+                            emojiCandidates = v
                             HengBridge.shared.setFeature(HengFeatures.emojiCandidates, value: v)
+                            HengPaths.sharedEmojiCandidates = v
                         }
+                    ))
 
-                    Toggle("快打拼写纠错", isOn: $typoCorrection)
-                        .onChange(of: typoCorrection) { v in
+                    Toggle("快打拼写纠错", isOn: Binding(
+                        get: { typoCorrection },
+                        set: { v in
+                            typoCorrection = v
                             HengBridge.shared.setFeature(HengFeatures.typoCorrection, value: v)
+                            HengPaths.sharedTypoCorrection = v
                         }
+                    ))
 
-                    Toggle("默认繁体输出", isOn: $traditionalMode)
-                        .onChange(of: traditionalMode) { v in
+                    Toggle("默认繁体输出", isOn: Binding(
+                        get: { traditionalMode },
+                        set: { v in
+                            traditionalMode = v
                             if session != 0 {
                                 HengBridge.shared.setOption(session: session, option: HengOptions.traditionalization, value: v)
                             }
+                            HengPaths.sharedTraditionalMode = v
                         }
+                    ))
 
                     NavigationLink("按键震动") { HapticSettings() }
                 }
@@ -163,7 +185,18 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("衡输入法")
-            .onAppear(perform: loadEngineState)
+            .onAppear {
+                HengPaths.startObservingSettingsChanges()
+                loadEngineState()
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active {
+                    refreshFromSharedSettings()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .hengSettingsDidChange)) { _ in
+                refreshFromSharedSettings()
+            }
             .onDisappear {
                 HengBridge.shared.flushUserData()
             }
@@ -181,16 +214,22 @@ struct ContentView: View {
                 session = HengBridge.shared.startSession(appId: "im.heng.ime.host")
             }
             schemas = HengBridge.shared.getSchemas()
-            let status = HengBridge.shared.getStatus(session: session)
-            selectedSchemaId = status.schemaId
-            englishPriority = HengBridge.shared.getFeature(HengFeatures.englishPriority)
-            emojiCandidates = HengBridge.shared.getFeature(HengFeatures.emojiCandidates)
-            typoCorrection = HengBridge.shared.getFeature(HengFeatures.typoCorrection)
-            traditionalMode = HengBridge.shared.getOption(session: session, option: HengOptions.traditionalization)
-            refreshSyncState()
+            refreshFromSharedSettings()
         } else {
             engineError = HengBridge.shared.lastError() ?? "未知错误"
         }
+    }
+
+    private func refreshFromSharedSettings() {
+        guard engineReady else { return }
+        HengBridge.shared.syncSharedSettingsToEngine(session: session)
+        let status = HengBridge.shared.getStatus(session: session)
+        selectedSchemaId = status.schemaId
+        englishPriority = HengBridge.shared.getFeature(HengFeatures.englishPriority)
+        emojiCandidates = HengBridge.shared.getFeature(HengFeatures.emojiCandidates)
+        typoCorrection = HengBridge.shared.getFeature(HengFeatures.typoCorrection)
+        traditionalMode = HengBridge.shared.getOption(session: session, option: HengOptions.traditionalization)
+        refreshSyncState()
     }
 
     private func refreshSyncState() {
@@ -247,8 +286,13 @@ private struct HapticSettings: View {
 
     var body: some View {
         Form {
-            Toggle("启用按键震动", isOn: $enabled)
-                .onChange(of: enabled) { HengPaths.hapticEnabled = $0 }
+            Toggle("启用按键震动", isOn: Binding(
+                get: { enabled },
+                set: { v in
+                    enabled = v
+                    HengPaths.hapticEnabled = v
+                }
+            ))
             Section(header: Text("震动强度"), footer: Text("关闭震动会保留当前档位。实际效果取决于设备和系统触感设置。")) {
                 ForEach(1...5, id: \.self) { n in
                     Button {
@@ -267,7 +311,18 @@ private struct HapticSettings: View {
             Button("试按一下") { HengPaths.playHaptic(level: level) }.disabled(!enabled)
         }
         .navigationTitle("按键震动")
-        .onAppear { enabled = HengPaths.hapticEnabled }
-        .onChange(of: phase) { if $0 == .active { enabled = HengPaths.hapticEnabled } }
+        .onAppear {
+            HengPaths.startObservingSettingsChanges()
+            reloadHaptics()
+        }
+        .onChange(of: phase) { if $0 == .active { reloadHaptics() } }
+        .onReceive(NotificationCenter.default.publisher(for: .hengSettingsDidChange)) { _ in
+            reloadHaptics()
+        }
+    }
+
+    private func reloadHaptics() {
+        enabled = HengPaths.hapticEnabled
+        level = HengPaths.hapticLevel
     }
 }

@@ -180,7 +180,7 @@ async fn full_client_flow() {
     assert_eq!(devs["devices"].as_array().unwrap().len(), 1);
     assert_eq!(devs["devices"][0]["installation_id"], "windows-dmz-1A2B3C");
 
-    // 上传快照
+    // 上传词库 → 自动归一化并合并入账号全端共享词库（_shared）
     let bytes = fake_snapshot("windows-dmz-1A2B3C", 42);
     let up = ureq::put(&format!(
         "{}/api/sync/file/windows-dmz-1A2B3C/rime_ice.userdb.txt",
@@ -190,30 +190,50 @@ async fn full_client_flow() {
     .send_bytes(&bytes)
     .unwrap();
     let up_body: serde_json::Value = up.into_json().unwrap();
-    assert_eq!(up_body["size"], bytes.len() as u64);
+    assert!(up_body["size"].as_u64().unwrap() > 0);
     assert_eq!(up_body["tick"], 42);
+    assert_eq!(up_body["shared"], true);
     assert_eq!(up_body["sha256"].as_str().unwrap().len(), 64);
 
-    // 覆盖上传：tick 更新而非新增行
+    // 再次上传：tick 更新为 43，合并进同一份账号共享词库
     let bytes2 = fake_snapshot("windows-dmz-1A2B3C", 43);
-    ureq::put(&format!(
+    let up2: serde_json::Value = ureq::put(&format!(
         "{}/api/sync/file/windows-dmz-1A2B3C/rime_ice.userdb.txt",
         srv.base
     ))
     .set("Authorization", &format!("Bearer {ta}"))
     .send_bytes(&bytes2)
+    .unwrap()
+    .into_json()
     .unwrap();
+    assert_eq!(up2["tick"], 43);
 
-    // manifest：本账号全部设备与文件元数据
+    // manifest：包含虚拟 _shared 共享词库槽位 + 已注册设备
     let mf = api_json(&srv, &ta, "/api/sync/manifest");
+    let shared_files = mf["shared_files"].as_array().unwrap();
+    assert_eq!(shared_files.len(), 1);
+    assert_eq!(shared_files[0]["tick"], 43);
     let devices = mf["devices"].as_array().unwrap();
-    assert_eq!(devices.len(), 1);
-    let files = devices[0]["files"].as_array().unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0]["tick"], 43);
+    assert_eq!(devices[0]["installation_id"], "_shared");
+    assert_eq!(devices[0]["files"][0]["tick"], 43);
 
-    // 下载：字节一致
-    let mut got = Vec::new();
+    // 下载（通过 _shared 或本账号设备路径）：内容一致且保留词条与新 tick
+    let mut got_shared = Vec::new();
+    ureq::get(&format!(
+        "{}/api/sync/file/_shared/rime_ice.userdb.txt",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {ta}"))
+    .call()
+    .unwrap()
+    .into_reader()
+    .read_to_end(&mut got_shared)
+    .unwrap();
+    let got_text = String::from_utf8(got_shared.clone()).unwrap();
+    assert!(got_text.contains("#@/tick\t43"));
+    assert!(got_text.contains("你好 ni3hao3"));
+
+    let mut got_dev = Vec::new();
     ureq::get(&format!(
         "{}/api/sync/file/windows-dmz-1A2B3C/rime_ice.userdb.txt",
         srv.base
@@ -222,9 +242,9 @@ async fn full_client_flow() {
     .call()
     .unwrap()
     .into_reader()
-    .read_to_end(&mut got)
+    .read_to_end(&mut got_dev)
     .unwrap();
-    assert_eq!(got, bytes2);
+    assert_eq!(got_dev, got_shared);
 
     // 下载不存在的快照 → 404
     assert_eq!(
@@ -622,10 +642,15 @@ async fn revoke_kicks_device_and_only_relogin_rebinds() {
         "同步令牌随设备一起作废"
     );
 
-    // 断开期间快照还在（只踢下线，不删数据）——用一枚新的账号令牌看清单
+    // 断开期间账号共享词库仍在（只踢下线，不删共享词库）——用一枚新的账号令牌看清单
     let reader = login(&srv, "dora", "pw-dora").unwrap();
     let manifest = api_json(&srv, &reader, "/api/sync/manifest");
-    assert_eq!(manifest["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest["shared_files"].as_array().unwrap().len(), 1);
+    assert!(manifest["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["installation_id"] == "_shared"));
 
     // 只登录（不带 installation_id）不解绑；注册仍收到 403 device_revoked
     let tok2 = login(&srv, "dora", "pw-dora").unwrap();
@@ -1468,4 +1493,543 @@ async fn account_phrases_and_personal_sync_flow() {
     let st = api_json(&srv, &ta, "/api/account/stats");
     assert_eq!(st["phrase_count"], 1);
     assert_eq!(st["personal_exists"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_shared_userdb_merges_multi_device_survives_device_delete_and_migrates_legacy() {
+    // 1. 构造老版本按设备存放的遗留 snapshot，验证 AppState 启动自动无损合并进 _shared
+    let dir = std::env::temp_dir().join(format!(
+        "heng-server-it-legacy-userdb-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let conn = db::open(&dir.join("test.db")).unwrap();
+        let alice = db::create_account(&conn, "alice", &auth::hash_pass("pass-alice"), true).unwrap();
+        db::upsert_device(&conn, alice, "mac-old-111111", "MacBook", "macos").unwrap();
+        db::upsert_device(&conn, alice, "android-old-222222", "Pixel", "android").unwrap();
+
+        let d1 = concat!(
+            "# Rime user dictionary\n",
+            "#@/db_name\trime_ice\n",
+            "#@/db_type\tuserdb\n",
+            "#@/tick\t50\n",
+            "ni hao \t你好\tc=3 d=2.000000 t=50\n",
+            "mac ci \t苹果词\tc=2 d=1.500000 t=40\n",
+        );
+        let d2 = concat!(
+            "# Rime user dictionary\n",
+            "#@/db_name\trime_ice\n",
+            "#@/db_type\tuserdb\n",
+            "#@/tick\t80\n",
+            "ni hao \t你好\tc=6 d=5.000000 t=80\n",
+            "an zhuo \t安卓词\tc=4 d=3.000000 t=75\n",
+        );
+        let p1 = db::snapshot_path(&dir, alice, "mac-old-111111", "rime_ice.userdb.txt");
+        let p2 = db::snapshot_path(&dir, alice, "android-old-222222", "rime_ice.userdb.txt");
+        std::fs::create_dir_all(p1.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(p2.parent().unwrap()).unwrap();
+        std::fs::write(&p1, d1).unwrap();
+        std::fs::write(&p2, d2).unwrap();
+        db::upsert_snapshot(&conn, alice, "mac-old-111111", "rime_ice.userdb.txt", d1.len() as i64, "aa", Some(50)).unwrap();
+        db::upsert_snapshot(&conn, alice, "android-old-222222", "rime_ice.userdb.txt", d2.len() as i64, "bb", Some(80)).unwrap();
+    }
+
+    // 启动服务：AppState::new 自动执行无损迁移
+    let conn = db::open(&dir.join("test.db")).unwrap();
+    let state = AppState::new(Arc::new(Mutex::new(conn)), Arc::new(dir.clone()), vec![]);
+    let app = api::router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let srv = Server {
+        base: format!("http://{addr}"),
+        data_dir: dir,
+    };
+    seed_account(&srv, "bob", "pass-bob");
+    let ta = login(&srv, "alice", "pass-alice").unwrap();
+    let tb = login(&srv, "bob", "pass-bob").unwrap();
+
+    // 遗留按设备文件已清理，账号共享词库包含两台设备全部词条
+    assert!(!srv.data_dir.join("1/mac-old-111111/rime_ice.userdb.txt").exists());
+    assert!(srv.data_dir.join("1/_shared/rime_ice.userdb.txt").exists());
+    let udb = api_json(&srv, &ta, "/api/account/userdb");
+    assert_eq!(udb["total_files"], 1);
+    assert_eq!(udb["total_entries"], 3);
+
+    // 2. 重装后的新设备（全新 installation_id）直接从 _shared 拉到完整合并词库
+    let new_dev = "android-new-333333";
+    assert_eq!(register_device(&srv, &ta, new_dev), 200);
+    let mut shared_bytes = Vec::new();
+    ureq::get(&format!("{}/api/sync/file/_shared/rime_ice.userdb.txt", srv.base))
+        .set("Authorization", &format!("Bearer {ta}"))
+        .call()
+        .unwrap()
+        .into_reader()
+        .read_to_end(&mut shared_bytes)
+        .unwrap();
+    let text = String::from_utf8(shared_bytes.clone()).unwrap();
+    assert!(text.contains("苹果词"));
+    assert!(text.contains("安卓词"));
+    assert!(text.contains("ni hao \t你好\tc=6 d=5.000000 t=80"));
+
+    // 3. 幂等上传：上传完全相同的词条 → changed = false，sha256 不变
+    let r_same: serde_json::Value = ureq::put(&format!(
+        "{}/api/account/userdb/rime_ice.userdb.txt?installation_id={new_dev}",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {ta}"))
+    .send_bytes(&shared_bytes)
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(r_same["changed"], false);
+
+    // 4. 新设备上传新增词条 + 删除墓碑 → 自动合并进共享词库
+    let delta = concat!(
+        "# Rime user dictionary\n",
+        "#@/db_name\trime_ice\n",
+        "#@/tick\t120\n",
+        "xin ci \t新机词\tc=2 d=2.000000 t=120\n",
+        "mac ci \t苹果词\tc=-1 d=0.000000 t=120\n",
+    );
+    let r_new: serde_json::Value = ureq::put(&format!(
+        "{}/api/sync/file/{new_dev}/rime_ice.userdb.txt",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {ta}"))
+    .send_bytes(delta.as_bytes())
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(r_new["changed"], true);
+    assert_eq!(r_new["entry_count"], 4);
+
+    // 5. 彻底移除所有旧设备记录，共享词库仍然完好无损
+    assert_eq!(
+        code(ureq::delete(&format!("{}/api/devices/mac-old-111111?purge=1", srv.base))
+            .set("Authorization", &format!("Bearer {ta}"))
+            .call()),
+        200
+    );
+    let udb_after = api_json(&srv, &ta, "/api/account/userdb");
+    assert_eq!(udb_after["total_files"], 1);
+    assert_eq!(udb_after["total_entries"], 4);
+
+    // 6. 跨账号隔离：bob 看不到 alice 的共享词库
+    let bob_udb = api_json(&srv, &tb, "/api/account/userdb");
+    assert_eq!(bob_udb["total_files"], 0);
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/sync/file/_shared/rime_ice.userdb.txt", srv.base))
+            .set("Authorization", &format!("Bearer {tb}"))
+            .call()),
+        404
+    );
+
+    // 7. 禁止注册 _shared 作为普通设备 ID
+    assert_eq!(register_device(&srv, &ta, "_shared"), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_account_device_merge_preview_selective_execute_and_isolation() {
+    let srv = spawn_server().await;
+    assert_eq!(admin_init(&srv, "root", "root-password-1"), 200);
+    let t_root = account_login(&srv, "root", "root-password-1").unwrap();
+
+    // 建两个普通账号 alice 与 bob
+    for (u, p) in [("alice", "pw-alice"), ("bob", "pw-bob")] {
+        assert_eq!(
+            code(ureq::post(&format!("{}/api/admin/users", srv.base))
+                .set("Authorization", &format!("Bearer {t_root}"))
+                .send_json(serde_json::json!({ "username": u, "password": p }))),
+            200
+        );
+    }
+
+    let old_dev = "android-pixel-old111";
+    let new_dev = "android-pixel-new222";
+    let bob_dev = "android-bob-333333";
+
+    let ta_old = login_token_with_device(&srv, "alice", "pw-alice", old_dev).unwrap();
+    let ta_console = account_login(&srv, "alice", "pw-alice").unwrap();
+    let tb = login_token_with_device(&srv, "bob", "pw-bob", bob_dev).unwrap();
+
+    // 注册设备（不同名称，用于验证融合绝不覆盖目标设备名）
+    for (tok, id, name, plat) in [
+        (&ta_old, old_dev, "旧Pixel手机", "android"),
+        (&ta_console, new_dev, "新Pixel手机", "android"),
+        (&tb, bob_dev, "Bob手机", "android"),
+    ] {
+        assert_eq!(
+            code(ureq::post(&format!("{}/api/devices", srv.base))
+                .set("Authorization", &format!("Bearer {tok}"))
+                .send_json(serde_json::json!({
+                    "installation_id": id,
+                    "display_name": name,
+                    "platform": plat,
+                }))),
+            200
+        );
+    }
+
+    // 给源设备与目标设备写入各自的 profile 配置备份
+    let src_prof = serde_json::json!({
+        "version": 1,
+        "files": {
+            "heng_options.yaml": "options:\n  traditionalization: true\n",
+            "default.custom.yaml": "patch:\n  schema_list: [rime_ice]\n",
+            "skip.custom.yaml": "patch:\n  ignored: true\n"
+        },
+        "open_mode": "window"
+    });
+    let dst_prof = serde_json::json!({
+        "version": 1,
+        "files": {
+            "heng_options.yaml": "options:\n  traditionalization: false\n",
+            "keep_only_dst.custom.yaml": "patch:\n  keep: true\n"
+        },
+        "open_mode": "browser"
+    });
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/{old_dev}", srv.base))
+            .set("Authorization", &format!("Bearer {ta_console}"))
+            .send_string(&src_prof.to_string())),
+        200
+    );
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/account/profiles/{new_dev}", srv.base))
+            .set("Authorization", &format!("Bearer {ta_console}"))
+            .send_string(&dst_prof.to_string())),
+        200
+    );
+
+    // 源设备推 2 条剪贴板记录 + 1 份共享词库
+    for (i, hash) in ["aaaa1111", "bbbb2222"].iter().enumerate() {
+        assert_eq!(
+            code(ureq::post(&format!("{}/api/clipboard", srv.base))
+                .set("Authorization", &format!("Bearer {ta_old}"))
+                .send_json(serde_json::json!({
+                    "installation_id": old_dev,
+                    "device_name": "旧Pixel手机",
+                    "platform": "android",
+                    "content": format!("e2ee:v1:item{i}"),
+                    "content_hash": hash,
+                }))),
+            200
+        );
+    }
+    assert_eq!(
+        code(ureq::put(&format!("{}/api/sync/file/{old_dev}/rime_ice.userdb.txt", srv.base))
+            .set("Authorization", &format!("Bearer {ta_old}"))
+            .send_bytes(b"# Rime user dictionary\n#@/db_name\trime_ice\n#@/tick\t10\nni hao \t\xe4\xbd\xa0\xe5\xa5\xbd\tc=1 d=1.0 t=10\n")),
+        200
+    );
+
+    // 1. 禁止同设备自融合 & 禁止 root 跨账号融合
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/devices/merge/preview", srv.base))
+            .set("Authorization", &format!("Bearer {ta_console}"))
+            .send_json(serde_json::json!({ "source_id": old_dev, "target_id": old_dev }))),
+        400
+    );
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/admin/devices/merge/preview", srv.base))
+            .set("Authorization", &format!("Bearer {t_root}"))
+            .send_json(serde_json::json!({
+                "account": "alice",
+                "source_id": old_dev,
+                "target_id": bob_dev
+            }))),
+        400
+    );
+
+    // 2. 同账号预览返回准确的配置明细、剪贴板计数与共享词库摘要
+    let preview: serde_json::Value = ureq::post(&format!("{}/api/devices/merge/preview", srv.base))
+        .set("Authorization", &format!("Bearer {ta_console}"))
+        .send_json(serde_json::json!({ "source_id": old_dev, "target_id": new_dev }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(preview["account"], "alice");
+    assert_eq!(preview["profile"]["files"].as_array().unwrap().len(), 3);
+    assert_eq!(preview["profile"]["source_open_mode"], "window");
+    assert_eq!(preview["clipboard"]["source_count"], 2);
+    assert_eq!(preview["shared_userdb"]["file_count"], 1);
+
+    // 3. 选择性融合：仅勾选 default.custom.yaml（不选 heng_options.yaml / skip.custom.yaml / open_mode）+ 迁移剪贴板 + 默认 purge 移除源设备
+    let res: serde_json::Value = ureq::post(&format!("{}/api/devices/merge", srv.base))
+        .set("Authorization", &format!("Bearer {ta_console}"))
+        .send_json(serde_json::json!({
+            "source_id": old_dev,
+            "target_id": new_dev,
+            "profile_files": ["default.custom.yaml"],
+            "merge_open_mode": false,
+            "migrate_clipboard": true,
+            "source_action": "purge"
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["merged_profile_files"], 1);
+    assert_eq!(res["merged_open_mode"], false);
+    assert_eq!(res["migrated_clipboard"], 2);
+    assert_eq!(res["source_action"], "purge");
+
+    // 4. 校验融合结果：
+    // - 源设备已被彻底移除，其设备令牌也已失效
+    let devs = api_json(&srv, &ta_console, "/api/devices");
+    let dev_arr = devs["devices"].as_array().unwrap();
+    assert_eq!(dev_arr.len(), 1);
+    assert_eq!(dev_arr[0]["installation_id"], new_dev);
+    assert_eq!(dev_arr[0]["display_name"], "新Pixel手机", "目标设备名绝不被覆盖");
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/devices", srv.base))
+            .set("Authorization", &format!("Bearer {ta_old}"))
+            .call()),
+        401,
+        "源设备旧令牌应已作废"
+    );
+
+    // - 目标设备配置：仅合入了 default.custom.yaml，原有 heng_options.yaml / keep_only_dst / open_mode 均保持原样
+    let merged_prof: serde_json::Value =
+        api_json(&srv, &ta_console, &format!("/api/account/profiles/{new_dev}"));
+    assert_eq!(merged_prof["files"]["default.custom.yaml"], "patch:\n  schema_list: [rime_ice]\n");
+    assert_eq!(merged_prof["files"]["heng_options.yaml"], "options:\n  traditionalization: false\n");
+    assert_eq!(merged_prof["files"]["keep_only_dst.custom.yaml"], "patch:\n  keep: true\n");
+    assert!(merged_prof["files"].get("skip.custom.yaml").is_none());
+    assert_eq!(merged_prof["open_mode"], "browser");
+    assert_eq!(
+        code(ureq::get(&format!("{}/api/account/profiles/{old_dev}", srv.base))
+            .set("Authorization", &format!("Bearer {ta_console}"))
+            .call()),
+        404,
+        "源设备配置备份应随 purge 清理"
+    );
+
+    // - 剪贴板来源归属已全部改绑到目标设备
+    let clips = api_json(&srv, &ta_console, "/api/clipboard");
+    let items = clips["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|c| c["installation_id"] == new_dev && c["device_name"] == "新Pixel手机"));
+
+    // - 账号共享词库完好保留
+    let udb = api_json(&srv, &ta_console, "/api/account/userdb");
+    assert_eq!(udb["total_files"], 1);
+    assert_eq!(udb["total_entries"], 1);
+}
+
+/// 词库中文名同步与服务端改名锁定 + 服务端导入（独立词库/合并）+ 删除 + 统一长轮询毫秒级实时推送。
+#[tokio::test(flavor = "multi_thread")]
+async fn userdb_chinese_names_server_import_and_realtime_event_poll() {
+    let srv = spawn_server().await;
+    admin_init(&srv, "admin", "admin-root-pass");
+    seed_account(&srv, "alice", "pw-alice");
+    let dev = "macos-mbp-998877";
+    let tok_dev = login_token_with_device(&srv, "alice", "pw-alice", dev).unwrap();
+    let tok_web = account_login(&srv, "alice", "pw-alice").unwrap();
+    assert_eq!(register_device(&srv, &tok_dev, dev), 200);
+
+    // 1. 设备首次上传词库携带中文名 hint（URL 编码）
+    let body_v1 = b"# Rime user dictionary\n#@/db_name\trime_ice\n#@/tick\t10\nni hao \t\xe4\xbd\xa0\xe5\xa5\xbd\tc=2 d=2.0 t=10\n";
+    let up1: serde_json::Value = ureq::put(&format!(
+        "{}/api/sync/file/{dev}/rime_ice.userdb.txt?display_name=%E9%9B%BE%E5%87%87%E6%8B%BC%E9%9F%B3%EF%BC%88%E8%AE%BE%E5%A4%87%E4%B8%8A%E4%BC%A0%EF%BC%89",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {tok_dev}"))
+    .send_bytes(body_v1)
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(up1["display_name"], "雾凇拼音（设备上传）");
+    let rev_after_up1 = up1["userdb_rev"].as_u64().unwrap();
+    assert!(rev_after_up1 > 0);
+
+    // 2. 服务端修改中文名（开启自定义锁定），此后设备再上传带不同 hint 绝不覆盖
+    let ren: serde_json::Value = ureq::post(&format!(
+        "{}/api/account/userdb/rime_ice.userdb.txt/rename",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {tok_web}"))
+    .send_json(serde_json::json!({ "display_name": "我的日常个人词库" }))
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(ren["file"]["display_name"], "我的日常个人词库");
+    assert_eq!(ren["file"]["display_name_custom"], true);
+
+    let body_v2 = b"# Rime user dictionary\n#@/db_name\trime_ice\n#@/tick\t20\nni hao \t\xe4\xbd\xa0\xe5\xa5\xbd\tc=3 d=3.0 t=20\n";
+    let up2: serde_json::Value = ureq::put(&format!(
+        "{}/api/sync/file/{dev}/rime_ice.userdb.txt?display_name=%E8%A6%86%E7%9B%96%E5%B0%9D%E8%AF%95",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {tok_dev}"))
+    .send_bytes(body_v2)
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(
+        up2["display_name"], "我的日常个人词库",
+        "服务端手动改名后，设备端后续上传不得覆盖"
+    );
+
+    // 3. 统一长轮询 timeout=0 瞬时握手返回当前版本号，且未开启剪贴板（watch_clipboard=0）也可订阅词库变更
+    let snap: serde_json::Value = ureq::get(&format!(
+        "{}/api/events/poll?timeout=0&watch_clipboard=0",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {tok_dev}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    let cur_udb_rev = snap["userdb_rev"].as_u64().unwrap();
+    let cur_aux_rev = snap["aux_rev"].as_u64().unwrap();
+    assert_eq!(snap["userdb_changed"], false);
+    assert!(cur_udb_rev >= rev_after_up1);
+
+    // 4. 长轮询挂起等待，服务端导入一份独立 .dict.yaml 词库 → 在线设备 1 秒内收到 userdb_changed=true
+    let poll_base = srv.base.clone();
+    let poll_tok = tok_dev.clone();
+    let t0 = std::time::Instant::now();
+    let poller = std::thread::spawn(move || {
+        ureq::get(&format!(
+            "{poll_base}/api/events/poll?timeout=10&watch_clipboard=0&userdb_rev={cur_udb_rev}&aux_rev={cur_aux_rev}"
+        ))
+        .set("Authorization", &format!("Bearer {poll_tok}"))
+        .call()
+        .unwrap()
+        .into_json::<serde_json::Value>()
+        .unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    let dict_yaml = "---\nname: med_pack\n...\n阿莫西林\ta mo xi lin\t50\n头孢\ttou bao\t30\n";
+    let imp: serde_json::Value = ureq::post(&format!(
+        "{}/api/account/userdb/import?filename=med_pack.dict.yaml&display_name=%E5%8C%BB%E5%AD%A6%E8%AF%8D%E5%BA%93&mode=new",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {tok_web}"))
+    .send_bytes(dict_yaml.as_bytes())
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(imp["ok"], true);
+    assert_eq!(imp["format"], "dict_yaml");
+    assert_eq!(imp["imported_entries"], 2);
+    assert_eq!(imp["file"]["name"], "med_pack.userdb.txt");
+    assert_eq!(imp["file"]["display_name"], "医学词库");
+    assert_eq!(imp["file"]["kind"], "imported");
+    let rev_after_imp = imp["userdb_rev"].as_u64().unwrap();
+    assert!(rev_after_imp > cur_udb_rev);
+
+    let poll_res = poller.join().unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(3),
+        "服务端导入词库应立即唤醒设备长轮询"
+    );
+    assert_eq!(poll_res["userdb_changed"], true);
+    assert_eq!(poll_res["userdb_rev"].as_u64().unwrap(), rev_after_imp);
+    assert_eq!(poll_res["changed"], false);
+
+    // manifest 包含主词库 + 新导入词库，且均携带中文 display_name 与 kind
+    let manifest = api_json(&srv, &tok_dev, "/api/sync/manifest");
+    let shared_files = manifest["shared_files"].as_array().unwrap();
+    assert_eq!(shared_files.len(), 2);
+    assert_eq!(shared_files[0]["name"], "rime_ice.userdb.txt");
+    assert_eq!(shared_files[0]["display_name"], "我的日常个人词库");
+    assert_eq!(shared_files[1]["name"], "med_pack.userdb.txt");
+    assert_eq!(shared_files[1]["display_name"], "医学词库");
+    assert_eq!(shared_files[1]["kind"], "imported");
+
+    // 5. mode=merge 合并导入词条进主词库
+    let merge_yaml = "---\nname: extra\n...\n衡输入法\theng shu ru fa\t10\n";
+    let imp_merge: serde_json::Value = ureq::post(&format!(
+        "{}/api/account/userdb/import?filename=extra.dict.yaml&mode=merge&target=rime_ice.userdb.txt",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {tok_web}"))
+    .send_bytes(merge_yaml.as_bytes())
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(imp_merge["file"]["name"], "rime_ice.userdb.txt");
+    assert_eq!(imp_merge["file"]["entry_count"], 2);
+    let rev_after_merge = imp_merge["userdb_rev"].as_u64().unwrap();
+
+    // 6. 删除导入词库同样立即唤醒长轮询，并从 manifest 中移除
+    let poll_base2 = srv.base.clone();
+    let poll_tok2 = tok_dev.clone();
+    let t1 = std::time::Instant::now();
+    let poller2 = std::thread::spawn(move || {
+        ureq::get(&format!(
+            "{poll_base2}/api/events/poll?timeout=10&watch_clipboard=0&userdb_rev={rev_after_merge}&aux_rev={cur_aux_rev}"
+        ))
+        .set("Authorization", &format!("Bearer {poll_tok2}"))
+        .call()
+        .unwrap()
+        .into_json::<serde_json::Value>()
+        .unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let del: serde_json::Value = ureq::delete(&format!(
+        "{}/api/account/userdb/med_pack.userdb.txt",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {tok_web}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(del["ok"], true);
+    let poll_res2 = poller2.join().unwrap();
+    assert!(t1.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(poll_res2["userdb_changed"], true);
+
+    let manifest2 = api_json(&srv, &tok_dev, "/api/sync/manifest");
+    assert_eq!(manifest2["shared_files"].as_array().unwrap().len(), 1);
+
+    // 7. 服务端修改短语也通过同一长轮询立刻推送 aux_changed=true
+    let rev_udb_now = manifest2["userdb_rev"].as_u64().unwrap();
+    let rev_aux_now = manifest2["aux_rev"].as_u64().unwrap();
+    let poll_base3 = srv.base.clone();
+    let poll_tok3 = tok_dev.clone();
+    let t2 = std::time::Instant::now();
+    let poller3 = std::thread::spawn(move || {
+        ureq::get(&format!(
+            "{poll_base3}/api/events/poll?timeout=10&watch_clipboard=0&userdb_rev={rev_udb_now}&aux_rev={rev_aux_now}"
+        ))
+        .set("Authorization", &format!("Bearer {poll_tok3}"))
+        .call()
+        .unwrap()
+        .into_json::<serde_json::Value>()
+        .unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert_eq!(
+        code(ureq::post(&format!("{}/api/account/phrases", srv.base))
+            .set("Authorization", &format!("Bearer {tok_web}"))
+            .send_json(serde_json::json!({ "code": "heng", "text": "衡输入法", "weight": 100 }))),
+        200
+    );
+    let poll_res3 = poller3.join().unwrap();
+    assert!(t2.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(poll_res3["aux_changed"], true);
+    assert_eq!(poll_res3["userdb_changed"], false);
+
+    // 8. 改名为空串恢复默认中文名
+    let reset: serde_json::Value = ureq::post(&format!(
+        "{}/api/account/userdb/rime_ice.userdb.txt/rename",
+        srv.base
+    ))
+    .set("Authorization", &format!("Bearer {tok_web}"))
+    .send_json(serde_json::json!({ "display_name": "" }))
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(reset["file"]["display_name"], "雾凇拼音（个人词库）");
+    assert_eq!(reset["file"]["display_name_custom"], false);
 }

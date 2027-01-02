@@ -353,6 +353,14 @@ pub struct ManifestDevice {
 pub struct Manifest {
     #[serde(default)]
     pub devices: Vec<ManifestDevice>,
+    /// 新版服务端返回账号级全端共享词库完整清单（哪怕为空数组 `[]` 也存在），
+    /// 客户端据此精确清理本地 `sync/_shared/` 中已被服务端删除的导入词库。
+    #[serde(default)]
+    pub shared_files: Option<Vec<ManifestFile>>,
+    #[serde(default)]
+    pub userdb_rev: u64,
+    #[serde(default)]
+    pub aux_rev: u64,
 }
 
 // ---- 共享状态 ----
@@ -383,6 +391,10 @@ struct Shared {
     clip_last_hash: Mutex<String>,
     /// 云剪贴板高水位 ID（长轮询 `since_id`）。
     clip_latest_id: AtomicI64,
+    /// 账号级共享词库修订号（统一长轮询 `userdb_rev`）。
+    userdb_rev: AtomicU64,
+    /// 账号级短语/个人信息修订号（统一长轮询 `aux_rev`）。
+    aux_rev: AtomicU64,
     clip_poller_started: AtomicBool,
     clip_ctl: Mutex<u64>,
     clip_cv: Condvar,
@@ -415,6 +427,8 @@ impl Shared {
             clip_key_cache: Mutex::new(None),
             clip_last_hash: Mutex::new(String::new()),
             clip_latest_id: AtomicI64::new(0),
+            userdb_rev: AtomicU64::new(0),
+            aux_rev: AtomicU64::new(0),
             clip_poller_started: AtomicBool::new(false),
             clip_ctl: Mutex::new(0),
             clip_cv: Condvar::new(),
@@ -673,8 +687,11 @@ pub fn configure(server_url: &str, username: &str, password: &str) -> Result<(),
         st.installation_id = id;
         st.state = "idle".into();
     }
+    shared.userdb_rev.store(0, Ordering::SeqCst);
+    shared.aux_rev.store(0, Ordering::SeqCst);
     start_timer(shared);
     shared.request_run();
+    maybe_start_clip_poller(shared);
     wake_clip_poller(shared);
     // 登录成功尝试存一份基线配置（if_absent=1：云端已有本机旧备份时不覆盖，
     // 防止固定硬件 ID 设备重装登录后把云端配置盖成空配置）
@@ -694,6 +711,8 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
         start_timer(shared);
         shared.request_run();
     }
+    maybe_start_clip_poller(shared);
+    wake_clip_poller(shared);
     Ok(())
 }
 
@@ -707,6 +726,8 @@ pub fn logout() -> Result<(), String> {
         cfg.enabled = false;
     }
     shared.save_config().map_err(|e| format!("配置保存失败: {e}"))?;
+    shared.userdb_rev.store(0, Ordering::SeqCst);
+    shared.aux_rev.store(0, Ordering::SeqCst);
     shared.set_state("not_configured", None);
     wake_clip_poller(shared);
     Ok(())
@@ -1150,6 +1171,123 @@ fn has_local_self_snapshots(sync_root: &Path, self_id: &str) -> bool {
     })
 }
 
+/// 判断本机槽位 `self_id` 的云端文件是否需要先拉回 `_restore_<self_id>` 参与合并：
+/// - 重装/本地无快照时（`need_self_restore == true`）必拉；
+/// - 本地已有快照但云端 `sha256` 与本机上次导出文件不一致（如服务端执行过设备融合或词库修复）时必拉，
+///   避免随后的 `push_snapshots` 用本机旧快照覆盖云端较新词库。
+fn should_pull_self_file(
+    sync_root: &Path,
+    self_id: &str,
+    file_name: &str,
+    remote_sha256: &str,
+    need_self_restore: bool,
+) -> bool {
+    if need_self_restore || remote_sha256.is_empty() {
+        return true;
+    }
+    let local_self = sync_root.join(self_id).join(file_name);
+    match std::fs::read(&local_self) {
+        Ok(bytes) => sha256_hex(&bytes) != remote_sha256,
+        Err(_) => true,
+    }
+}
+
+/// 当服务端已切换为账号级全端共享词库（manifest 含 `_shared` 槽位）时，
+/// 清理本地 `sync/` 中已废弃的历史他机子目录（保留本机目录、恢复目录与当前有效槽位）。
+fn prune_stale_peer_dirs(
+    sync_root: &Path,
+    self_id: &str,
+    active_slots: &std::collections::HashSet<String>,
+) {
+    let restore_name = format!("_restore_{self_id}");
+    let Ok(rd) = std::fs::read_dir(sync_root) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name == self_id || name == restore_name || active_slots.contains(&name) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(ent.path());
+    }
+}
+
+/// 清理本地 `sync/_shared/` 中已被服务端删除的词库文件（例如用户在控制台删掉了某份导入词库）。
+/// 返回实际移除的文件数量：调用方据此触发 `UserDb::sync_with_dir` 立刻卸掉内存里的只读叠加层。
+fn prune_stale_shared_files(
+    sync_root: &Path,
+    expected: &std::collections::HashSet<String>,
+) -> usize {
+    let shared_dir = sync_root.join("_shared");
+    let Ok(rd) = std::fs::read_dir(&shared_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for ent in rd.flatten() {
+        if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_sync_file(&name) && !expected.contains(&name) && std::fs::remove_file(ent.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 为本地导出的 `.userdb.txt` 生成面向服务端展示的中文名称提示：
+/// 服务端仅在尚未手动改名（`display_name_custom = 0`）时采纳，用户手动改过名后绝不覆盖。
+fn userdb_display_name_hint(file_name: &str) -> Option<String> {
+    let stem = file_name.strip_suffix(".userdb.txt")?;
+    let known = match stem {
+        "rime_ice" => Some("雾凇拼音（个人词库）"),
+        "t9" => Some("中文九键（个人词库）"),
+        "double_pinyin" => Some("自然码双拼（个人词库）"),
+        "double_pinyin_flypy" => Some("小鹤双拼（个人词库）"),
+        "double_pinyin_mspy" => Some("微软双拼（个人词库）"),
+        "double_pinyin_sogou" => Some("搜狗双拼（个人词库）"),
+        "double_pinyin_abc" => Some("智能ABC双拼（个人词库）"),
+        "double_pinyin_jiajia" => Some("拼音加加双拼（个人词库）"),
+        "double_pinyin_ziguang" => Some("紫光双拼（个人词库）"),
+        "luna_pinyin" | "luna_pinyin_simp" | "luna_pinyin_tw" | "luna_quanpin" => {
+            Some("朙月拼音（个人词库）")
+        }
+        "terra_pinyin" => Some("地球拼音（个人词库）"),
+        _ => None,
+    };
+    if let Some(label) = known {
+        return Some(label.to_string());
+    }
+    if let Some(scheme) = heng_engine::InputScheme::from_schema_id(stem) {
+        let base = scheme
+            .display_name()
+            .trim_end_matches(" (Native)")
+            .trim();
+        if !base.is_empty() {
+            return Some(format!("{base}（个人词库）"));
+        }
+    }
+    None
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
 fn pull_snapshots(
     agent: &ureq::Agent,
     base: &str,
@@ -1165,20 +1303,42 @@ fn pull_snapshots(
         .into_json()
         .map_err(|e| SyncError::Other(format!("manifest 解析失败: {e}")))?;
 
+    if manifest.userdb_rev > 0 {
+        shared
+            .userdb_rev
+            .fetch_max(manifest.userdb_rev, Ordering::SeqCst);
+    }
+    if manifest.aux_rev > 0 {
+        shared
+            .aux_rev
+            .fetch_max(manifest.aux_rev, Ordering::SeqCst);
+    }
+
     let sync_root = shared.sync_root();
     let need_self_restore = !has_local_self_snapshots(&sync_root, self_id);
+    let mut has_shared_slot = false;
+    let mut active_slots = std::collections::HashSet::new();
     let mut count = 0usize;
     for dev in &manifest.devices {
-        let target_dir = if dev.installation_id == self_id {
-            if !need_self_restore {
-                continue;
-            }
+        if dev.installation_id == "_shared" && !dev.files.is_empty() {
+            has_shared_slot = true;
+        }
+        if !dev.files.is_empty() {
+            active_slots.insert(dev.installation_id.clone());
+        }
+        let is_self = dev.installation_id == self_id;
+        let target_dir = if is_self {
             restore_dir_for(&sync_root, self_id)
         } else {
             sync_root.join(&dev.installation_id)
         };
         for f in &dev.files {
             if !is_sync_file(&f.name) {
+                continue;
+            }
+            if is_self
+                && !should_pull_self_file(&sync_root, self_id, &f.name, &f.sha256, need_self_restore)
+            {
                 continue;
             }
             let dest = target_dir.join(&f.name);
@@ -1221,6 +1381,17 @@ fn pull_snapshots(
             count += 1;
         }
     }
+    if let Some(ref shared_files) = manifest.shared_files {
+        let expected: std::collections::HashSet<String> = shared_files
+            .iter()
+            .filter(|f| is_sync_file(&f.name))
+            .map(|f| f.name.clone())
+            .collect();
+        count += prune_stale_shared_files(&sync_root, &expected);
+    }
+    if has_shared_slot || manifest.shared_files.is_some() {
+        prune_stale_peer_dirs(&sync_root, self_id, &active_slots);
+    }
     Ok(count)
 }
 
@@ -1246,11 +1417,25 @@ fn push_snapshots(
         if bytes.is_empty() {
             continue;
         }
-        agent
-            .put(&format!("{base}/api/sync/file/{self_id}/{name}"))
+        let url = match userdb_display_name_hint(&name) {
+            Some(hint) => format!(
+                "{base}/api/sync/file/{self_id}/{name}?display_name={}",
+                percent_encode_query(&hint)
+            ),
+            None => format!("{base}/api/sync/file/{self_id}/{name}"),
+        };
+        let resp = agent
+            .put(&url)
             .set("Authorization", auth)
             .send_bytes(&bytes)
             .map_err(|e| classify_http(e, &format!("快照 {name} 上传失败")))?;
+        if let Ok(v) = resp.into_json::<serde_json::Value>() {
+            if let Some(rev) = v.get("userdb_rev").and_then(|x| x.as_u64()) {
+                if rev > 0 {
+                    shared.userdb_rev.fetch_max(rev, Ordering::SeqCst);
+                }
+            }
+        }
         count += 1;
     }
     Ok(count)
@@ -1287,6 +1472,8 @@ struct PhraseMetaStore {
 struct PhraseSyncResp {
     #[serde(default)]
     items: Vec<PhraseSyncItem>,
+    #[serde(default)]
+    aux_rev: u64,
 }
 
 fn default_min_len() -> i32 {
@@ -1663,6 +1850,9 @@ fn sync_custom_phrases(
     let parsed: PhraseSyncResp = resp
         .into_json()
         .map_err(|e| SyncError::Other(format!("短语同步响应解析失败: {e}")))?;
+    if parsed.aux_rev > 0 {
+        shared.aux_rev.fetch_max(parsed.aux_rev, Ordering::SeqCst);
+    }
 
     let merged = merge_phrase_items(local_map, &parsed.items);
 
@@ -1936,7 +2126,7 @@ fn sync_personal_info(
             (plain_json, false)
         };
         let updated_at = now_ms.max(merged.max_updated_at_ms());
-        agent
+        let put_resp = agent
             .put(&format!("{base}/api/account/personal"))
             .set("Authorization", auth)
             .send_json(serde_json::json!({
@@ -1945,6 +2135,13 @@ fn sync_personal_info(
                 "updated_at": updated_at,
             }))
             .map_err(|e| classify_http(e, "上传云端个人信息失败"))?;
+        if let Ok(v) = put_resp.into_json::<serde_json::Value>() {
+            if let Some(rev) = v.get("aux_rev").and_then(|x| x.as_u64()) {
+                if rev > 0 {
+                    shared.aux_rev.fetch_max(rev, Ordering::SeqCst);
+                }
+            }
+        }
     }
 
     Ok(local_changed || need_upload)
@@ -2135,6 +2332,14 @@ struct WireClipboardPollResp {
     latest_id: i64,
     #[serde(default)]
     changed: bool,
+    #[serde(default)]
+    userdb_changed: bool,
+    #[serde(default)]
+    userdb_rev: u64,
+    #[serde(default)]
+    aux_changed: bool,
+    #[serde(default)]
+    aux_rev: u64,
 }
 
 fn derived_clip_key(shared: &Shared, username: &str, passphrase: &str) -> Result<[u8; 32], String> {
@@ -2413,32 +2618,135 @@ fn wake_clip_poller(shared: &'static Shared) {
     shared.clip_cv.notify_all();
 }
 
+fn should_watch_sync_events(cfg: &SyncConfig) -> bool {
+    if !cfg.is_ready() || !cfg.enabled {
+        return false;
+    }
+    // 移动端仅在键盘前台展示（已注册剪贴板监听）时连长轮询，熄屏/收起键盘后零耗电；
+    // 桌面端只要开启了云同步即常驻单条轻量长轮询，服务端导入/删除词库 1~2 秒内即时生效。
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        has_clipboard_handler()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        true
+    }
+}
+
 fn maybe_start_clip_poller(shared: &'static Shared) {
-    // 仅在宿主注册了远程剪贴板回调（如 macOS 自动写入系统剪贴板）时启动后台长轮询；
-    // 移动端按需拉取，不常驻后台 socket。
-    if !has_clipboard_handler() {
+    let cfg = shared.config.lock_unpoisoned();
+    let should_start = has_clipboard_handler() || should_watch_sync_events(&cfg);
+    drop(cfg);
+    if !should_start {
         return;
     }
     if shared.clip_poller_started.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::Builder::new()
-        .name("heng-clip-poll".into())
+        .name("heng-event-poll".into())
         .spawn(move || clip_poller_loop(shared))
         .ok();
 }
 
+/// 收到服务端 `UserdbChanged` 推送后的即时热拉取：
+/// 纯 Rust `heng-engine::UserDb::sync_with_dir` 仅持短暂内存写锁、绝不摧毁当前输入会话，
+/// 因此用户即便正停留在输入框中，也能在 1~2 秒内立刻打出服务端刚导入的新词。
+fn hot_pull_and_merge_userdb(shared: &Shared) {
+    if shared.running.swap(true, Ordering::SeqCst) {
+        // 已有完整同步轮在跑：请求结束后补一轮即可，避免并发写 sync/_shared
+        shared.request_run();
+        return;
+    }
+    struct Guard<'a>(&'a Shared);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.running.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = Guard(shared);
+
+    let cfg = shared.config.lock_unpoisoned().clone();
+    if !cfg.is_ready() || !cfg.enabled {
+        return;
+    }
+    let self_id = shared.status.lock_unpoisoned().installation_id.clone();
+    if self_id.is_empty() {
+        return;
+    }
+    let base = cfg.server_url.trim_end_matches('/');
+    let auth = format!("Bearer {}", cfg.token);
+    let agent = http_agent();
+
+    match pull_snapshots(&agent, base, &auth, &self_id, shared) {
+        Ok(0) => {}
+        Ok(n) => {
+            if let Some(engine) = crate::global::engine_opt() {
+                let _op = crate::global::OP_LOCK.lock_unpoisoned();
+                if let Ok(true) = engine.sync_user_data_blocking() {
+                    let _ = std::fs::remove_dir_all(restore_dir_for(&shared.sync_root(), &self_id));
+                    let _ = std::fs::remove_file(shared.pending_path());
+                    let mut st = shared.status.lock_unpoisoned();
+                    st.last_sync_at = Some(now_unix());
+                    st.last_downloaded = n as i64;
+                    st.state = "ok".into();
+                    st.last_error = None;
+                }
+            }
+        }
+        Err(SyncError::AuthLost(msg)) => {
+            shared.drop_login(&cfg.token, &msg);
+        }
+        Err(_) => {}
+    }
+}
+
+fn hot_sync_aux(shared: &Shared) {
+    let cfg = shared.config.lock_unpoisoned().clone();
+    if !cfg.is_ready() || !cfg.enabled {
+        return;
+    }
+    let base = cfg.server_url.trim_end_matches('/');
+    let auth = format!("Bearer {}", cfg.token);
+    let agent = http_agent();
+    match sync_aux_data(&agent, base, &auth, &cfg, shared) {
+        Ok(()) => {
+            shared.last_aux_sync_at.store(now_unix(), Ordering::Relaxed);
+        }
+        Err(SyncError::AuthLost(msg)) => {
+            shared.drop_login(&cfg.token, &msg);
+        }
+        Err(_) => {}
+    }
+}
+
 fn clip_poller_loop(shared: &'static Shared) {
     let agent = clip_poll_agent();
-    let mut bootstrapped = false;
+    let mut clip_bootstrapped = false;
+    let mut sync_bootstrapped = false;
+    let mut events_poll_supported = true;
+    let mut last_identity = (String::new(), String::new());
+
     loop {
         let cfg = shared.config.lock_unpoisoned().clone();
-        let active = has_clipboard_handler()
+        let identity = (cfg.server_url.clone(), cfg.username.clone());
+        if identity != last_identity {
+            clip_bootstrapped = false;
+            sync_bootstrapped = false;
+            events_poll_supported = true;
+            last_identity = identity;
+        }
+
+        let want_clip = has_clipboard_handler()
             && cfg.is_ready()
             && cfg.clipboard_enabled
             && !cfg.clipboard_passphrase.is_empty();
-        if !active {
-            bootstrapped = false;
+        let want_sync = should_watch_sync_events(&cfg) && events_poll_supported;
+
+        if !want_clip && !want_sync {
+            clip_bootstrapped = false;
+            sync_bootstrapped = false;
             let g = shared.clip_ctl.lock_unpoisoned();
             let _ = shared.clip_cv.wait_timeout(g, Duration::from_secs(30));
             continue;
@@ -2448,8 +2756,8 @@ fn clip_poller_loop(shared: &'static Shared) {
         let base = cfg.server_url.trim_end_matches('/');
         let auth = format!("Bearer {}", cfg.token);
 
-        // 首次接入先同步当前最新高水位，避免重启电脑时把很久以前的旧记录覆盖进剪贴板
-        if !bootstrapped {
+        // 剪贴板首次接入先同步当前最新高水位，避免重启电脑时把很久以前的旧记录覆盖进剪贴板
+        if want_clip && !clip_bootstrapped {
             match http_agent()
                 .get(&format!("{base}/api/clipboard?limit=1"))
                 .set("Authorization", &auth)
@@ -2460,7 +2768,7 @@ fn clip_poller_loop(shared: &'static Shared) {
                         shared
                             .clip_latest_id
                             .fetch_max(list.latest_id, Ordering::SeqCst);
-                        bootstrapped = true;
+                        clip_bootstrapped = true;
                     }
                 }
                 Err(e) => {
@@ -2475,12 +2783,72 @@ fn clip_poller_loop(shared: &'static Shared) {
             }
         }
 
+        // 词库/辅助事件首次接入：若尚未通过 manifest 拿到版本号，先用 timeout=0 纯内存握手取基线；
+        // 移动端收起再打开键盘时进程内存里仍留着上次 rev，不覆盖，从而立刻感知息屏期间的新导入词库。
+        if want_sync && !sync_bootstrapped {
+            if shared.userdb_rev.load(Ordering::SeqCst) == 0
+                && shared.aux_rev.load(Ordering::SeqCst) == 0
+            {
+                match http_agent()
+                    .get(&format!("{base}/api/events/poll?timeout=0&watch_clipboard=0"))
+                    .set("Authorization", &auth)
+                    .call()
+                {
+                    Ok(resp) => {
+                        if let Ok(init_poll) = resp.into_json::<WireClipboardPollResp>() {
+                            if init_poll.userdb_rev > 0 {
+                                shared
+                                    .userdb_rev
+                                    .fetch_max(init_poll.userdb_rev, Ordering::SeqCst);
+                            }
+                            if init_poll.aux_rev > 0 {
+                                shared
+                                    .aux_rev
+                                    .fetch_max(init_poll.aux_rev, Ordering::SeqCst);
+                            }
+                            sync_bootstrapped = true;
+                        }
+                    }
+                    Err(ureq::Error::Status(404, _)) => {
+                        // 老版服务端尚无 /api/events/poll，自动降级为仅在开剪贴板时走 /api/clipboard/poll
+                        events_poll_supported = false;
+                        continue;
+                    }
+                    Err(e) => {
+                        if let SyncError::AuthLost(msg) = classify_http(e, "事件订阅初始化失败") {
+                            shared.drop_login(&cfg.token, &msg);
+                            continue;
+                        }
+                        let g = shared.clip_ctl.lock_unpoisoned();
+                        let _ = shared.clip_cv.wait_timeout(g, Duration::from_secs(5));
+                        continue;
+                    }
+                }
+            } else {
+                sync_bootstrapped = true;
+            }
+        }
+
         let since = shared.clip_latest_id.load(Ordering::SeqCst).max(0);
-        match agent
-            .get(&format!("{base}/api/clipboard/poll?since_id={since}&timeout=25"))
-            .set("Authorization", &auth)
-            .call()
-        {
+        let url = if events_poll_supported {
+            let mut u = format!(
+                "{base}/api/events/poll?timeout=25&watch_clipboard={}",
+                if want_clip { 1 } else { 0 }
+            );
+            if want_clip {
+                u.push_str(&format!("&since_id={since}"));
+            }
+            if want_sync {
+                let u_rev = shared.userdb_rev.load(Ordering::SeqCst);
+                let a_rev = shared.aux_rev.load(Ordering::SeqCst);
+                u.push_str(&format!("&userdb_rev={u_rev}&aux_rev={a_rev}"));
+            }
+            u
+        } else {
+            format!("{base}/api/clipboard/poll?since_id={since}&timeout=25")
+        };
+
+        match agent.get(&url).set("Authorization", &auth).call() {
             Ok(resp) => {
                 let Ok(poll) = resp.into_json::<WireClipboardPollResp>() else {
                     continue;
@@ -2490,7 +2858,27 @@ fn clip_poller_loop(shared: &'static Shared) {
                         .clip_latest_id
                         .fetch_max(poll.latest_id, Ordering::SeqCst);
                 }
-                if !poll.changed || poll.items.is_empty() {
+                if poll.userdb_rev > 0 {
+                    shared
+                        .userdb_rev
+                        .fetch_max(poll.userdb_rev, Ordering::SeqCst);
+                }
+                if poll.aux_rev > 0 {
+                    shared.aux_rev.fetch_max(poll.aux_rev, Ordering::SeqCst);
+                }
+
+                // 1. 服务端共享词库发生导入/删除/更新：立刻热拉取并刷新只读叠加层
+                if want_sync && poll.userdb_changed {
+                    hot_pull_and_merge_userdb(shared);
+                }
+
+                // 2. 服务端自定义短语或个人信息变更：立刻同步生效
+                if want_sync && poll.aux_changed {
+                    hot_sync_aux(shared);
+                }
+
+                // 3. 远端剪贴板新内容到达
+                if !want_clip || !poll.changed || poll.items.is_empty() {
                     continue;
                 }
                 // 重新读取最新配置与密钥（防止长轮询期间用户关闭了开关或改了口令）
@@ -2498,7 +2886,8 @@ fn clip_poller_loop(shared: &'static Shared) {
                 if !cur_cfg.clipboard_enabled || cur_cfg.clipboard_passphrase.is_empty() {
                     continue;
                 }
-                let Ok(key) = derived_clip_key(shared, &cur_cfg.username, &cur_cfg.clipboard_passphrase)
+                let Ok(key) =
+                    derived_clip_key(shared, &cur_cfg.username, &cur_cfg.clipboard_passphrase)
                 else {
                     continue;
                 };
@@ -2522,8 +2911,11 @@ fn clip_poller_loop(shared: &'static Shared) {
                     }
                 }
             }
+            Err(ureq::Error::Status(404, _)) if events_poll_supported => {
+                events_poll_supported = false;
+            }
             Err(e) => {
-                if let SyncError::AuthLost(msg) = classify_http(e, "剪贴板长轮询失败") {
+                if let SyncError::AuthLost(msg) = classify_http(e, "事件长轮询失败") {
                     shared.drop_login(&cfg.token, &msg);
                     continue;
                 }
@@ -2688,6 +3080,24 @@ mod tests {
         )
         .unwrap();
         assert!(has_local_self_snapshots(&sync_root, self_id));
+        let local_sha = sha256_hex(b"# Rime user dictionary\n");
+        // 本地与云端 sha 一致 → 无需重复拉取
+        assert!(!should_pull_self_file(&sync_root, self_id, "rime_ice.userdb.txt", &local_sha, false));
+        // 云端 sha 变化（如服务端做过融合）→ 必须先拉回合并，防止本地旧快照覆盖
+        assert!(should_pull_self_file(&sync_root, self_id, "rime_ice.userdb.txt", "deadbeef", false));
+        // 云端有本机尚不存在的新词库文件 → 必须拉回
+        assert!(should_pull_self_file(&sync_root, self_id, "luna_pinyin.userdb.txt", &local_sha, false));
+
+        // 切到 _shared 共享词库后，清理过期的旧他机目录，保留本机、恢复目录和 _shared
+        std::fs::create_dir_all(sync_root.join("_shared")).unwrap();
+        std::fs::create_dir_all(sync_root.join("old-removed-device")).unwrap();
+        std::fs::create_dir_all(restore_dir_for(&sync_root, self_id)).unwrap();
+        let active: std::collections::HashSet<String> = ["_shared".to_string()].into_iter().collect();
+        prune_stale_peer_dirs(&sync_root, self_id, &active);
+        assert!(sync_root.join(self_id).is_dir());
+        assert!(sync_root.join("_shared").is_dir());
+        assert!(restore_dir_for(&sync_root, self_id).is_dir());
+        assert!(!sync_root.join("old-removed-device").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3033,5 +3443,42 @@ mod tests {
         let (wire, _) = clip_crypto::encrypt_text(&key, &view_json).unwrap();
         let plain = clip_crypto::decrypt_text(&key, &wire).unwrap();
         assert_eq!(plain, view_json);
+    }
+
+    #[test]
+    fn display_name_hint_percent_encoding_and_stale_shared_prune() {
+        assert_eq!(
+            userdb_display_name_hint("rime_ice.userdb.txt").as_deref(),
+            Some("雾凇拼音（个人词库）")
+        );
+        assert_eq!(
+            userdb_display_name_hint("double_pinyin_flypy.userdb.txt").as_deref(),
+            Some("小鹤双拼（个人词库）")
+        );
+        assert_eq!(
+            userdb_display_name_hint("luna_pinyin.userdb.txt").as_deref(),
+            Some("朙月拼音（个人词库）")
+        );
+        assert_eq!(userdb_display_name_hint("custom_unknown.userdb.txt"), None);
+        assert_eq!(percent_encode_query("abc-1_2.3~"), "abc-1_2.3~");
+        assert!(percent_encode_query("雾凇拼音").starts_with('%'));
+
+        let dir = std::env::temp_dir().join(format!(
+            "heng-sync-shared-prune-{}-{}",
+            now_unix(),
+            std::process::id()
+        ));
+        let sync_root = dir.join("sync");
+        let shared_dir = sync_root.join("_shared");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::write(shared_dir.join("rime_ice.userdb.txt"), "keep").unwrap();
+        std::fs::write(shared_dir.join("medical.userdb.txt"), "delete-me").unwrap();
+        let expected: std::collections::HashSet<String> =
+            ["rime_ice.userdb.txt".to_string()].into_iter().collect();
+        let removed = prune_stale_shared_files(&sync_root, &expected);
+        assert_eq!(removed, 1);
+        assert!(shared_dir.join("rime_ice.userdb.txt").is_file());
+        assert!(!shared_dir.join("medical.userdb.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

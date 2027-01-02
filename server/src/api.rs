@@ -28,6 +28,10 @@ use crate::admin;
 use crate::auth;
 use crate::db;
 
+/// 账号级共享词库在 `/api/sync/manifest` 与 `/api/sync/file/{id}/{name}` 中的虚拟槽位名。
+/// 老版客户端把 `_shared` 当成「另一台设备」拉取并合并，天然兼容无需改协议。
+pub const SHARED_USERDB_SLOT: &str = "_shared";
+
 /// 单次词库快照上传体积上限：用户词库快照通常是几十 KB～几 MB，64MB 留足余量。
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// 普通 JSON / 配置备份 / 剪贴板接口的请求体上限（防公开登录口被 64MB 大包占内存）。
@@ -36,15 +40,25 @@ const MAX_JSON_BODY: usize = 1024 * 1024;
 const MAX_CLIPBOARD_CONTENT_BYTES: usize = 384 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClipEventKind {
-    Push,
-    Mutate,
+pub enum AccountEventKind {
+    ClipboardPush,
+    ClipboardMutate,
+    UserdbChanged,
+    AuxChanged,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ClipEvent {
+pub struct AccountEvent {
     pub account_id: i64,
-    pub kind: ClipEventKind,
+    pub kind: AccountEventKind,
+}
+
+/// 每账号内存变更版本号：用于长轮询零 SQLite 查询快速判定与空超时零查库返回。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AccountRevs {
+    pub clip_latest_id: i64,
+    pub userdb_rev: u64,
+    pub aux_rev: u64,
 }
 
 /// 单份设备配置备份的上限：都是几百字节到几 KB 的 YAML/选项，512KB 足够。
@@ -53,6 +67,8 @@ const PROFILE_MAX_BYTES: usize = 512 * 1024;
 const PERSONAL_MAX_BYTES: usize = 512 * 1024;
 /// 单账号最多保留的设备配置备份份数（防任意构造 installation_id 无限写爆库）。
 const MAX_PROFILES_PER_ACCOUNT: i64 = 32;
+/// 单账号最多保留的共享词库文件数（含主词库与独立导入词库，保护移动端内存）。
+const MAX_USERDBS_PER_ACCOUNT: i64 = 32;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -61,8 +77,11 @@ pub struct AppState {
     /// 受信反向代理出口 IP（`HENG_SERVER_TRUSTED_PROXIES`，逗号分隔）：
     /// 登录退避的源 IP 判定用，见 `auth::client_throttle_key`。
     pub trusted_proxies: Vec<IpAddr>,
-    /// 剪贴板变更广播通道：支持各端实时长轮询（`GET /api/clipboard/poll`）。
-    pub clip_tx: broadcast::Sender<ClipEvent>,
+    /// 账号统一事件广播通道（剪贴板 + 共享词库 + 短语/个人信息）：
+    /// 复用单条长轮询连接，毫秒级唤醒，空超时零查库。
+    pub event_tx: broadcast::Sender<AccountEvent>,
+    /// 每账号内存变更版本号（懒初始化，更新时原子递增）。
+    pub revs: Arc<Mutex<HashMap<i64, AccountRevs>>>,
     /// 登录退避表：客户端 `/api/auth/login` 与后台 `/api/account/login` 共用。
     /// 每次请求会 clone `AppState`，所以必须放 `Arc` 里。
     pub throttles: Arc<auth::LoginThrottles>,
@@ -74,14 +93,91 @@ impl AppState {
         data_dir: Arc<PathBuf>,
         trusted_proxies: Vec<IpAddr>,
     ) -> Self {
-        let (clip_tx, _) = broadcast::channel(256);
+        {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = db::migrate_legacy_snapshots_to_shared(&conn, &data_dir);
+        }
+        let (event_tx, _) = broadcast::channel(512);
         Self {
             db,
             data_dir,
             trusted_proxies,
-            clip_tx,
+            event_tx,
+            revs: Arc::new(Mutex::new(HashMap::new())),
             throttles: Arc::new(auth::LoginThrottles::default()),
         }
+    }
+
+    /// 读取账号的内存变更版本号（首次访问按需从 SQLite 种子初始化，之后全程纯内存零查库）。
+    pub fn account_revs(&self, account_id: i64) -> AccountRevs {
+        if let Some(&r) = self.revs.lock().unwrap_or_else(|e| e.into_inner()).get(&account_id) {
+            return r;
+        }
+        let seeded = {
+            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            let clip_latest_id = db::latest_clipboard_id(&conn, account_id).unwrap_or(0);
+            let userdb_max: i64 = db::list_account_userdbs(&conn, account_id)
+                .map(|v| v.iter().map(|u| u.updated_at).max().unwrap_or(0))
+                .unwrap_or(0);
+            AccountRevs {
+                clip_latest_id,
+                userdb_rev: userdb_max.max(0) as u64,
+                aux_rev: 1,
+            }
+        };
+        let mut map = self.revs.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(account_id).or_insert(seeded)
+    }
+
+    pub fn notify_clipboard(&self, account_id: i64, latest_id: Option<i64>, is_push: bool) {
+        let mut r = self.account_revs(account_id);
+        if let Some(id) = latest_id {
+            if id > r.clip_latest_id {
+                r.clip_latest_id = id;
+            }
+        }
+        self.revs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account_id, r);
+        let _ = self.event_tx.send(AccountEvent {
+            account_id,
+            kind: if is_push {
+                AccountEventKind::ClipboardPush
+            } else {
+                AccountEventKind::ClipboardMutate
+            },
+        });
+    }
+
+    pub fn notify_userdb_changed(&self, account_id: i64) -> u64 {
+        let mut r = self.account_revs(account_id);
+        let now = db::now_unix().max(1) as u64;
+        r.userdb_rev = r.userdb_rev.saturating_add(1).max(now);
+        self.revs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account_id, r);
+        let _ = self.event_tx.send(AccountEvent {
+            account_id,
+            kind: AccountEventKind::UserdbChanged,
+        });
+        r.userdb_rev
+    }
+
+    pub fn notify_aux_changed(&self, account_id: i64) -> u64 {
+        let mut r = self.account_revs(account_id);
+        let now = db::now_unix().max(1) as u64;
+        r.aux_rev = r.aux_rev.saturating_add(1).max(now);
+        self.revs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account_id, r);
+        let _ = self.event_tx.send(AccountEvent {
+            account_id,
+            kind: AccountEventKind::AuxChanged,
+        });
+        r.aux_rev
     }
 }
 
@@ -93,6 +189,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/account/password", post(admin::account_password))
         .route("/api/account/session", post(admin::new_session))
         .route("/api/account/logout", post(admin::account_logout))
+        .route("/api/account/userdb", get(list_account_userdb))
+        .route("/api/account/userdb/{name}/rename", post(rename_account_userdb))
         .route("/api/account/profiles", get(list_profiles))
         .route(
             "/api/account/profiles/{installation_id}",
@@ -118,7 +216,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/admin/users", get(admin_list_users).post(admin_create_user))
         .route("/api/admin/users/{name}/passwd", post(admin_change_password))
         .route("/api/admin/users/{name}", delete(admin_delete_user))
+        .route("/api/admin/userdb", get(admin_list_userdb))
         .route("/api/admin/devices", get(admin_list_devices))
+        .route("/api/admin/devices/merge/preview", post(admin_preview_merge_devices))
+        .route("/api/admin/devices/merge", post(admin_merge_devices))
         .route(
             "/api/admin/devices/{installation_id}/revoke",
             post(admin_revoke_device),
@@ -129,20 +230,31 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             admin::admin_auth,
         ));
-    // 词库快照上传单独允许 64MB；其余接口（含公开登录/初始化）统一收紧到 1MB
+    // 词库上传与导入单独允许 64MB；其余接口（含公开登录/初始化）统一收紧到 1MB
     let file_routes = Router::new()
         .route(
             "/api/sync/file/{installation_id}/{name}",
             get(download_file).put(upload_file),
+        )
+        .route("/api/account/userdb/import", post(import_account_userdb))
+        .route(
+            "/api/account/userdb/{name}",
+            get(download_account_userdb)
+                .put(upload_account_userdb)
+                .delete(delete_account_userdb),
         )
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
     let api_routes = Router::new()
         // ---- 客户端 ----
         .route("/api/auth/login", post(login))
         .route("/api/devices", get(list_devices).post(register_device))
+        .route("/api/devices/merge/preview", post(preview_merge_own_devices))
+        .route("/api/devices/merge", post(merge_own_devices))
         .route("/api/devices/{installation_id}", delete(unbind_device))
         .route("/api/devices/{installation_id}/revoke", post(revoke_own_device))
         .route("/api/sync/manifest", get(manifest))
+        // ---- 统一账号事件长轮询（剪贴板 + 共享词库 + 短语/个人信息） ----
+        .route("/api/events/poll", get(clipboard_poll))
         // ---- 跨设备剪贴板（客户端 + Web 控制台共用同一套 Bearer 鉴权） ----
         .route(
             "/api/clipboard",
@@ -600,6 +712,8 @@ async fn upsert_account_phrase(
     let old_ref = old_owned.as_ref().map(|(c, t)| (c.as_str(), t.as_str()));
     let item = db::upsert_account_phrase(&conn, acc.id, &code, &text, weight, old_ref)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    drop(conn);
+    state.notify_aux_changed(acc.id);
     Ok(Json(json!({
         "ok": true,
         "item": phrase_json(&item),
@@ -624,9 +738,14 @@ async fn delete_account_phrase(
     if code.is_empty() || text.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "编码和内容不能为空"));
     }
-    let conn = lock_db(&state);
-    let deleted = db::delete_account_phrase(&conn, acc.id, &code, &text)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let deleted = {
+        let conn = lock_db(&state);
+        db::delete_account_phrase(&conn, acc.id, &code, &text)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    if deleted {
+        state.notify_aux_changed(acc.id);
+    }
     Ok(Json(json!({
         "ok": true,
         "deleted": deleted,
@@ -677,12 +796,16 @@ async fn sync_account_phrases(
             deleted: raw.deleted,
         });
     }
-    let conn = lock_db(&state);
-    let merged = db::sync_account_phrases(&conn, acc.id, &incoming)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let merged = {
+        let conn = lock_db(&state);
+        db::sync_account_phrases(&conn, acc.id, &incoming)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    let revs = state.account_revs(acc.id);
     Ok(Json(json!({
         "items": merged.iter().map(phrase_json).collect::<Vec<_>>(),
         "server_time": db::now_unix_ms(),
+        "aux_rev": revs.aux_rev,
     })))
 }
 
@@ -743,13 +866,17 @@ async fn put_account_personal(
     } else if serde_json::from_str::<Value>(&req.payload).is_err() {
         return Err(err(StatusCode::BAD_REQUEST, "明文个人信息内容不是合法 JSON"));
     }
-    let conn = lock_db(&state);
-    let updated_at = db::put_account_personal(&conn, acc.id, &req.payload, req.encrypted, req.updated_at)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let updated_at = {
+        let conn = lock_db(&state);
+        db::put_account_personal(&conn, acc.id, &req.payload, req.encrypted, req.updated_at)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    let rev = state.notify_aux_changed(acc.id);
     Ok(Json(json!({
         "ok": true,
         "encrypted": req.encrypted,
         "updated_at": updated_at,
+        "aux_rev": rev,
     })))
 }
 
@@ -777,11 +904,14 @@ async fn list_devices(
     let conn = lock_db(&state);
     let devices = db::list_devices(&conn, acc.id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // 每台设备的快照用量：后台「我的设备」卡片要显示文件数与占用
     let stats = db::snapshot_stats(&conn, acc.id).unwrap_or_default();
+    let profs = db::profile_stats_map(&conn, Some(acc.id)).unwrap_or_default();
+    let clips = db::clipboard_counts_by_device(&conn, Some(acc.id)).unwrap_or_default();
     Ok(Json(json!({
         "devices": devices.iter().map(|d| {
             let s = stats.iter().find(|s| s.installation_id == d.installation_id);
+            let prof = profs.get(&(d.account_id, d.installation_id.clone()));
+            let clip_cnt = clips.get(&(d.account_id, d.installation_id.clone())).copied().unwrap_or(0);
             json!({
                 "installation_id": d.installation_id,
                 "display_name": d.display_name,
@@ -792,6 +922,11 @@ async fn list_devices(
                 "revoked_at": d.revoked_at,
                 "file_count": s.map(|s| s.file_count).unwrap_or(0),
                 "total_size": s.map(|s| s.total_size).unwrap_or(0),
+                "has_profile": prof.is_some(),
+                "profile_item_count": prof.map(|p| p.item_count).unwrap_or(0),
+                "profile_size": prof.map(|p| p.size).unwrap_or(0),
+                "profile_updated_at": prof.map(|p| p.updated_at),
+                "clipboard_count": clip_cnt,
             })
         }).collect::<Vec<_>>(),
     })))
@@ -805,6 +940,9 @@ async fn register_device(
     let acc = authed(&state, &headers)?;
     if !valid_installation_id(&req.installation_id) {
         return Err(err(StatusCode::BAD_REQUEST, "installation_id 含非法字符或超长"));
+    }
+    if req.installation_id == SHARED_USERDB_SLOT {
+        return Err(err(StatusCode::BAD_REQUEST, "_shared 为账号共享词库保留标识"));
     }
     let display = if req.display_name.is_empty() {
         req.installation_id.clone()
@@ -896,33 +1034,597 @@ async fn revoke_own_device(
     Ok(Json(json!({ "ok": true, "already_revoked": !changed })))
 }
 
-/// 全部设备的文件清单。客户端自行剔除本机槽位后按 sha256 决定下载。
+// ---- 账号级全端共享词库（统一 LWW 合并 + 中文名 + 多格式导入 + 兼容旧客户端 `/api/sync/*` 协议） ----
+
+struct SharedUserdbSave {
+    sha256: String,
+    size: i64,
+    tick: Option<i64>,
+    entry_count: i64,
+    updated_at: i64,
+    display_name: String,
+    kind: String,
+    changed: bool,
+}
+
+fn sanitize_userdb_display_name(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.chars().count() > 64 {
+        return Err(err(StatusCode::BAD_REQUEST, "词库中文名过长（上限 64 字符）"));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(err(StatusCode::BAD_REQUEST, "词库中文名不能包含控制字符"));
+    }
+    Ok(Some(s.to_string()))
+}
+
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_display_name_hint(
+    headers: &HeaderMap,
+    query_name: Option<&str>,
+) -> Option<String> {
+    let from_query = query_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let candidate = from_query.or_else(|| {
+        headers
+            .get("x-heng-display-name")
+            .and_then(|v| v.to_str().ok())
+            .map(percent_decode_utf8)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })?;
+    if candidate.chars().any(char::is_control) {
+        return None;
+    }
+    Some(candidate.chars().take(64).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_and_save_shared_userdb(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    account_id: i64,
+    file_name: &str,
+    incoming_bytes: &[u8],
+    display_name_hint: Option<&str>,
+    force_custom_name: bool,
+    kind: Option<&str>,
+    replace_existing: bool,
+) -> Result<SharedUserdbSave, ApiError> {
+    let path = db::shared_userdb_path(data_dir, account_id, file_name);
+    let existing_bytes = if replace_existing {
+        None
+    } else {
+        std::fs::read(&path).ok()
+    };
+    let merged = crate::merge::merge_userdb_bytes(existing_bytes.as_deref(), incoming_bytes, file_name);
+    let sha256 = auth_sha256(&merged.bytes);
+    let size = merged.bytes.len() as i64;
+    let entry_count = merged.entry_count as i64;
+
+    if !replace_existing && existing_bytes.is_some() {
+        if let Ok(Some(row)) = db::get_account_userdb(conn, account_id, file_name) {
+            if row.sha256 == sha256 {
+                // 内容未变，但若客户端首次上报了中文名且尚未自定义，顺手补齐中文名
+                let should_update_name = display_name_hint
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|h| !row.display_name_custom && row.display_name != h);
+                if should_update_name || force_custom_name {
+                    let _ = db::upsert_account_userdb(
+                        conn,
+                        account_id,
+                        file_name,
+                        row.size,
+                        &row.sha256,
+                        row.tick,
+                        row.entry_count,
+                        display_name_hint,
+                        force_custom_name,
+                        kind,
+                    );
+                }
+                let fresh = db::get_account_userdb(conn, account_id, file_name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(row);
+                return Ok(SharedUserdbSave {
+                    sha256,
+                    size: fresh.size,
+                    tick: fresh.tick,
+                    entry_count: fresh.entry_count,
+                    updated_at: fresh.updated_at,
+                    display_name: fresh.display_name,
+                    kind: fresh.kind,
+                    changed: false,
+                });
+            }
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("创建共享词库目录失败: {e}")))?;
+    }
+    let tmp = path.with_file_name(format!("{file_name}.uploading"));
+    std::fs::write(&tmp, &merged.bytes)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("写入共享词库失败: {e}")))?;
+    let updated_at = db::upsert_account_userdb(
+        conn,
+        account_id,
+        file_name,
+        size,
+        &sha256,
+        merged.tick,
+        entry_count,
+        display_name_hint,
+        force_custom_name,
+        kind,
+    )
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let fresh = db::get_account_userdb(conn, account_id, file_name)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(SharedUserdbSave {
+        sha256,
+        size,
+        tick: merged.tick,
+        entry_count,
+        updated_at,
+        display_name: fresh
+            .as_ref()
+            .map(|u| u.display_name.clone())
+            .unwrap_or_else(|| db::default_userdb_display_name(file_name)),
+        kind: fresh
+            .as_ref()
+            .map(|u| u.kind.clone())
+            .unwrap_or_else(|| kind.unwrap_or("user").to_string()),
+        changed: true,
+    })
+}
+
+fn account_userdb_json(u: &db::AccountUserdb) -> Value {
+    json!({
+        "name": u.file_name,
+        "display_name": u.display_name,
+        "display_name_custom": u.display_name_custom,
+        "kind": u.kind,
+        "size": u.size,
+        "sha256": u.sha256,
+        "tick": u.tick,
+        "entry_count": u.entry_count,
+        "updated_at": u.updated_at,
+    })
+}
+
+/// GET /api/account/userdb —— 查看当前账号的全端共享词库列表与统计。
+async fn list_account_userdb(
+    State(state): State<AppState>,
+    Extension(acc): Extension<db::Account>,
+) -> Result<Json<Value>, ApiError> {
+    let files = {
+        let conn = lock_db(&state);
+        db::list_account_userdbs(&conn, acc.id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    let revs = state.account_revs(acc.id);
+    let total_size: i64 = files.iter().map(|f| f.size).sum();
+    let total_entries: i64 = files.iter().map(|f| f.entry_count).sum();
+    let last_updated_at = files.iter().map(|f| f.updated_at).max();
+    Ok(Json(json!({
+        "files": files.iter().map(account_userdb_json).collect::<Vec<_>>(),
+        "total_files": files.len(),
+        "total_size": total_size,
+        "total_entries": total_entries,
+        "last_updated_at": last_updated_at,
+        "userdb_rev": revs.userdb_rev,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DownloadUserdbQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+/// GET /api/account/userdb/{name} —— 下载当前账号的共享词库文件。
+async fn download_account_userdb(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<DownloadUserdbQuery>,
+) -> Result<Response, ApiError> {
+    let acc = authed(&state, &headers)?;
+    if !valid_snapshot_name(&name) {
+        return Err(err(StatusCode::BAD_REQUEST, "词库文件名非法"));
+    }
+    let path = db::shared_userdb_path(&state.data_dir, acc.id, &name);
+    let bytes = std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "共享词库不存在"))?;
+    let as_attachment = matches!(q.download.as_deref(), Some("1") | Some("true"));
+    if as_attachment {
+        Ok((
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{name}\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response())
+    } else {
+        Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadUserdbQuery {
+    #[serde(default)]
+    installation_id: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+/// PUT /api/account/userdb/{name} —— 将客户端本地词库 LWW 合并进账号全端共享词库。
+async fn upload_account_userdb(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<UploadUserdbQuery>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    if !valid_snapshot_name(&name) {
+        return Err(err(StatusCode::BAD_REQUEST, "词库文件名非法"));
+    }
+    if body.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "词库内容为空"));
+    }
+    let name_hint = extract_display_name_hint(&headers, q.display_name.as_deref());
+    let saved = {
+        let conn = lock_db(&state);
+        if let Some(inst) = q.installation_id.as_deref().filter(|s| !s.is_empty()) {
+            if !valid_installation_id(inst) || inst == SHARED_USERDB_SLOT {
+                return Err(err(StatusCode::BAD_REQUEST, "installation_id 非法"));
+            }
+            if db::find_device(&conn, acc.id, inst)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .is_none()
+            {
+                return Err(err(StatusCode::NOT_FOUND, "设备未注册，请先 POST /api/devices"));
+            }
+            if db::is_device_revoked(&conn, acc.id, inst)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                return Err(err_device_revoked());
+            }
+        }
+        let saved = merge_and_save_shared_userdb(
+            &conn,
+            &state.data_dir,
+            acc.id,
+            &name,
+            &body,
+            name_hint.as_deref(),
+            false,
+            None,
+            false,
+        )?;
+        if let Some(inst) = q.installation_id.as_deref().filter(|s| !s.is_empty()) {
+            let _ = db::touch_device_synced(&conn, acc.id, inst);
+        }
+        saved
+    };
+    let rev = if saved.changed {
+        state.notify_userdb_changed(acc.id)
+    } else {
+        state.account_revs(acc.id).userdb_rev
+    };
+    Ok(Json(json!({
+        "sha256": saved.sha256,
+        "size": saved.size,
+        "tick": saved.tick,
+        "entry_count": saved.entry_count,
+        "updated_at": saved.updated_at,
+        "display_name": saved.display_name,
+        "kind": saved.kind,
+        "changed": saved.changed,
+        "userdb_rev": rev,
+        "shared": true,
+    })))
+}
+
+#[derive(Deserialize)]
+struct RenameUserdbReq {
+    display_name: String,
+}
+
+/// POST /api/account/userdb/{name}/rename —— 服务端修改共享词库的中文显示名（置自定义锁定，不再被设备覆盖）。
+async fn rename_account_userdb(
+    State(state): State<AppState>,
+    Extension(acc): Extension<db::Account>,
+    Path(name): Path<String>,
+    Json(req): Json<RenameUserdbReq>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_snapshot_name(&name) {
+        return Err(err(StatusCode::BAD_REQUEST, "词库文件名非法"));
+    }
+    let clean = sanitize_userdb_display_name(Some(&req.display_name))?.unwrap_or_default();
+    let updated = {
+        let conn = lock_db(&state);
+        db::rename_account_userdb(&conn, acc.id, &name, &clean)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "词库不存在"))?
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "file": account_userdb_json(&updated),
+    })))
+}
+
+/// DELETE /api/account/userdb/{name} —— 删除一份账号共享词库（并即时通知在线设备移除只读叠加层）。
+async fn delete_account_userdb(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    if !valid_snapshot_name(&name) {
+        return Err(err(StatusCode::BAD_REQUEST, "词库文件名非法"));
+    }
+    let existed = {
+        let conn = lock_db(&state);
+        let existed = db::delete_account_userdb(&conn, acc.id, &name)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let path = db::shared_userdb_path(&state.data_dir, acc.id, &name);
+        let _ = std::fs::remove_file(path);
+        existed
+    };
+    if !existed {
+        return Err(err(StatusCode::NOT_FOUND, "词库不存在"));
+    }
+    let rev = state.notify_userdb_changed(acc.id);
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": name,
+        "userdb_rev": rev,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ImportUserdbQuery {
+    /// 原始文件名（用于识别 .scel / .qcel / .dict.yaml / .userdb.txt 格式与生成默认名）
+    #[serde(default)]
+    filename: Option<String>,
+    /// 用户指定的中文显示名（留空则自动读取细胞词库内置中文名或文件名）
+    #[serde(default)]
+    display_name: Option<String>,
+    /// `"new"`（路线 A 默认：导入为独立只读词库包）或 `"merge"`（并入指定已有词库）
+    #[serde(default)]
+    mode: Option<String>,
+    /// `mode = "merge"` 时的目标词库文件名（如 `rime_ice.userdb.txt`）
+    #[serde(default)]
+    target: Option<String>,
+}
+
+/// POST /api/account/userdb/import —— 服务端导入词库（支持 `.scel`/`.qcel`/`.dict.yaml`/`.userdb.txt`），
+/// 落盘后立刻通过长轮询广播 `UserdbChanged` 通知所有在线设备即时拉取生效。
+async fn import_account_userdb(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ImportUserdbQuery>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    if body.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "上传的词库文件为空"));
+    }
+    let mode = q.mode.as_deref().unwrap_or("new").trim();
+    if mode != "new" && mode != "merge" {
+        return Err(err(StatusCode::BAD_REQUEST, "mode 必须为 new 或 merge"));
+    }
+    let custom_display = sanitize_userdb_display_name(q.display_name.as_deref())?;
+    let orig_name = q
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("imported.dict.yaml");
+
+    let now_tick = db::now_unix().max(1) as u64;
+    let imported = crate::merge::import_dictionary_bytes(
+        &body,
+        orig_name,
+        now_tick,
+        crate::merge::MAX_IMPORT_ENTRIES,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+
+    let (target_file, final_display, force_custom, kind, replace_existing) = if mode == "merge" {
+        let target = q
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rime_ice.userdb.txt")
+            .to_string();
+        if !valid_snapshot_name(&target) {
+            return Err(err(StatusCode::BAD_REQUEST, "目标词库文件名非法"));
+        }
+        (
+            target,
+            custom_display.clone(),
+            custom_display.is_some(),
+            None,
+            false,
+        )
+    } else {
+        let display = custom_display
+            .clone()
+            .unwrap_or_else(|| imported.suggested_display_name.clone());
+        let file = imported.suggested_file_name.clone();
+        if !valid_snapshot_name(&file) {
+            return Err(err(StatusCode::BAD_REQUEST, "生成的词库文件名非法"));
+        }
+        (file, Some(display), true, Some("imported"), true)
+    };
+
+    let saved = {
+        let conn = lock_db(&state);
+        let exists = db::get_account_userdb(&conn, acc.id, &target_file)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .is_some();
+        if !exists {
+            let cnt = db::count_account_userdbs(&conn, acc.id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            if cnt >= MAX_USERDBS_PER_ACCOUNT {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("单账号共享词库数量已达上限（最多 {MAX_USERDBS_PER_ACCOUNT} 份），请先删除不用的导入词库"),
+                ));
+            }
+        }
+        merge_and_save_shared_userdb(
+            &conn,
+            &state.data_dir,
+            acc.id,
+            &target_file,
+            &imported.userdb_bytes,
+            final_display.as_deref(),
+            force_custom,
+            kind,
+            replace_existing,
+        )?
+    };
+
+    let rev = state.notify_userdb_changed(acc.id);
+    Ok(Json(json!({
+        "ok": true,
+        "mode": mode,
+        "format": imported.format,
+        "imported_entries": imported.entry_count,
+        "file": {
+            "name": target_file,
+            "display_name": saved.display_name,
+            "kind": saved.kind,
+            "size": saved.size,
+            "sha256": saved.sha256,
+            "tick": saved.tick,
+            "entry_count": saved.entry_count,
+            "updated_at": saved.updated_at,
+        },
+        "userdb_rev": rev,
+    })))
+}
+
+/// GET /api/admin/userdb —— root 查看全站各账号共享词库汇总。
+async fn admin_list_userdb(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let conn = lock_db(&state);
+    let accounts = db::list_accounts(&conn)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let all = db::list_all_account_userdbs(&conn)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut by_acc: HashMap<i64, Vec<&db::AccountUserdb>> = HashMap::new();
+    for item in &all {
+        by_acc.entry(item.account_id).or_default().push(item);
+    }
+    let out: Vec<Value> = accounts
+        .iter()
+        .map(|a| {
+            let list = by_acc.get(&a.id).cloned().unwrap_or_default();
+            let total_size: i64 = list.iter().map(|f| f.size).sum();
+            let total_entries: i64 = list.iter().map(|f| f.entry_count).sum();
+            let last_updated_at = list.iter().map(|f| f.updated_at).max();
+            json!({
+                "account": a.username,
+                "is_root": a.is_root,
+                "file_count": list.len(),
+                "total_size": total_size,
+                "total_entries": total_entries,
+                "last_updated_at": last_updated_at,
+                "files": list.iter().map(|f| account_userdb_json(f)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "accounts": out })))
+}
+
+/// 词库清单（账号级全端共享模型）：
+/// - 统一返回虚拟 `_shared` 槽位承载本账号的共享词库（老客户端天然把 `_shared` 当远端拉取合并）；
+/// - 同时附带 `shared_files` 数组与已注册设备元数据。
 async fn manifest(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let acc = authed(&state, &headers)?;
-    let conn = lock_db(&state);
-    let devices = db::list_devices(&conn, acc.id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut out = Vec::with_capacity(devices.len());
-    for d in &devices {
-        let snaps = db::list_snapshots(&conn, acc.id, &d.installation_id)
+    let (shared, out) = {
+        let conn = lock_db(&state);
+        let shared = db::list_account_userdbs(&conn, acc.id)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        out.push(json!({
-            "installation_id": d.installation_id,
-            "display_name": d.display_name,
-            "platform": d.platform,
-            "last_sync_at": d.last_sync_at,
-            "files": snaps.iter().map(|s| json!({
-                "name": s.file_name,
-                "size": s.size,
-                "sha256": s.sha256,
-                "tick": s.tick,
-            })).collect::<Vec<_>>(),
-        }));
-    }
-    Ok(Json(json!({ "devices": out })))
+        let devices = db::list_devices(&conn, acc.id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        let mut out = Vec::with_capacity(devices.len() + 1);
+        if !shared.is_empty() {
+            let last_updated = shared.iter().map(|s| s.updated_at).max();
+            out.push(json!({
+                "installation_id": SHARED_USERDB_SLOT,
+                "display_name": "账号共享词库",
+                "platform": "shared",
+                "last_sync_at": last_updated,
+                "files": shared.iter().map(account_userdb_json).collect::<Vec<_>>(),
+            }));
+        }
+        for d in &devices {
+            let snaps = db::list_snapshots(&conn, acc.id, &d.installation_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            out.push(json!({
+                "installation_id": d.installation_id,
+                "display_name": d.display_name,
+                "platform": d.platform,
+                "last_sync_at": d.last_sync_at,
+                "files": snaps.iter().map(|s| json!({
+                    "name": s.file_name,
+                    "size": s.size,
+                    "sha256": s.sha256,
+                    "tick": s.tick,
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        (shared, out)
+    };
+    let revs = state.account_revs(acc.id);
+    Ok(Json(json!({
+        "shared_files": shared.iter().map(account_userdb_json).collect::<Vec<_>>(),
+        "devices": out,
+        "userdb_rev": revs.userdb_rev,
+        "aux_rev": revs.aux_rev,
+    })))
 }
 
 async fn download_file(
@@ -934,7 +1636,12 @@ async fn download_file(
     if !valid_installation_id(&installation_id) || !valid_snapshot_name(&name) {
         return Err(err(StatusCode::BAD_REQUEST, "路径参数非法"));
     }
-    // 只允许下载本账号设备的快照
+    if installation_id == SHARED_USERDB_SLOT {
+        let path = db::shared_userdb_path(&state.data_dir, acc.id, &name);
+        let bytes = std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "共享词库不存在"))?;
+        return Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response());
+    }
+    // 只允许下载本账号设备的快照（未迁移则读旧路径，否则回退读取账号共享词库）
     let conn = lock_db(&state);
     let exists = db::find_device(&conn, acc.id, &installation_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -942,63 +1649,86 @@ async fn download_file(
     if !exists {
         return Err(err(StatusCode::NOT_FOUND, "设备不存在"));
     }
-    let path = db::snapshot_path(&state.data_dir, acc.id, &installation_id, &name);
-    let bytes = std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "快照不存在"))?;
-    Ok((
-        [(header::CONTENT_TYPE, "application/octet-stream")],
-        bytes,
-    )
-        .into_response())
+    let legacy_path = db::snapshot_path(&state.data_dir, acc.id, &installation_id, &name);
+    let bytes = if let Ok(b) = std::fs::read(&legacy_path) {
+        b
+    } else {
+        let shared_path = db::shared_userdb_path(&state.data_dir, acc.id, &name);
+        std::fs::read(&shared_path).map_err(|_| err(StatusCode::NOT_FOUND, "快照不存在"))?
+    };
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
 
-/// 上传 = 整份覆盖本机槽位。sha256 由服务端重算（不信客户端自述值），
-/// tick 从快照头部 `#@/tick` 解析，仅用于管理页面显示。
+#[derive(Deserialize)]
+struct UploadSyncFileQuery {
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+/// 兼容旧客户端的上传路径：校验设备归属与断开状态后，直接词条级 LWW 合并进账号全端共享词库
+/// （不再按设备重复存 N 份），并刷新上传设备的 `last_sync_at`。
 async fn upload_file(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((installation_id, name)): Path<(String, String)>,
+    Query(q): Query<UploadSyncFileQuery>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let acc = authed(&state, &headers)?;
-    if !valid_installation_id(&installation_id) || !valid_snapshot_name(&name) {
+    if !valid_installation_id(&installation_id)
+        || installation_id == SHARED_USERDB_SLOT
+        || !valid_snapshot_name(&name)
+    {
         return Err(err(StatusCode::BAD_REQUEST, "路径参数非法"));
     }
     if body.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "快照内容为空"));
     }
-    let conn = lock_db(&state);
-    // 只允许写本账号已注册设备的槽位
-    if db::find_device(&conn, acc.id, &installation_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .is_none()
-    {
-        return Err(err(StatusCode::NOT_FOUND, "设备未注册，请先 POST /api/devices"));
-    }
-    // 被断开的设备连上传也拒：注册那一步虽然已经拦住，但断开可能发生在
-    // 「已注册、正在上传」之间，这一层保证它不会把数据写进槽位
-    if db::is_device_revoked(&conn, acc.id, &installation_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    {
-        return Err(err_device_revoked());
-    }
-    let sha256 = auth_sha256(&body);
-    let tick = parse_tick(&body);
-    let size = body.len() as i64;
-
-    let path = db::snapshot_path(&state.data_dir, acc.id, &installation_id, &name);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("创建目录失败: {e}")))?;
-    }
-    // 先写临时文件再 rename：避免半份文件被并发下载看到
-    let tmp = path.with_file_name(format!("{name}.uploading"));
-    std::fs::write(&tmp, &body)
-        .and_then(|_| std::fs::rename(&tmp, &path))
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("写入快照失败: {e}")))?;
-
-    db::upsert_snapshot(&conn, acc.id, &installation_id, &name, size, &sha256, tick)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "sha256": sha256, "size": size, "tick": tick })))
+    let name_hint = extract_display_name_hint(&headers, q.display_name.as_deref());
+    let saved = {
+        let conn = lock_db(&state);
+        if db::find_device(&conn, acc.id, &installation_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .is_none()
+        {
+            return Err(err(StatusCode::NOT_FOUND, "设备未注册，请先 POST /api/devices"));
+        }
+        if db::is_device_revoked(&conn, acc.id, &installation_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Err(err_device_revoked());
+        }
+        let saved = merge_and_save_shared_userdb(
+            &conn,
+            &state.data_dir,
+            acc.id,
+            &name,
+            &body,
+            name_hint.as_deref(),
+            false,
+            None,
+            false,
+        )?;
+        db::touch_device_synced(&conn, acc.id, &installation_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        saved
+    };
+    let rev = if saved.changed {
+        state.notify_userdb_changed(acc.id)
+    } else {
+        state.account_revs(acc.id).userdb_rev
+    };
+    Ok(Json(json!({
+        "sha256": saved.sha256,
+        "size": saved.size,
+        "tick": saved.tick,
+        "entry_count": saved.entry_count,
+        "display_name": saved.display_name,
+        "kind": saved.kind,
+        "userdb_rev": rev,
+        "shared": true,
+        "changed": saved.changed,
+    })))
 }
 
 fn auth_sha256(bytes: &[u8]) -> String {
@@ -1006,20 +1736,6 @@ fn auth_sha256(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// 从快照头部取 `#@/tick <n>`。快照级计数器，仅同设备去重用，
-/// **不是**跨设备合并依据（合并按每条词条的 t=）。
-fn parse_tick(bytes: &[u8]) -> Option<i64> {
-    let text = String::from_utf8_lossy(bytes);
-    for line in text.lines().take(16) {
-        if let Some(rest) = line.strip_prefix("#@/tick") {
-            if let Ok(n) = rest.trim().parse::<i64>() {
-                return Some(n);
-            }
-        }
-    }
-    None
 }
 
 // ---- 跨设备剪贴板接口（E2EE 密文透明中转） ----
@@ -1115,10 +1831,7 @@ async fn clipboard_push(
     };
 
     if created_new {
-        let _ = state.clip_tx.send(ClipEvent {
-            account_id: acc.id,
-            kind: ClipEventKind::Push,
-        });
+        state.notify_clipboard(acc.id, Some(item.id), true);
     }
     Ok(Json(json!({
         "item": clipboard_item_json(&item),
@@ -1158,34 +1871,56 @@ async fn clipboard_list(
 #[derive(Deserialize)]
 struct ClipboardPollQuery {
     #[serde(default)]
-    since_id: i64,
+    since_id: Option<i64>,
     #[serde(default)]
     timeout: Option<u64>,
     #[serde(default)]
     watch_mutations: Option<String>,
+    /// 设为 `"0"` / `"false"` 时仅订阅词库/辅助数据变更（未开启剪贴板同步的设备复用同一长轮询）
+    #[serde(default)]
+    watch_clipboard: Option<String>,
+    /// 传入客户端已知的共享词库版本号时，订阅服务端词库变更事件（毫秒级推送）
+    #[serde(default)]
+    userdb_rev: Option<u64>,
+    /// 传入客户端已知的短语/个人信息版本号时，订阅服务端辅助数据变更事件
+    #[serde(default)]
+    aux_rev: Option<u64>,
 }
 
 impl ClipboardPollQuery {
     fn watch_mutations(&self) -> bool {
         matches!(self.watch_mutations.as_deref(), Some("1") | Some("true"))
     }
+    fn watch_clipboard(&self) -> bool {
+        match self.watch_clipboard.as_deref() {
+            Some("0") | Some("false") => false,
+            Some("1") | Some("true") => true,
+            _ => self.since_id.map(|s| s >= 0).unwrap_or(self.userdb_rev.is_none() && self.aux_rev.is_none()),
+        }
+    }
 }
 
-/// 长轮询新剪贴板条目：先订阅广播再查库（杜绝竞态漏唤醒）。
+/// 统一账号事件长轮询（`/api/clipboard/poll` 与 `/api/events/poll` 共用）：
+/// - 先订阅 broadcast 再核对内存版本号（杜绝竞态漏唤醒）
+/// - 空闲超时返回直接读内存版本号，**零 SQLite 锁、零数据库查询**
 async fn clipboard_poll(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<ClipboardPollQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let acc = authed(&state, &headers)?;
+    let instant = q.timeout == Some(0);
     let timeout_secs = q.timeout.unwrap_or(25).clamp(1, 30);
-    let watch_mutations = q.watch_mutations();
-    let since_id = q.since_id.max(0);
+    let watch_clip = q.watch_clipboard();
+    let watch_mutations = watch_clip && q.watch_mutations();
+    let since_id = q.since_id.unwrap_or(0).max(0);
+    let req_userdb_rev = q.userdb_rev;
+    let req_aux_rev = q.aux_rev;
 
-    // 关键顺序：先订阅 broadcast，再查 DB，避免「刚查完就有新推送」导致丢事件
-    let mut rx = state.clip_tx.subscribe();
+    // 关键顺序：先订阅 broadcast，再核对内存版本号，避免「刚查完就有新事件」导致漏唤醒
+    let mut rx = state.event_tx.subscribe();
 
-    let read_delta = |state: &AppState| -> Result<(Vec<db::ClipboardItem>, i64), ApiError> {
+    let read_clip_delta = |state: &AppState| -> Result<(Vec<db::ClipboardItem>, i64), ApiError> {
         let conn = lock_db(state);
         let items = db::list_clipboard_items(&conn, acc.id, Some(since_id), 50)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1194,68 +1929,82 @@ async fn clipboard_poll(
         Ok((items, latest))
     };
 
-    let (initial, latest_id) = read_delta(&state)?;
-    if !initial.is_empty() {
-        return Ok(Json(json!({
-            "items": initial.iter().map(clipboard_item_json).collect::<Vec<_>>(),
+    let build_resp = |items: Vec<db::ClipboardItem>,
+                      latest_id: i64,
+                      mutated: bool,
+                      revs: AccountRevs| {
+        let userdb_changed = req_userdb_rev.is_some_and(|r| revs.userdb_rev > r);
+        let aux_changed = req_aux_rev.is_some_and(|r| revs.aux_rev > r);
+        let clip_changed = !items.is_empty() || mutated;
+        Json(json!({
+            "items": items.iter().map(clipboard_item_json).collect::<Vec<_>>(),
             "latest_id": latest_id,
-            "changed": true,
-            "mutated": false,
-        })));
+            "changed": clip_changed,
+            "mutated": mutated,
+            "userdb_changed": userdb_changed,
+            "userdb_rev": revs.userdb_rev,
+            "aux_changed": aux_changed,
+            "aux_rev": revs.aux_rev,
+        }))
+    };
+
+    let check_now = |state: &AppState, mutated: bool| -> Result<Option<Json<Value>>, ApiError> {
+        let revs = state.account_revs(acc.id);
+        let userdb_hit = req_userdb_rev.is_some_and(|r| revs.userdb_rev > r);
+        let aux_hit = req_aux_rev.is_some_and(|r| revs.aux_rev > r);
+        let clip_maybe = watch_clip && revs.clip_latest_id > since_id;
+        if clip_maybe {
+            let (items, latest) = read_clip_delta(state)?;
+            if !items.is_empty() || mutated || userdb_hit || aux_hit {
+                return Ok(Some(build_resp(items, latest, mutated, revs)));
+            }
+        } else if mutated || userdb_hit || aux_hit {
+            return Ok(Some(build_resp(Vec::new(), revs.clip_latest_id, mutated, revs)));
+        }
+        Ok(None)
+    };
+
+    if let Some(resp) = check_now(&state, false)? {
+        return Ok(resp);
+    }
+    if instant {
+        let revs = state.account_revs(acc.id);
+        return Ok(build_resp(Vec::new(), revs.clip_latest_id, false, revs));
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
-                let (_, latest) = read_delta(&state)?;
-                return Ok(Json(json!({
-                    "items": [],
-                    "latest_id": latest,
-                    "changed": false,
-                    "mutated": false,
-                })));
+                // 空超时：纯内存返回，零 SQLite 锁与查询
+                let revs = state.account_revs(acc.id);
+                return Ok(build_resp(Vec::new(), revs.clip_latest_id, false, revs));
             }
             ev = rx.recv() => {
                 match ev {
                     Ok(e) if e.account_id == acc.id => {
-                        let (items, latest) = read_delta(&state)?;
-                        if !items.is_empty() {
-                            return Ok(Json(json!({
-                                "items": items.iter().map(clipboard_item_json).collect::<Vec<_>>(),
-                                "latest_id": latest,
-                                "changed": true,
-                                "mutated": e.kind == ClipEventKind::Mutate,
-                            })));
-                        }
-                        if watch_mutations && e.kind == ClipEventKind::Mutate {
-                            return Ok(Json(json!({
-                                "items": [],
-                                "latest_id": latest,
-                                "changed": true,
-                                "mutated": true,
-                            })));
+                        let is_mut = watch_mutations && e.kind == AccountEventKind::ClipboardMutate;
+                        let relevant = match e.kind {
+                            AccountEventKind::ClipboardPush => watch_clip,
+                            AccountEventKind::ClipboardMutate => watch_mutations,
+                            AccountEventKind::UserdbChanged => req_userdb_rev.is_some(),
+                            AccountEventKind::AuxChanged => req_aux_rev.is_some(),
+                        };
+                        if relevant {
+                            if let Some(resp) = check_now(&state, is_mut)? {
+                                return Ok(resp);
+                            }
                         }
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let (items, latest) = read_delta(&state)?;
-                        if !items.is_empty() || watch_mutations {
-                            return Ok(Json(json!({
-                                "items": items.iter().map(clipboard_item_json).collect::<Vec<_>>(),
-                                "latest_id": latest,
-                                "changed": !items.is_empty() || watch_mutations,
-                                "mutated": watch_mutations,
-                            })));
+                        if let Some(resp) = check_now(&state, watch_mutations)? {
+                            return Ok(resp);
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
-                        return Ok(Json(json!({
-                            "items": [],
-                            "latest_id": latest_id,
-                            "changed": false,
-                            "mutated": false,
-                        })));
+                        let revs = state.account_revs(acc.id);
+                        return Ok(build_resp(Vec::new(), revs.clip_latest_id, false, revs));
                     }
                 }
             }
@@ -1283,10 +2032,7 @@ async fn clipboard_pin(
     if !updated {
         return Err(err(StatusCode::NOT_FOUND, "剪贴板记录不存在"));
     }
-    let _ = state.clip_tx.send(ClipEvent {
-        account_id: acc.id,
-        kind: ClipEventKind::Mutate,
-    });
+    state.notify_clipboard(acc.id, None, false);
     Ok(Json(json!({ "ok": true, "id": id, "pinned": req.pinned })))
 }
 
@@ -1304,10 +2050,7 @@ async fn clipboard_delete(
     if !removed {
         return Err(err(StatusCode::NOT_FOUND, "剪贴板记录不存在"));
     }
-    let _ = state.clip_tx.send(ClipEvent {
-        account_id: acc.id,
-        kind: ClipEventKind::Mutate,
-    });
+    state.notify_clipboard(acc.id, None, false);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1330,10 +2073,7 @@ async fn clipboard_clear(
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     if deleted > 0 {
-        let _ = state.clip_tx.send(ClipEvent {
-            account_id: acc.id,
-            kind: ClipEventKind::Mutate,
-        });
+        state.notify_clipboard(acc.id, None, false);
     }
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
@@ -1479,6 +2219,8 @@ async fn admin_list_devices(State(state): State<AppState>) -> Result<Json<Value>
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let snap_stats = db::all_snapshot_stats(&conn)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let profs = db::profile_stats_map(&conn, None).unwrap_or_default();
+    let clips = db::clipboard_counts_by_device(&conn, None).unwrap_or_default();
     let out: Vec<Value> = devices
         .iter()
         .map(|d| {
@@ -1486,6 +2228,8 @@ async fn admin_list_devices(State(state): State<AppState>) -> Result<Json<Value>
                 .get(&(d.account_id, d.installation_id.clone()))
                 .copied()
                 .unwrap_or((0, 0));
+            let prof = profs.get(&(d.account_id, d.installation_id.clone()));
+            let clip_cnt = clips.get(&(d.account_id, d.installation_id.clone())).copied().unwrap_or(0);
             json!({
                 "account": name_of.get(&d.account_id).cloned().unwrap_or_default(),
                 "installation_id": d.installation_id,
@@ -1497,6 +2241,11 @@ async fn admin_list_devices(State(state): State<AppState>) -> Result<Json<Value>
                 "revoked_at": d.revoked_at,
                 "file_count": file_count,
                 "total_size": total_size,
+                "has_profile": prof.is_some(),
+                "profile_item_count": prof.map(|p| p.item_count).unwrap_or(0),
+                "profile_size": prof.map(|p| p.size).unwrap_or(0),
+                "profile_updated_at": prof.map(|p| p.updated_at),
+                "clipboard_count": clip_cnt,
             })
         })
         .collect();
@@ -1619,4 +2368,390 @@ async fn admin_unbind_device(
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
     Ok(Json(json!({ "ok": true, "purged": q.purge() })))
+}
+
+// ---- 同账号设备数据融合（预览 + 执行） ----
+
+#[derive(Deserialize)]
+struct MergePreviewReq {
+    #[serde(default)]
+    account: Option<String>,
+    source_id: String,
+    target_id: String,
+}
+
+#[derive(Deserialize)]
+struct MergeExecuteReq {
+    #[serde(default)]
+    account: Option<String>,
+    source_id: String,
+    target_id: String,
+    #[serde(default)]
+    profile_files: Vec<String>,
+    #[serde(default)]
+    merge_open_mode: bool,
+    #[serde(default)]
+    migrate_clipboard: bool,
+    #[serde(default)]
+    legacy_snapshot_files: Vec<String>,
+    #[serde(default = "default_merge_source_action")]
+    source_action: String,
+}
+
+fn default_merge_source_action() -> String {
+    "purge".to_string()
+}
+
+fn resolve_same_account_merge_pair(
+    conn: &Connection,
+    fixed_account: Option<&db::Account>,
+    account_param: Option<&str>,
+    source_id: &str,
+    target_id: &str,
+) -> Result<(db::Account, db::Device, db::Device), ApiError> {
+    if !valid_installation_id(source_id) || !valid_installation_id(target_id) {
+        return Err(err(StatusCode::BAD_REQUEST, "设备 ID 格式非法"));
+    }
+    if source_id == SHARED_USERDB_SLOT || target_id == SHARED_USERDB_SLOT {
+        return Err(err(StatusCode::BAD_REQUEST, "_shared 为账号共享词库保留标识，不能参与设备融合"));
+    }
+    if source_id == target_id {
+        return Err(err(StatusCode::BAD_REQUEST, "源设备与目标设备不能相同"));
+    }
+
+    if let Some(acc) = fixed_account {
+        let src = db::find_device(conn, acc.id, source_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "源设备不存在"))?;
+        let dst = db::find_device(conn, acc.id, target_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "目标设备不存在"))?;
+        return Ok((acc.clone(), src, dst));
+    }
+
+    // root 管理端路径：严格限定同一账号内的两台设备
+    let src = resolve_admin_device(conn, source_id, account_param)?;
+    let acc = db::find_account_by_id(conn, src.account_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "账号不存在"))?;
+    if let Some(dst) = db::find_device(conn, acc.id, target_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        return Ok((acc, src, dst));
+    }
+    // 目标在当前账号找不到时，检查是否属于其他账号以返回明确提示
+    let other_matches = db::find_devices_by_installation_id(conn, target_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !other_matches.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "仅支持同一账号内的设备数据融合"));
+    }
+    Err(err(StatusCode::NOT_FOUND, "目标设备不存在"))
+}
+
+fn device_brief_json(d: &db::Device) -> Value {
+    json!({
+        "installation_id": d.installation_id,
+        "display_name": d.display_name,
+        "platform": d.platform,
+        "last_seen_at": d.last_seen_at,
+        "last_sync_at": d.last_sync_at,
+        "revoked_at": d.revoked_at,
+    })
+}
+
+fn build_merge_preview(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    acc: &db::Account,
+    src: &db::Device,
+    dst: &db::Device,
+) -> Result<Value, ApiError> {
+    // 1. 设备配置备份（profile）逐文件明细
+    let src_prof = db::get_profile(conn, acc.id, &src.installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let dst_prof = db::get_profile(conn, acc.id, &dst.installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let src_summary = src_prof
+        .as_ref()
+        .map(|(p, _)| crate::merge::inspect_profile_json(p))
+        .unwrap_or_default();
+    let dst_summary = dst_prof
+        .as_ref()
+        .map(|(p, _)| crate::merge::inspect_profile_json(p))
+        .unwrap_or_default();
+
+    let profile_files: Vec<Value> = src_summary
+        .files
+        .iter()
+        .map(|(name, size)| {
+            let dst_size = dst_summary.files.get(name).copied();
+            json!({
+                "name": name,
+                "source_size": size,
+                "target_exists": dst_size.is_some(),
+                "target_size": dst_size.unwrap_or(0),
+            })
+        })
+        .collect();
+
+    // 2. 剪贴板来源记录归属
+    let clip_count = db::count_clipboard_items_for_device(conn, acc.id, &src.installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // 3. 遗留按设备快照（正常已自动升级为账号共享词库；若仍有未迁移文件，一并展示可勾选并入）
+    let legacy_snaps = db::list_snapshots(conn, acc.id, &src.installation_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let legacy_json: Vec<Value> = legacy_snaps
+        .iter()
+        .filter_map(|s| {
+            let p = db::snapshot_path(data_dir, acc.id, &src.installation_id, &s.file_name);
+            let bytes = std::fs::read(&p).ok()?;
+            let info = crate::merge::inspect_userdb_bytes(&bytes);
+            Some(json!({
+                "file_name": s.file_name,
+                "source_size": s.size,
+                "source_entries": info.entry_count,
+                "source_bigrams": info.bigram_count,
+                "source_updated_at": s.updated_at,
+            }))
+        })
+        .collect();
+
+    // 4. 账号共享词库摘要（只读展示，明确提示无需按设备融合、删设备不丢）
+    let shared_list = db::list_account_userdbs(conn, acc.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let shared_entries: i64 = shared_list.iter().map(|f| f.entry_count).sum();
+    let shared_size: i64 = shared_list.iter().map(|f| f.size).sum();
+
+    Ok(json!({
+        "account": acc.username,
+        "source": device_brief_json(src),
+        "target": device_brief_json(dst),
+        "profile": {
+            "source_exists": src_prof.is_some(),
+            "source_updated_at": src_prof.as_ref().map(|(_, u)| *u),
+            "target_exists": dst_prof.is_some(),
+            "target_updated_at": dst_prof.as_ref().map(|(_, u)| *u),
+            "files": profile_files,
+            "source_open_mode": src_summary.open_mode,
+            "target_open_mode": dst_summary.open_mode,
+        },
+        "clipboard": {
+            "source_count": clip_count,
+        },
+        "legacy_snapshots": legacy_json,
+        "shared_userdb": {
+            "file_count": shared_list.len(),
+            "total_entries": shared_entries,
+            "total_size": shared_size,
+        },
+    }))
+}
+
+fn execute_device_merge(
+    state: &AppState,
+    conn: &Connection,
+    acc: &db::Account,
+    src: &db::Device,
+    dst: &db::Device,
+    req: &MergeExecuteReq,
+) -> Result<(Value, bool), ApiError> {
+    let source_action = req.source_action.trim();
+    if !matches!(source_action, "purge" | "revoke_wipe" | "keep") {
+        return Err(err(StatusCode::BAD_REQUEST, "source_action 必须为 purge / revoke_wipe / keep"));
+    }
+
+    let wants_profile = !req.profile_files.is_empty() || req.merge_open_mode;
+    let wants_any =
+        wants_profile || req.migrate_clipboard || !req.legacy_snapshot_files.is_empty();
+    if !wants_any && source_action == "keep" {
+        return Err(err(StatusCode::BAD_REQUEST, "请至少勾选一项要融合的数据"));
+    }
+
+    // 预校验所有勾选的遗留快照名与磁盘文件存在性，避免中途失败留半成品
+    let mut legacy_payloads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen_snap = std::collections::BTreeSet::new();
+    for fname in &req.legacy_snapshot_files {
+        if !seen_snap.insert(fname.as_str()) {
+            continue;
+        }
+        if !valid_snapshot_name(fname) {
+            return Err(err(StatusCode::BAD_REQUEST, format!("快照文件名非法：{fname}")));
+        }
+        let p = db::snapshot_path(&state.data_dir, acc.id, &src.installation_id, fname);
+        let bytes = std::fs::read(&p)
+            .map_err(|_| err(StatusCode::NOT_FOUND, format!("源设备快照不存在：{fname}")))?;
+        if !bytes.is_empty() {
+            legacy_payloads.push((fname.clone(), bytes));
+        }
+    }
+
+    // 1. 融合设备配置备份（仅写入勾选的文件 / open_mode，绝不同步设备名称）
+    let mut merged_profile_files = 0usize;
+    let mut merged_open_mode = false;
+    if wants_profile {
+        let Some((src_payload, _)) = db::get_profile(conn, acc.id, &src.installation_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        else {
+            return Err(err(StatusCode::NOT_FOUND, "源设备没有可融合的配置备份"));
+        };
+        let dst_payload = db::get_profile(conn, acc.id, &dst.installation_id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map(|(p, _)| p);
+        let (merged_json, n_files, did_mode) = crate::merge::merge_profile_json(
+            dst_payload.as_deref(),
+            &src_payload,
+            &req.profile_files,
+            req.merge_open_mode,
+            PROFILE_MAX_BYTES,
+        )
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+        if n_files > 0 || did_mode {
+            db::upsert_profile(conn, acc.id, &dst.installation_id, &merged_json)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            merged_profile_files = n_files;
+            merged_open_mode = did_mode;
+        }
+    }
+
+    // 2. 迁移源设备剪贴板来源归属到目标设备
+    let mut migrated_clipboard = 0usize;
+    if req.migrate_clipboard {
+        migrated_clipboard = db::migrate_clipboard_device(
+            conn,
+            acc.id,
+            &src.installation_id,
+            &dst.installation_id,
+            &dst.display_name,
+            &dst.platform,
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    // 3. 若有遗留设备槽位快照被勾选，并入账号级共享词库
+    let mut merged_legacy_snapshots = 0usize;
+    for (fname, bytes) in &legacy_payloads {
+        merge_and_save_shared_userdb(conn, &state.data_dir, acc.id, fname, bytes, None, false, None, false)?;
+        merged_legacy_snapshots += 1;
+    }
+
+    // 4. 融合后处理源设备（默认 purge：彻底移除旧设备记录与残留文件，不动账号共享词库）
+    match source_action {
+        "purge" => {
+            db::delete_snapshots_of(conn, acc.id, &src.installation_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let _ = std::fs::remove_dir_all(db::device_dir(&state.data_dir, acc.id, &src.installation_id));
+            db::delete_tokens_for_device(conn, acc.id, &src.installation_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            db::delete_profile(conn, acc.id, &src.installation_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            db::delete_device(conn, src.id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        "revoke_wipe" => {
+            db::delete_snapshots_of(conn, acc.id, &src.installation_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let _ = std::fs::remove_dir_all(db::device_dir(&state.data_dir, acc.id, &src.installation_id));
+            db::delete_tokens_for_device(conn, acc.id, &src.installation_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            db::revoke_device(conn, acc.id, &src.installation_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        _ => {}
+    }
+
+    let body = json!({
+        "ok": true,
+        "account": acc.username,
+        "source_id": src.installation_id,
+        "target_id": dst.installation_id,
+        "merged_profile_files": merged_profile_files,
+        "merged_open_mode": merged_open_mode,
+        "migrated_clipboard": migrated_clipboard,
+        "merged_legacy_snapshots": merged_legacy_snapshots,
+        "source_action": source_action,
+    });
+    Ok((body, migrated_clipboard > 0))
+}
+
+async fn preview_merge_own_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MergePreviewReq>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    let conn = lock_db(&state);
+    let (acc, src, dst) =
+        resolve_same_account_merge_pair(&conn, Some(&acc), None, &req.source_id, &req.target_id)?;
+    let preview = build_merge_preview(&conn, &state.data_dir, &acc, &src, &dst)?;
+    Ok(Json(preview))
+}
+
+async fn merge_own_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MergeExecuteReq>,
+) -> Result<Json<Value>, ApiError> {
+    let acc = authed(&state, &headers)?;
+    let (body, clip_mutated, acc_id) = {
+        let conn = lock_db(&state);
+        let (acc, src, dst) = resolve_same_account_merge_pair(
+            &conn,
+            Some(&acc),
+            None,
+            &req.source_id,
+            &req.target_id,
+        )?;
+        let (body, clip_mutated) = execute_device_merge(&state, &conn, &acc, &src, &dst, &req)?;
+        (body, clip_mutated, acc.id)
+    };
+    if clip_mutated {
+        state.notify_clipboard(acc_id, None, false);
+    }
+    if body["merged_legacy_snapshots"].as_u64().unwrap_or(0) > 0 {
+        state.notify_userdb_changed(acc_id);
+    }
+    Ok(Json(body))
+}
+
+async fn admin_preview_merge_devices(
+    State(state): State<AppState>,
+    Json(req): Json<MergePreviewReq>,
+) -> Result<Json<Value>, ApiError> {
+    let conn = lock_db(&state);
+    let (acc, src, dst) = resolve_same_account_merge_pair(
+        &conn,
+        None,
+        req.account.as_deref(),
+        &req.source_id,
+        &req.target_id,
+    )?;
+    let preview = build_merge_preview(&conn, &state.data_dir, &acc, &src, &dst)?;
+    Ok(Json(preview))
+}
+
+async fn admin_merge_devices(
+    State(state): State<AppState>,
+    Json(req): Json<MergeExecuteReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (body, clip_mutated, acc_id) = {
+        let conn = lock_db(&state);
+        let (acc, src, dst) = resolve_same_account_merge_pair(
+            &conn,
+            None,
+            req.account.as_deref(),
+            &req.source_id,
+            &req.target_id,
+        )?;
+        let (body, clip_mutated) = execute_device_merge(&state, &conn, &acc, &src, &dst, &req)?;
+        (body, clip_mutated, acc.id)
+    };
+    if clip_mutated {
+        state.notify_clipboard(acc_id, None, false);
+    }
+    if body["merged_legacy_snapshots"].as_u64().unwrap_or(0) > 0 {
+        state.notify_userdb_changed(acc_id);
+    }
+    Ok(Json(body))
 }

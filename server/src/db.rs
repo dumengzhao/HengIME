@@ -99,6 +99,40 @@ pub struct AccountPersonal {
     pub updated_at: i64,
 }
 
+/// 账号级全端共享词库（每账号每词库名一份，多端上传时自动词条级 LWW 合并）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountUserdb {
+    pub account_id: i64,
+    pub file_name: String,
+    pub display_name: String,
+    pub display_name_custom: bool,
+    /// `"user"`（个人学习词库，如 `rime_ice.userdb.txt`）或 `"imported"`（服务端独立导入的只读叠加词库）。
+    pub kind: String,
+    pub size: i64,
+    pub sha256: String,
+    pub tick: Option<i64>,
+    pub entry_count: i64,
+    pub updated_at: i64,
+}
+
+/// 常见词库文件名的内置中文默认名兜底（老客户端未上报中文名时使用）。
+pub fn default_userdb_display_name(file_name: &str) -> String {
+    let stem = file_name.strip_suffix(".userdb.txt").unwrap_or(file_name);
+    match stem {
+        "rime_ice" => "雾凇拼音（个人词库）".to_string(),
+        "double_pinyin_flypy" => "小鹤双拼".to_string(),
+        "double_pinyin" => "自然码双拼".to_string(),
+        "double_pinyin_mspy" => "微软双拼".to_string(),
+        "double_pinyin_abc" => "智能 ABC 双拼".to_string(),
+        "double_pinyin_sogou" => "搜狗双拼".to_string(),
+        "double_pinyin_ziguang" => "紫光双拼".to_string(),
+        "double_pinyin_jiajia" => "拼音加加双拼".to_string(),
+        "t9" => "中文九键".to_string(),
+        "luna_pinyin" => "朙月拼音".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// 单账号自定义短语有效条目上限。
 pub const MAX_PHRASES_PER_ACCOUNT: usize = 5000;
 
@@ -196,6 +230,20 @@ CREATE TABLE IF NOT EXISTS account_personal (
   encrypted   INTEGER NOT NULL DEFAULT 0,
   updated_at  INTEGER NOT NULL
 );
+-- 账号级全端共享词库（每账号每词库文件一份；多端上传时自动词条级 LWW 合并，删除或重装设备不丢词库）。
+CREATE TABLE IF NOT EXISTS account_userdb (
+  account_id          INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  file_name           TEXT    NOT NULL,
+  display_name        TEXT    NOT NULL DEFAULT '',
+  display_name_custom INTEGER NOT NULL DEFAULT 0,
+  kind                TEXT    NOT NULL DEFAULT 'user',
+  size                INTEGER NOT NULL,
+  sha256              TEXT    NOT NULL,
+  tick                INTEGER,
+  entry_count         INTEGER NOT NULL DEFAULT 0,
+  updated_at          INTEGER NOT NULL,
+  PRIMARY KEY (account_id, file_name)
+);
 "#;
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -231,6 +279,19 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     // 令牌归属设备：断开设备时按它删令牌。老库补列后历史令牌是 NULL，不绑定设备
     // （升级前签发的令牌无法追溯归属；下次登录会换成带设备的新令牌）
     let _ = conn.execute("ALTER TABLE token ADD COLUMN installation_id TEXT", []);
+    // 共享词库中文名与类型列（兼容已创建的旧表）
+    let _ = conn.execute(
+        "ALTER TABLE account_userdb ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE account_userdb ADD COLUMN display_name_custom INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE account_userdb ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'",
+        [],
+    );
     conn.execute(
         "UPDATE account SET is_root = 1
          WHERE id = (SELECT MIN(id) FROM account)
@@ -327,9 +388,10 @@ pub fn update_password(
     Ok(())
 }
 
-/// 删除账号及其全部从属数据（clipboard/profile/phrase/personal/token/snapshot/device 行）。文件由调用方删。
+/// 删除账号及其全部从属数据（userdb/clipboard/profile/phrase/personal/token/snapshot/device 行）。文件由调用方删。
 pub fn delete_account(conn: &Connection, account_id: i64) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM account_userdb WHERE account_id = :i", named_params! { ":i": account_id })?;
     tx.execute("DELETE FROM account_phrase WHERE account_id = :i", named_params! { ":i": account_id })?;
     tx.execute("DELETE FROM account_personal WHERE account_id = :i", named_params! { ":i": account_id })?;
     tx.execute("DELETE FROM clipboard_item WHERE account_id = :i", named_params! { ":i": account_id })?;
@@ -652,6 +714,21 @@ pub fn touch_device_seen(conn: &Connection, device_id: i64) -> rusqlite::Result<
     Ok(())
 }
 
+/// 刷新设备最近同步与在线时间（账号级共享词库上传时调用）。
+pub fn touch_device_synced(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<()> {
+    let now = now_unix();
+    conn.execute(
+        "UPDATE device SET last_sync_at = :now, last_seen_at = :now
+         WHERE account_id = :a AND installation_id = :i",
+        named_params! { ":now": now, ":a": account_id, ":i": installation_id },
+    )?;
+    Ok(())
+}
+
 /// 解绑设备：删行。调用方负责删磁盘文件与快照行。
 pub fn delete_device(conn: &Connection, device_id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM device WHERE id = :i", named_params! { ":i": device_id })?;
@@ -844,7 +921,8 @@ pub fn admin_stats(conn: &Connection, now: i64) -> rusqlite::Result<AdminStats> 
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN revoked_at IS NULL AND last_seen_at >= ?1 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN last_sync_at >= ?2 THEN 1 ELSE 0 END), 0),
-                COALESCE((SELECT SUM(size) FROM snapshot), 0)
+                COALESCE((SELECT SUM(size) FROM account_userdb), 0)
+                  + COALESCE((SELECT SUM(size) FROM snapshot), 0)
          FROM device",
         [now - 300, now - 86_400],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -858,13 +936,106 @@ pub fn account_stats(conn: &Connection, account_id: i64, now: i64) -> rusqlite::
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN revoked_at IS NULL AND last_seen_at >= ?2 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN last_sync_at >= ?3 THEN 1 ELSE 0 END), 0),
-                COALESCE((SELECT SUM(size) FROM snapshot WHERE account_id = ?1), 0)
+                COALESCE((SELECT SUM(size) FROM account_userdb WHERE account_id = ?1), 0)
+                  + COALESCE((SELECT SUM(size) FROM snapshot WHERE account_id = ?1), 0)
          FROM device
          WHERE account_id = ?1",
         [account_id, now - 300, now - 86_400],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     Ok(AdminStats { total_devices: total, online_devices: online, active_24h: active, total_size_bytes: bytes })
+}
+
+/// 单台设备的配置备份摘要（供设备列表批量聚合，避免 N+1）。
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceProfileStat {
+    pub item_count: usize,
+    pub size: i64,
+    pub updated_at: i64,
+}
+
+/// 按 `(account_id, installation_id)` 批量汇总各设备的配置备份信息。
+pub fn profile_stats_map(
+    conn: &Connection,
+    account_id: Option<i64>,
+) -> rusqlite::Result<HashMap<(i64, String), DeviceProfileStat>> {
+    let mut map = HashMap::new();
+    let mut push = |aid: i64, inst: String, payload: String, updated_at: i64| {
+        let summary = crate::merge::inspect_profile_json(&payload);
+        let item_count = summary.files.len() + usize::from(summary.open_mode.is_some());
+        map.insert(
+            (aid, inst),
+            DeviceProfileStat {
+                item_count,
+                size: payload.len() as i64,
+                updated_at,
+            },
+        );
+    };
+    if let Some(aid) = account_id {
+        let mut stmt = conn.prepare(
+            "SELECT account_id, installation_id, payload, updated_at FROM profile WHERE account_id = :a",
+        )?;
+        let rows = stmt.query_map(named_params! { ":a": aid }, |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+        })?;
+        for row in rows {
+            let (a, i, p, u) = row?;
+            push(a, i, p, u);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT account_id, installation_id, payload, updated_at FROM profile",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+        })?;
+        for row in rows {
+            let (a, i, p, u) = row?;
+            push(a, i, p, u);
+        }
+    }
+    Ok(map)
+}
+
+/// 按 `(account_id, installation_id)` 批量汇总各设备未过期的云剪贴板记录条数。
+pub fn clipboard_counts_by_device(
+    conn: &Connection,
+    account_id: Option<i64>,
+) -> rusqlite::Result<HashMap<(i64, String), i64>> {
+    let now = now_unix();
+    let mut map = HashMap::new();
+    if let Some(aid) = account_id {
+        prune_expired_clipboard(conn, aid, now)?;
+        let mut stmt = conn.prepare(
+            "SELECT account_id, installation_id, COUNT(*) FROM clipboard_item
+             WHERE account_id = :a GROUP BY account_id, installation_id",
+        )?;
+        let rows = stmt.query_map(named_params! { ":a": aid }, |r| {
+            Ok(((r.get::<_, i64>(0)?, r.get::<_, String>(1)?), r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+    } else {
+        conn.execute(
+            "DELETE FROM clipboard_item WHERE pinned = 0 AND expires_at IS NOT NULL AND expires_at <= :now",
+            named_params! { ":now": now },
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT account_id, installation_id, COUNT(*) FROM clipboard_item
+             GROUP BY account_id, installation_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(((r.get::<_, i64>(0)?, r.get::<_, String>(1)?), r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+    }
+    Ok(map)
 }
 
 // ---- 跨设备剪贴板（零知识密文存储） ----
@@ -1052,6 +1223,44 @@ pub fn count_clipboard_items(conn: &Connection, account_id: i64) -> rusqlite::Re
         "SELECT COUNT(*) FROM clipboard_item WHERE account_id = :a",
         named_params! { ":a": account_id },
         |r| r.get(0),
+    )
+}
+
+/// 统计指定设备名下当前未过期的剪贴板记录条数（设备融合预览用）。
+pub fn count_clipboard_items_for_device(
+    conn: &Connection,
+    account_id: i64,
+    installation_id: &str,
+) -> rusqlite::Result<i64> {
+    prune_expired_clipboard(conn, account_id, now_unix())?;
+    conn.query_row(
+        "SELECT COUNT(*) FROM clipboard_item WHERE account_id = :a AND installation_id = :i",
+        named_params! { ":a": account_id, ":i": installation_id },
+        |r| r.get(0),
+    )
+}
+
+/// 将源设备名下的剪贴板来源归属迁移到目标设备（仅限同账号）。
+pub fn migrate_clipboard_device(
+    conn: &Connection,
+    account_id: i64,
+    source_installation_id: &str,
+    target_installation_id: &str,
+    target_display_name: &str,
+    target_platform: &str,
+) -> rusqlite::Result<usize> {
+    prune_expired_clipboard(conn, account_id, now_unix())?;
+    conn.execute(
+        "UPDATE clipboard_item
+         SET installation_id = :tid, device_name = :tname, platform = :tplat
+         WHERE account_id = :a AND installation_id = :sid",
+        named_params! {
+            ":tid": target_installation_id,
+            ":tname": target_display_name,
+            ":tplat": target_platform,
+            ":a": account_id,
+            ":sid": source_installation_id,
+        },
     )
 }
 
@@ -1346,9 +1555,300 @@ pub fn has_account_personal(conn: &Connection, account_id: i64) -> rusqlite::Res
     Ok(v != 0)
 }
 
+// ---- 账号级全端共享词库（每账号每词库文件一份） ----
+
+const USERDB_COLS: &str =
+    "account_id, file_name, display_name, display_name_custom, kind, size, sha256, tick, entry_count, updated_at";
+
+fn row_to_account_userdb(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountUserdb> {
+    let file_name: String = r.get(1)?;
+    let raw_display: String = r.get(2)?;
+    let display_name = if raw_display.trim().is_empty() {
+        default_userdb_display_name(&file_name)
+    } else {
+        raw_display
+    };
+    let raw_kind: String = r.get(4)?;
+    let kind = if raw_kind.trim().is_empty() {
+        "user".to_string()
+    } else {
+        raw_kind
+    };
+    Ok(AccountUserdb {
+        account_id: r.get(0)?,
+        file_name,
+        display_name,
+        display_name_custom: r.get::<_, i64>(3)? != 0,
+        kind,
+        size: r.get(5)?,
+        sha256: r.get(6)?,
+        tick: r.get(7)?,
+        entry_count: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+/// 写入或更新一份账号级共享词库元数据。
+/// - `display_name_hint`：设备端上报或导入时建议的中文名；若该词库已被用户在服务端手动改名
+///   （`display_name_custom = 1`），则**绝不覆盖**用户自定义的中文名（除非 `force_custom_name = true`）。
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_account_userdb(
+    conn: &Connection,
+    account_id: i64,
+    file_name: &str,
+    size: i64,
+    sha256: &str,
+    tick: Option<i64>,
+    entry_count: i64,
+    display_name_hint: Option<&str>,
+    force_custom_name: bool,
+    kind: Option<&str>,
+) -> rusqlite::Result<i64> {
+    let now = now_unix();
+    let existing = get_account_userdb(conn, account_id, file_name)?;
+    let clean_hint = display_name_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (final_name, final_custom) = match (&existing, force_custom_name, clean_hint) {
+        (_, true, Some(h)) => (h.to_string(), true),
+        (Some(ex), false, _) if ex.display_name_custom => (ex.display_name.clone(), true),
+        (_, false, Some(h)) => (h.to_string(), false),
+        (Some(ex), _, None) => (ex.display_name.clone(), ex.display_name_custom),
+        (None, _, None) => (default_userdb_display_name(file_name), false),
+    };
+    let final_kind = match (kind, &existing) {
+        (Some(k), _) if !k.trim().is_empty() => k.to_string(),
+        (None, Some(ex)) => ex.kind.clone(),
+        _ => "user".to_string(),
+    };
+
+    conn.execute(
+        "INSERT INTO account_userdb
+           (account_id, file_name, display_name, display_name_custom, kind, size, sha256, tick, entry_count, updated_at)
+         VALUES (:a, :f, :dn, :dc, :k, :s, :h, :t, :e, :now)
+         ON CONFLICT (account_id, file_name) DO UPDATE SET
+           display_name = excluded.display_name,
+           display_name_custom = excluded.display_name_custom,
+           kind = excluded.kind,
+           size = excluded.size,
+           sha256 = excluded.sha256,
+           tick = excluded.tick,
+           entry_count = excluded.entry_count,
+           updated_at = excluded.updated_at",
+        named_params! {
+            ":a": account_id,
+            ":f": file_name,
+            ":dn": final_name,
+            ":dc": if final_custom { 1 } else { 0 },
+            ":k": final_kind,
+            ":s": size,
+            ":h": sha256,
+            ":t": tick,
+            ":e": entry_count,
+            ":now": now,
+        },
+    )?;
+    Ok(now)
+}
+
+/// 服务端手动修改共享词库的中文显示名；传空串时恢复默认名并解除自定义锁定。
+pub fn rename_account_userdb(
+    conn: &Connection,
+    account_id: i64,
+    file_name: &str,
+    new_display_name: &str,
+) -> rusqlite::Result<Option<AccountUserdb>> {
+    if get_account_userdb(conn, account_id, file_name)?.is_none() {
+        return Ok(None);
+    }
+    let trimmed = new_display_name.trim();
+    let (name, custom) = if trimmed.is_empty() {
+        (default_userdb_display_name(file_name), 0i64)
+    } else {
+        (trimmed.to_string(), 1i64)
+    };
+    let now = now_unix();
+    conn.execute(
+        "UPDATE account_userdb
+         SET display_name = :dn, display_name_custom = :dc, updated_at = :now
+         WHERE account_id = :a AND file_name = :f",
+        named_params! {
+            ":dn": name,
+            ":dc": custom,
+            ":now": now,
+            ":a": account_id,
+            ":f": file_name,
+        },
+    )?;
+    get_account_userdb(conn, account_id, file_name)
+}
+
+/// 删除一份账号共享词库元数据（磁盘文件由调用方删）。
+pub fn delete_account_userdb(
+    conn: &Connection,
+    account_id: i64,
+    file_name: &str,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "DELETE FROM account_userdb WHERE account_id = :a AND file_name = :f",
+        named_params! { ":a": account_id, ":f": file_name },
+    )?;
+    Ok(n > 0)
+}
+
+pub fn count_account_userdbs(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM account_userdb WHERE account_id = :a",
+        named_params! { ":a": account_id },
+        |r| r.get(0),
+    )
+}
+
+pub fn list_account_userdbs(
+    conn: &Connection,
+    account_id: i64,
+) -> rusqlite::Result<Vec<AccountUserdb>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {USERDB_COLS} FROM account_userdb
+         WHERE account_id = :a
+         ORDER BY CASE WHEN kind = 'user' THEN 0 ELSE 1 END, file_name ASC"
+    ))?;
+    let rows = stmt.query_map(named_params! { ":a": account_id }, row_to_account_userdb)?;
+    rows.collect()
+}
+
+pub fn list_all_account_userdbs(conn: &Connection) -> rusqlite::Result<Vec<AccountUserdb>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {USERDB_COLS} FROM account_userdb
+         ORDER BY account_id ASC, CASE WHEN kind = 'user' THEN 0 ELSE 1 END, file_name ASC"
+    ))?;
+    let rows = stmt.query_map([], row_to_account_userdb)?;
+    rows.collect()
+}
+
+pub fn get_account_userdb(
+    conn: &Connection,
+    account_id: i64,
+    file_name: &str,
+) -> rusqlite::Result<Option<AccountUserdb>> {
+    conn.query_row(
+        &format!(
+            "SELECT {USERDB_COLS} FROM account_userdb WHERE account_id = :a AND file_name = :f"
+        ),
+        named_params! { ":a": account_id, ":f": file_name },
+        row_to_account_userdb,
+    )
+    .optional()
+}
+
+/// 启动无损迁移：把老版本按设备存放的 `snapshot` 行与磁盘 `*.userdb.txt` 全部词条级合并进
+/// 账号级共享词库（`account_userdb` + `<data_dir>/<account_id>/_shared/<file_name>`），
+/// 合并落盘完成后清理旧的按设备重复快照。
+pub fn migrate_legacy_snapshots_to_shared(
+    conn: &Connection,
+    data_dir: &Path,
+) -> rusqlite::Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT account_id, installation_id, file_name FROM snapshot
+         ORDER BY account_id ASC, file_name ASC, updated_at ASC",
+    )?;
+    let legacy_rows: Vec<(i64, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if legacy_rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut groups: std::collections::BTreeMap<(i64, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (aid, inst, fname) in &legacy_rows {
+        groups
+            .entry((*aid, fname.clone()))
+            .or_default()
+            .push(inst.clone());
+    }
+
+    let mut migrated = 0usize;
+    for ((aid, fname), insts) in groups {
+        let dest = shared_userdb_path(data_dir, aid, &fname);
+        let mut acc_bytes: Option<Vec<u8>> = std::fs::read(&dest).ok();
+        let mut merged_meta = None;
+        let mut merged_any = false;
+        for inst in &insts {
+            let legacy_path = snapshot_path(data_dir, aid, inst, &fname);
+            let Ok(src_bytes) = std::fs::read(&legacy_path) else {
+                continue;
+            };
+            if src_bytes.is_empty() {
+                continue;
+            }
+            let m = crate::merge::merge_userdb_bytes(acc_bytes.as_deref(), &src_bytes, &fname);
+            acc_bytes = Some(m.bytes.clone());
+            merged_meta = Some(m);
+            merged_any = true;
+        }
+        if merged_any {
+            if let (Some(bytes), Some(meta)) = (acc_bytes, merged_meta) {
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = dest.with_file_name(format!("{fname}.migrating"));
+                if std::fs::write(&tmp, &bytes)
+                    .and_then(|_| std::fs::rename(&tmp, &dest))
+                    .is_ok()
+                {
+                    use sha2::{Digest, Sha256};
+                    let mut h = Sha256::new();
+                    h.update(&bytes);
+                    let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                    upsert_account_userdb(
+                        conn,
+                        aid,
+                        &fname,
+                        bytes.len() as i64,
+                        &sha,
+                        meta.tick,
+                        meta.entry_count as i64,
+                        None,
+                        false,
+                        Some("user"),
+                    )?;
+                    migrated += 1;
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    continue;
+                }
+            }
+        }
+        // 清理已并入共享词库的旧按设备快照行与磁盘文件
+        for inst in &insts {
+            let _ = conn.execute(
+                "DELETE FROM snapshot WHERE account_id = :a AND installation_id = :i AND file_name = :f",
+                named_params! { ":a": aid, ":i": inst, ":f": &fname },
+            );
+            let legacy_path = snapshot_path(data_dir, aid, inst, &fname);
+            let _ = std::fs::remove_file(&legacy_path);
+            let legacy_dir = device_dir(data_dir, aid, inst);
+            let _ = std::fs::remove_dir(&legacy_dir);
+        }
+    }
+    Ok(migrated)
+}
+
 // ---- 磁盘文件路径 ----
 
-/// 快照本体落点：`<data_dir>/<account_id>/<installation_id>/<file_name>`。
+/// 账号级共享词库目录：`<data_dir>/<account_id>/_shared`。
+pub fn shared_userdb_dir(data_dir: &Path, account_id: i64) -> PathBuf {
+    data_dir.join(account_id.to_string()).join("_shared")
+}
+
+/// 账号级共享词库文件落点：`<data_dir>/<account_id>/_shared/<file_name>`。
+pub fn shared_userdb_path(data_dir: &Path, account_id: i64, file_name: &str) -> PathBuf {
+    shared_userdb_dir(data_dir, account_id).join(file_name)
+}
+
+/// 遗留按设备快照落点：`<data_dir>/<account_id>/<installation_id>/<file_name>`。
 /// 调用方必须已校验 installation_id 与 file_name 的字符集（防目录穿越）。
 pub fn snapshot_path(data_dir: &Path, account_id: i64, installation_id: &str, file_name: &str) -> PathBuf {
     data_dir

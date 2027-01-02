@@ -1153,6 +1153,291 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
 }
 .check-row input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
 
+/* ============ 账号共享词库 & 设备融合确认页 ============ */
+.shared-dict-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.shared-dict-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.shared-dict-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: var(--teal-soft);
+  color: var(--brand-teal);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.shared-dict-icon svg { width: 20px; height: 20px; }
+.shared-dict-files {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.shared-file-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.shared-file-info {
+  min-width: 0;
+  flex: 1;
+}
+.shared-file-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.shared-file-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.shared-file-sub code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0 5px;
+}
+.shared-file-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.dict-kind-user {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--teal-soft);
+  color: var(--brand-teal);
+}
+.dict-kind-imported {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.14);
+  color: #818cf8;
+}
+.dict-dropzone {
+  border: 1.5px dashed var(--border-2, var(--border));
+  border-radius: 10px;
+  padding: 16px 14px;
+  background: var(--surface-2);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.dict-dropzone:hover, .dict-dropzone.dragover {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.dict-mode-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 6px;
+}
+.dict-mode-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  cursor: pointer;
+}
+.dict-mode-opt input { margin-top: 3px; accent-color: var(--accent); }
+.dict-mode-opt strong { display: block; font-size: 13px; color: var(--text); }
+.dict-mode-opt span { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+.merge-back-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.merge-back-row h2 { margin: 0; font-size: 20px; font-weight: 700; }
+.merge-back-row p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+.merge-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+}
+.merge-dev-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 14px 16px;
+}
+.merge-dev-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .02em;
+  color: var(--muted);
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.merge-dev-label .tag-src { color: var(--warn); }
+.merge-dev-label .tag-dst { color: var(--success); }
+.merge-select {
+  width: 100%;
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  margin-bottom: 8px;
+}
+.merge-select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.merge-swap-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.merge-group {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.merge-group:last-child { margin-bottom: 0; }
+.merge-group-head {
+  background: var(--surface-2);
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.merge-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  transition: background .12s;
+}
+.merge-item:last-child { border-bottom: none; }
+.merge-item:hover { background: var(--surface-hover); }
+.merge-item input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.merge-item-main { min-width: 0; flex: 1; }
+.merge-item-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  word-break: break-all;
+}
+.merge-item-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.merge-radio-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.merge-radio-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 12px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.merge-radio-opt:hover { border-color: var(--border-strong); }
+.merge-radio-opt.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.merge-radio-opt input[type="radio"] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+.merge-radio-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.merge-radio-desc { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
+.merge-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-sm);
+}
+.merge-action-summary { font-size: 13px; color: var(--text-2); }
+.merge-action-summary b { color: var(--text); }
+@media (max-width: 780px) {
+  .merge-pair { grid-template-columns: 1fr; }
+  .merge-swap-wrap { flex-direction: row; justify-content: center; }
+  .merge-radio-grid { grid-template-columns: 1fr; }
+}
+
 .clip-compose-box {
   width: 100%;
   min-height: 86px;
@@ -1515,7 +1800,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
     <button class="nav-item" data-tab="phrases" onclick="showTab('phrases')">自定义短语</button>
     <button class="nav-item" data-tab="personal" onclick="showTab('personal')">个人信息</button>
     <button class="nav-item" data-tab="users" onclick="showTab('users')">用户</button>
-    <button class="nav-item" data-tab="records" onclick="showTab('records')">同步快照</button>
+    <button class="nav-item" data-tab="records" onclick="showTab('records')">共享词库</button>
     <button class="nav-item" data-tab="pwd" onclick="showTab('pwd')">安全与连接</button>
   </div>
 
@@ -1556,7 +1841,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
       </button>
       <button class="nav-item" data-tab="records" onclick="showTab('records')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-        <span>同步快照</span>
+        <span>共享词库</span>
       </button>
       <button class="nav-item" data-tab="pwd" onclick="showTab('pwd')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
@@ -1623,9 +1908,9 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
         </div>
         <div class="kpi-card">
           <div>
-            <div class="kpi-label">快照总占用</div>
+            <div class="kpi-label">共享词库占用</div>
             <div class="kpi-value" id="kpi-size">0 B</div>
-            <div class="kpi-sub">用户词库磁盘存储</div>
+            <div class="kpi-sub">账号级全端共享词库</div>
           </div>
           <div class="kpi-icon amber">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
@@ -1638,7 +1923,7 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
         <div class="page-head">
           <div>
             <h2>设备管理</h2>
-            <p id="dev-subtitle">查看所有客户端绑定状态，可按需踢下线或清空云端快照槽位</p>
+            <p id="dev-subtitle">查看客户端绑定状态、共享词库概要，或将重装旧设备数据融合到新设备</p>
           </div>
           <div class="page-head-actions">
             <button class="btn" onclick="refreshCurrent()">
@@ -1647,6 +1932,14 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
             </button>
           </div>
         </div>
+
+        <!-- 当前账号全端共享词库状态 -->
+        <div class="panel" id="shared-userdb-panel">
+          <div class="panel-body" id="shared-userdb-body">
+            <div class="loading-state" style="padding:8px 0">正在加载账号共享词库…</div>
+          </div>
+        </div>
+
         <div class="panel">
           <div class="panel-bar">
             <div class="toolbar">
@@ -1663,6 +1956,104 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
           </div>
           <div id="dev-body" class="panel-body"><div class="loading-state">正在加载设备列表…</div></div>
           <div id="dev-pager"></div>
+        </div>
+      </section>
+
+      <!-- ========== 设备子视图：融合确认页 ========== -->
+      <section id="pane-merge" hidden>
+        <div class="merge-back-row">
+          <button class="btn btn-icon" onclick="closeDeviceMergeView()" aria-label="返回设备列表" title="返回设备列表">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <div>
+            <h2>设备数据融合确认</h2>
+            <p id="merge-subtitle">将同账号下旧设备的配置备份与关联记录融合到目标设备</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-bar">
+            <span class="panel-title">1. 确认源设备与目标设备（仅限同一账号）</span>
+            <span class="badge badge-neutral" id="merge-account-badge"></span>
+          </div>
+          <div class="panel-body">
+            <div class="merge-pair">
+              <div class="merge-dev-card">
+                <div class="merge-dev-label">
+                  <span class="tag-src">源设备（数据迁出）</span>
+                  <span id="merge-src-status"></span>
+                </div>
+                <div id="merge-src-summary"></div>
+              </div>
+              <div class="merge-swap-wrap">
+                <button class="btn btn-sm" id="merge-swap-btn" onclick="swapMergeDevices()" title="对调源设备与目标设备">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                  对调
+                </button>
+              </div>
+              <div class="merge-dev-card">
+                <div class="merge-dev-label">
+                  <span class="tag-dst">目标设备（融合至此处）</span>
+                  <span id="merge-dst-status"></span>
+                </div>
+                <select id="merge-target-select" class="merge-select" onchange="onMergeTargetChange()"></select>
+                <div id="merge-dst-summary"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-bar">
+            <label class="check-row" style="margin:0;cursor:pointer;font-size:14px;font-weight:600;color:var(--text)">
+              <input type="checkbox" id="merge-select-all" onchange="toggleMergeSelectAll(this.checked)" style="width:16px;height:16px;accent-color:var(--accent)">
+              <span>2. 全选要融合到目标设备的信息</span>
+            </label>
+            <span class="badge badge-neutral" id="merge-selected-badge">已选 0 / 0 项</span>
+          </div>
+          <div class="panel-body">
+            <div id="merge-items-body"><div class="loading-state">正在加载可融合数据明细…</div></div>
+            <div class="info-banner" id="merge-shared-note" style="margin:14px 0 0"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-bar">
+            <span class="panel-title">3. 融合后源设备处理方式</span>
+          </div>
+          <div class="panel-body">
+            <div class="merge-radio-grid" id="merge-action-group">
+              <label class="merge-radio-opt on" data-action="purge">
+                <input type="radio" name="merge-source-action" value="purge" checked onchange="onMergeActionChange()">
+                <div>
+                  <div class="merge-radio-title">彻底移除源设备（推荐）</div>
+                  <div class="merge-radio-desc">清理旧设备令牌、配置备份与设备记录，消除重装产生的重复设备；账号共享词库不受影响。</div>
+                </div>
+              </label>
+              <label class="merge-radio-opt" data-action="revoke_wipe">
+                <input type="radio" name="merge-source-action" value="revoke_wipe" onchange="onMergeActionChange()">
+                <div>
+                  <div class="merge-radio-title">断开并保留墓碑</div>
+                  <div class="merge-radio-desc">作废旧设备令牌并标记「已断开」，防止未卸载的旧设备日后自动重连回来。</div>
+                </div>
+              </label>
+              <label class="merge-radio-opt" data-action="keep">
+                <input type="radio" name="merge-source-action" value="keep" onchange="onMergeActionChange()">
+                <div>
+                  <div class="merge-radio-title">保留源设备不动</div>
+                  <div class="merge-radio-desc">仅把勾选的数据融合到目标设备，源设备与原有记录保持不变。</div>
+                </div>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="merge-action-bar">
+          <div class="merge-action-summary" id="merge-footer-summary">请选择要融合的信息</div>
+          <div style="display:flex;gap:8px">
+            <button class="btn" onclick="closeDeviceMergeView()">取消</button>
+            <button class="btn btn-primary" id="btn-confirm-merge" onclick="submitDeviceMerge()">确认融合</button>
+          </div>
         </div>
       </section>
 
@@ -1916,12 +2307,12 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
         </div>
       </section>
 
-      <!-- ========== 标签 3：同步快照 ========== -->
+      <!-- ========== 标签 3：共享词库与同步记录 ========== -->
       <section id="pane-records" hidden>
         <div class="page-head">
           <div>
-            <h2>同步快照</h2>
-            <p>按最近同步时间排序展示各设备的云端快照槽位与磁盘占用</p>
+            <h2>共享词库与同步记录</h2>
+            <p>账号级全端共享词库存储汇总，以及各设备最近同步活跃状态</p>
           </div>
           <div class="page-head-actions">
             <button class="btn" onclick="loadRecords(false)">
@@ -1931,11 +2322,20 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
           </div>
         </div>
         <div class="panel">
+          <div class="panel-bar">
+            <span class="panel-title">各账号全端共享词库</span>
+          </div>
           <div class="info-banner">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-            <span>服务端为每台设备保留最新一份词库快照槽位，不留历史流水；多端词频与自造词合并由各端衡输入法在本地自动完成。</span>
+            <span>词库与自定义短语、个人信息一致，采用账号级全端共享存储；多端上传时服务端自动按词条级 LWW 无损合并，重装或移除设备不会丢失任何词频。</span>
           </div>
-          <div id="rec-body" class="panel-body tight" style="margin-top:14px"><div class="loading-state">正在加载同步记录…</div></div>
+          <div id="rec-userdb-body" class="panel-body tight" style="margin-top:14px"><div class="loading-state">正在加载共享词库汇总…</div></div>
+        </div>
+        <div class="panel">
+          <div class="panel-bar">
+            <span class="panel-title">设备同步活跃记录</span>
+          </div>
+          <div id="rec-body" class="panel-body tight"><div class="loading-state">正在加载同步记录…</div></div>
           <div id="rec-pager"></div>
         </div>
       </section>
@@ -2853,14 +3253,15 @@ function preloadUserCount() {
 function showTab(name) {
   if (!IS_ROOT && (name === "users" || name === "records")) name = "devices";
   ACTIVE_TAB = name;
-  for (const t of ["devices", "clip", "phrases", "personal", "users", "records", "pwd"]) {
-    $("pane-" + t).hidden = t !== name;
+  for (const t of ["devices", "merge", "clip", "phrases", "personal", "users", "records", "pwd"]) {
+    const el = $("pane-" + t);
+    if (el) el.hidden = t !== name;
   }
   document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
     btn.classList.toggle("on", btn.dataset.tab === name);
   });
   if (name !== "clip") stopClipPolling();
-  if (name === "devices") loadDevices(true);
+  if (name === "devices") { loadSharedUserdb(); loadDevices(true); }
   if (name === "clip") enterClipTab();
   if (name === "phrases") loadPhrases(true);
   if (name === "personal") enterPersonalTab();
@@ -2870,7 +3271,7 @@ function showTab(name) {
 
 function refreshCurrent() {
   loadStats();
-  if (ACTIVE_TAB === "devices") loadDevices(false);
+  if (ACTIVE_TAB === "devices") { loadSharedUserdb(); loadDevices(false); }
   else if (ACTIVE_TAB === "clip") loadClipboard(false);
   else if (ACTIVE_TAB === "phrases") loadPhrases(false);
   else if (ACTIVE_TAB === "personal") loadPersonal(false);
@@ -2925,6 +3326,327 @@ function renderPagerInto(containerId, p, key, onPageChange) {
   });
 }
 
+// ---------- 账号全端共享词库 ----------
+let CACHED_SHARED_USERDBS = [];
+
+async function loadSharedUserdb() {
+  const host = $("shared-userdb-body");
+  if (!host) return;
+  try {
+    const data = await api("/api/account/userdb");
+    const files = data.files || [];
+    CACHED_SHARED_USERDBS = files;
+    const totalEntries = Number(data.total_entries) || 0;
+    const totalSize = Number(data.total_size) || 0;
+    const updated = data.last_updated_at ? fmtRelative(data.last_updated_at) : "尚未同步";
+    host.innerHTML = `
+      <div class="shared-dict-wrap">
+        <div class="shared-dict-meta">
+          <div class="shared-dict-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          </div>
+          <div>
+            <div style="font-size:14.5px;font-weight:600;color:var(--text)">
+              我的账号共享词库（全端自动同步）
+              <span class="badge badge-online" style="margin-left:6px">${files.length} 份词库 · ${totalEntries.toLocaleString()} 词条</span>
+            </div>
+            <div style="font-size:12.5px;color:var(--muted);margin-top:2px">
+              总占用 ${esc(fmtSize(totalSize))} · 最近更新 ${esc(updated)} · 导入或删除词库后在线设备数秒内自动生效
+            </div>
+          </div>
+        </div>
+        <div>
+          <button class="btn btn-primary btn-sm" data-import-userdb="1">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            导入词库
+          </button>
+        </div>
+      </div>
+      ${files.length ? `<div class="shared-dict-files">` + files.map((f) => {
+        const isImported = f.kind === "imported";
+        const label = f.display_name || f.name;
+        const kindBadge = isImported
+          ? `<span class="dict-kind-imported">导入词库</span>`
+          : `<span class="dict-kind-user">个人词库</span>`;
+        return `
+        <div class="shared-file-card">
+          <div class="shared-file-info">
+            <div class="shared-file-title">
+              <span>${esc(label)}</span>
+              ${kindBadge}
+            </div>
+            <div class="shared-file-sub">
+              <code title="同步文件名">${esc(f.name)}</code>
+              <span>${(Number(f.entry_count) || 0).toLocaleString()} 词条</span>
+              <span>·</span>
+              <span>${esc(fmtSize(f.size))}</span>
+              ${f.updated_at ? `<span>·</span><span title="${esc(fmtTime(f.updated_at))}">${esc(fmtRelative(f.updated_at))}</span>` : ""}
+            </div>
+          </div>
+          <div class="shared-file-actions">
+            <button class="btn btn-sm" data-rename-userdb="${esc(f.name)}" title="修改中文显示名">改名</button>
+            <button class="btn btn-sm" data-dl-userdb="${esc(f.name)}">下载</button>
+            <button class="btn btn-sm btn-danger" data-del-userdb="${esc(f.name)}">删除</button>
+          </div>
+        </div>`;
+      }).join("") + `</div>` : `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);font-size:12.5px;color:var(--muted)">暂无云端词库。设备登录后会自动上传个人词库，你也可以点击右上角「导入词库」直接导入搜狗/QQ 细胞词库或 Rime 词典。</div>`}`;
+  } catch (e) {
+    host.innerHTML = `<div style="font-size:12.5px;color:var(--muted)">共享词库加载失败：${esc(e.message || "未知错误")}</div>`;
+  }
+}
+
+$("shared-userdb-body").addEventListener("click", (e) => {
+  if (e.target.closest("button[data-import-userdb]")) {
+    openImportUserdbModal();
+    return;
+  }
+  const renameBtn = e.target.closest("button[data-rename-userdb]");
+  if (renameBtn) {
+    openRenameUserdbModal(renameBtn.dataset.renameUserdb);
+    return;
+  }
+  const delBtn = e.target.closest("button[data-del-userdb]");
+  if (delBtn) {
+    confirmDeleteUserdb(delBtn.dataset.delUserdb);
+    return;
+  }
+  const dlBtn = e.target.closest("button[data-dl-userdb]");
+  if (dlBtn) downloadSharedUserdb(dlBtn.dataset.dlUserdb);
+});
+
+function openRenameUserdbModal(name) {
+  const item = CACHED_SHARED_USERDBS.find((f) => f.name === name);
+  const currentName = item ? (item.display_name || item.name) : name;
+  modal.open({
+    title: "修改词库中文名",
+    body: `
+      <p>为 <code>${esc(name)}</code> 设置易识别的中文显示名。手动改名后，设备端后续同步不会覆盖你的命名；留空保存则恢复默认中文名。</p>
+      <div class="field" style="margin-top:10px">
+        <label for="modal-userdb-name">中文显示名</label>
+        <input id="modal-userdb-name" class="input" type="text" maxlength="64" value="${esc(currentName)}" placeholder="例如：医学专业词库、雾凇拼音（个人词库）">
+      </div>
+    `,
+    actions: [
+      { label: "取消" },
+      {
+        label: "保存",
+        kind: "primary",
+        onClick: async () => {
+          const val = ($("modal-userdb-name")?.value || "").trim();
+          try {
+            const res = await api("/api/account/userdb/" + encodeURIComponent(name) + "/rename", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ display_name: val }),
+            });
+            const finalName = res.file?.display_name || val || name;
+            toast("已重命名为「" + finalName + "」", "success");
+            await loadSharedUserdb();
+            if (IS_ROOT) loadStats();
+          } catch (e) {
+            toast("改名失败：" + (e.message || "未知错误"), "error");
+            return false;
+          }
+        },
+      },
+    ],
+  });
+}
+
+function confirmDeleteUserdb(name) {
+  const item = CACHED_SHARED_USERDBS.find((f) => f.name === name);
+  const label = item ? (item.display_name || item.name) : name;
+  const isImported = item?.kind === "imported";
+  modal.open({
+    title: "删除共享词库",
+    body: `
+      <p>确定删除词库 <strong>${esc(label)}</strong>（<code>${esc(name)}</code>）吗？</p>
+      <p style="font-size:12.5px;color:var(--muted)">
+        ${isImported
+          ? "删除后，所有在线设备会在数秒内自动卸载该扩展词库，不会影响你的个人主词库。"
+          : "这是个人主词库。删除会移除云端副本；已登录设备在下次同步时可能会重新上传其本地副本。"}
+      </p>
+    `,
+    actions: [
+      { label: "取消" },
+      {
+        label: "确认删除",
+        kind: "danger",
+        onClick: async () => {
+          try {
+            await api("/api/account/userdb/" + encodeURIComponent(name), { method: "DELETE" });
+            toast("已删除词库「" + label + "」，正在通知在线设备卸载", "success");
+            await loadSharedUserdb();
+            if (IS_ROOT) loadStats();
+          } catch (e) {
+            toast("删除失败：" + (e.message || "未知错误"), "error");
+            return false;
+          }
+        },
+      },
+    ],
+  });
+}
+
+function openImportUserdbModal() {
+  const targets = CACHED_SHARED_USERDBS.length
+    ? CACHED_SHARED_USERDBS
+    : [{ name: "rime_ice.userdb.txt", display_name: "雾凇拼音（个人词库）" }];
+  const targetOpts = targets.map((f) => {
+    const label = f.display_name && f.display_name !== f.name ? `${f.display_name} (${f.name})` : f.name;
+    return `<option value="${esc(f.name)}">${esc(label)}</option>`;
+  }).join("");
+
+  let selectedFile = null;
+  modal.open({
+    title: "导入词库（全端实时下发）",
+    body: `
+      <p>支持搜狗 <code>.scel</code>、QQ <code>.qcel</code>、Rime <code>.dict.yaml</code> 与 <code>.userdb.txt</code>（单份最多 50,000 词条）。导入后所有在线设备约 1~2 秒内自动生效。</p>
+      <div class="field" style="margin-top:10px">
+        <label>选择词库文件</label>
+        <input id="imp-dict-file" type="file" accept=".scel,.qcel,.yaml,.yml,.txt" style="display:none">
+        <div id="imp-dict-drop" class="dict-dropzone">
+          <div id="imp-dict-file-label" style="font-size:13px;font-weight:600;color:var(--text)">点击选择或拖拽词库文件到此处</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px">支持 .scel / .qcel / .dict.yaml / .userdb.txt</div>
+        </div>
+      </div>
+      <div class="field" style="margin-top:10px">
+        <label for="imp-dict-name">中文显示名（可选）</label>
+        <input id="imp-dict-name" class="input" type="text" maxlength="64" placeholder="留空则自动读取细胞词库内置中文名或文件名">
+      </div>
+      <div class="field" style="margin-top:10px">
+        <label>导入方式</label>
+        <div class="dict-mode-list">
+          <label class="dict-mode-opt">
+            <input type="radio" name="imp-dict-mode" value="new" checked>
+            <div>
+              <strong>独立导入为扩展词库（推荐）</strong>
+              <span>保留独立中文名，随时可改名或一键删除；不会污染你的个人主词库。</span>
+            </div>
+          </label>
+          <label class="dict-mode-opt">
+            <input type="radio" name="imp-dict-mode" value="merge">
+            <div>
+              <strong>合并进已有词库</strong>
+              <span>将词条直接并入指定词库（并入后无法单独整包撤销）。</span>
+            </div>
+          </label>
+        </div>
+      </div>
+      <div id="imp-dict-target-wrap" class="field" style="margin-top:10px" hidden>
+        <label for="imp-dict-target">合并目标词库</label>
+        <select id="imp-dict-target" class="input">${targetOpts}</select>
+      </div>
+      <div id="imp-dict-err" style="margin-top:8px;font-size:12.5px;color:var(--danger)" hidden></div>
+    `,
+    actions: [
+      { label: "取消" },
+      {
+        label: "开始导入",
+        kind: "primary",
+        onClick: async () => {
+          const errEl = $("imp-dict-err");
+          const showErr = (m) => {
+            if (errEl) { errEl.textContent = m; errEl.hidden = false; }
+          };
+          if (errEl) errEl.hidden = true;
+          if (!selectedFile) {
+            showErr("请先选择一个词库文件");
+            return false;
+          }
+          const mode = document.querySelector('input[name="imp-dict-mode"]:checked')?.value || "new";
+          const displayName = ($("imp-dict-name")?.value || "").trim();
+          const target = $("imp-dict-target")?.value || "rime_ice.userdb.txt";
+          const qs = new URLSearchParams({ filename: selectedFile.name, mode });
+          if (displayName) qs.set("display_name", displayName);
+          if (mode === "merge") qs.set("target", target);
+
+          const submitBtn = $("modal-actions")?.querySelector(".btn-primary");
+          const prevLabel = submitBtn ? submitBtn.textContent : "";
+          if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "解析并导入中…"; }
+          try {
+            const res = await fetch("/api/account/userdb/import?" + qs.toString(), {
+              method: "POST",
+              headers: {
+                Authorization: "Bearer " + TOKEN,
+                "Content-Type": "application/octet-stream",
+              },
+              body: selectedFile,
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              throw new Error(data.error || ("HTTP " + res.status));
+            }
+            const label = data.file?.display_name || data.file?.name || selectedFile.name;
+            const n = Number(data.imported_entries) || 0;
+            toast(`已导入「${label}」（${n.toLocaleString()} 词条），正推送至在线设备`, "success");
+            await loadSharedUserdb();
+            if (IS_ROOT) loadStats();
+          } catch (e) {
+            showErr(e.message || "导入失败");
+            return false;
+          } finally {
+            if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = prevLabel; }
+          }
+        },
+      },
+    ],
+  });
+
+  const fileInput = $("imp-dict-file");
+  const dropZone = $("imp-dict-drop");
+  const fileLabel = $("imp-dict-file-label");
+  const applyFile = (file) => {
+    if (!file) return;
+    selectedFile = file;
+    if (fileLabel) {
+      fileLabel.textContent = `${file.name}（${fmtSize(file.size)}）`;
+    }
+    const errEl = $("imp-dict-err");
+    if (errEl) errEl.hidden = true;
+  };
+  if (dropZone && fileInput) {
+    dropZone.addEventListener("click", () => fileInput.click());
+    dropZone.addEventListener("dragover", (ev) => { ev.preventDefault(); dropZone.classList.add("dragover"); });
+    dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
+    dropZone.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      dropZone.classList.remove("dragover");
+      if (ev.dataTransfer?.files?.length) applyFile(ev.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files?.length) applyFile(fileInput.files[0]);
+    });
+  }
+  document.querySelectorAll('input[name="imp-dict-mode"]').forEach((r) => {
+    r.addEventListener("change", () => {
+      const wrap = $("imp-dict-target-wrap");
+      if (wrap) wrap.hidden = r.value !== "merge" || !r.checked;
+    });
+  });
+}
+
+async function downloadSharedUserdb(name) {
+  try {
+    const res = await fetch("/api/account/userdb/" + encodeURIComponent(name) + "?download=1", {
+      headers: { Authorization: "Bearer " + TOKEN },
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("已开始下载 " + name, "success");
+  } catch (e) {
+    toast("下载词库失败：" + (e.message || "未知错误"), "error");
+  }
+}
+
 // ---------- 设备管理 ----------
 const deviceEndpoint = (id, suffix = "", account = "", extraParams = {}) => {
   const base = (IS_ROOT ? "/api/admin/devices/" : "/api/devices/") + encodeURIComponent(id) + suffix;
@@ -2967,6 +3689,10 @@ async function loadDevices(resetPage = false) {
 function renderDevicesView() {
   const body = $("dev-body");
   const q = ($("dev-search")?.value || "").trim().toLowerCase();
+  const countByAcc = new Map();
+  for (const dev of CACHED_DEVICES) {
+    countByAcc.set(dev.account, (countByAcc.get(dev.account) || 0) + 1);
+  }
   const filtered = CACHED_DEVICES.filter((d) => {
     if (DEVICE_FILTER === "active" && d.revoked_at) return false;
     if (DEVICE_FILTER === "revoked" && !d.revoked_at) return false;
@@ -3004,6 +3730,14 @@ function renderDevicesView() {
       : online
         ? `<span class="badge badge-online"><span class="b-dot"></span>在线</span>`
         : `<span class="badge badge-normal">正常</span>`;
+    const canMerge = (countByAcc.get(d.account) || 0) >= 2;
+    const mergeBtn = canMerge
+      ? `<button class="btn btn-sm" data-merge="${esc(d.installation_id)}" data-account="${esc(d.account)}">融合数据</button>`
+      : "";
+    const profText = d.has_profile
+      ? `${d.profile_item_count || 1} 项 (${fmtSize(d.profile_size || 0)})`
+      : "无备份";
+    const clipCount = Number(d.clipboard_count) || 0;
     return `
       <article class="dev-card ${d.revoked_at ? "revoked" : ""}">
         <div class="dev-top">
@@ -3030,20 +3764,21 @@ function renderDevicesView() {
             <span class="v" title="${esc(fmtTime(d.last_sync_at))}">${esc(fmtRelative(d.last_sync_at))}</span>
           </div>
           <div class="stat-kv">
-            <span class="k">词库快照</span>
-            <span class="v">${d.file_count} 份</span>
+            <span class="k">配置备份</span>
+            <span class="v" title="${d.profile_updated_at ? esc(fmtTime(d.profile_updated_at)) : ""}">${esc(profText)}</span>
           </div>
           <div class="stat-kv">
-            <span class="k">${d.revoked_at ? "断开时间" : "占用空间"}</span>
-            <span class="v" title="${d.revoked_at ? esc(fmtTime(d.revoked_at)) : ""}">${d.revoked_at ? esc(fmtRelative(d.revoked_at)) : esc(fmtSize(d.total_size))}</span>
+            <span class="k">${d.revoked_at ? "断开时间" : "云剪贴板"}</span>
+            <span class="v" title="${d.revoked_at ? esc(fmtTime(d.revoked_at)) : ""}">${d.revoked_at ? esc(fmtRelative(d.revoked_at)) : (clipCount + " 条")}</span>
           </div>
         </div>
         <div class="dev-foot">
           ${d.revoked_at
-            ? `<span class="tip">客户端重登即可恢复</span>
+            ? `${mergeBtn}
                <button class="btn btn-sm" data-purge="${esc(d.installation_id)}" data-account="${esc(d.account)}">移除记录</button>`
-            : `<button class="btn btn-sm" data-revoke="${esc(d.installation_id)}" data-account="${esc(d.account)}">断开连接</button>
-               <button class="btn btn-sm btn-danger" data-wipe="${esc(d.installation_id)}" data-account="${esc(d.account)}">删除数据</button>`}
+            : `${mergeBtn}
+               <button class="btn btn-sm" data-revoke="${esc(d.installation_id)}" data-account="${esc(d.account)}">断开连接</button>
+               <button class="btn btn-sm btn-danger" data-wipe="${esc(d.installation_id)}" data-account="${esc(d.account)}">断开并清槽</button>`}
         </div>
       </article>`;
   }).join("") + `</div>`;
@@ -3055,6 +3790,8 @@ function renderDevicesView() {
 $("dev-body").addEventListener("click", (e) => {
   const cp = e.target.closest("[data-copy]");
   if (cp) return copyText(cp.dataset.copy, "已复制设备 ID");
+  const mg = e.target.closest("button[data-merge]");
+  if (mg) return openDeviceMergeView(mg.dataset.merge, mg.dataset.account || CURRENT_USER);
   const rev = e.target.closest("button[data-revoke]");
   if (rev) return openRevokeModal(rev.dataset.revoke, rev.dataset.account || "");
   const wipe = e.target.closest("button[data-wipe]");
@@ -3063,11 +3800,371 @@ $("dev-body").addEventListener("click", (e) => {
   if (purge) return openPurgeModal(purge.dataset.purge, purge.dataset.account || "");
 });
 
+// ---------- 同账号设备数据融合确认页 ----------
+let MERGE_STATE = {
+  account: "",
+  sourceId: "",
+  targetId: "",
+  preview: null,
+  busy: false,
+};
+
+function mergeApiUrl(suffix) {
+  return (IS_ROOT ? "/api/admin/devices/merge" : "/api/devices/merge") + suffix;
+}
+
+function sameAccountDevices(account) {
+  return CACHED_DEVICES.filter((d) => d.account === account);
+}
+
+function pickDefaultMergeTarget(sourceDev, candidates) {
+  return [...candidates].sort((a, b) => {
+    const aRev = a.revoked_at ? 1 : 0;
+    const bRev = b.revoked_at ? 1 : 0;
+    if (aRev !== bRev) return aRev - bRev;
+    const aSamePlat = a.platform === sourceDev.platform ? 0 : 1;
+    const bSamePlat = b.platform === sourceDev.platform ? 0 : 1;
+    if (aSamePlat !== bSamePlat) return aSamePlat - bSamePlat;
+    return (b.last_seen_at || 0) - (a.last_seen_at || 0);
+  });
+}
+
+function renderMiniDeviceMeta(d) {
+  if (!d) return "";
+  return `
+    <div style="display:flex;align-items:center;gap:10px">
+      <div class="plat-badge" style="width:34px;height:34px;border-radius:9px">${platformIcon(d.platform)}</div>
+      <div style="min-width:0;flex:1">
+        <div style="font-weight:600;font-size:14px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.display_name)}</div>
+        <div style="margin-top:2px;font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span>${esc(d.platform || "unknown")}</span>
+          <span class="id-chip" data-copy="${esc(d.installation_id)}" title="${esc(d.installation_id)}">${esc(d.installation_id)}</span>
+        </div>
+      </div>
+    </div>`;
+}
+
+function statusPillForDevice(d) {
+  if (!d) return "";
+  if (d.revoked_at) return '<span class="badge badge-revoked"><span class="b-dot"></span>已断开</span>';
+  if (isOnlineRecently(d)) return '<span class="badge badge-online"><span class="b-dot"></span>在线</span>';
+  return '<span class="badge badge-normal">正常</span>';
+}
+
+function openDeviceMergeView(sourceId, account) {
+  const peers = sameAccountDevices(account);
+  const src = peers.find((d) => d.installation_id === sourceId);
+  const others = peers.filter((d) => d.installation_id !== sourceId);
+  if (!src || !others.length) {
+    toast("同一账号下至少需要两台设备才能融合", "warn");
+    return;
+  }
+  const sortedTargets = pickDefaultMergeTarget(src, others);
+  MERGE_STATE = {
+    account,
+    sourceId: src.installation_id,
+    targetId: sortedTargets[0].installation_id,
+    preview: null,
+    busy: false,
+  };
+  document.querySelectorAll('input[name="merge-source-action"]').forEach((r) => {
+    r.checked = r.value === "purge";
+  });
+  onMergeActionChange();
+
+  $("pane-devices").hidden = true;
+  $("pane-merge").hidden = false;
+  populateMergeHeader();
+  loadMergePreview();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function closeDeviceMergeView() {
+  $("pane-merge").hidden = true;
+  $("pane-devices").hidden = false;
+}
+
+function populateMergeHeader() {
+  const peers = sameAccountDevices(MERGE_STATE.account);
+  const src = peers.find((d) => d.installation_id === MERGE_STATE.sourceId);
+  const others = pickDefaultMergeTarget(src || {}, peers.filter((d) => d.installation_id !== MERGE_STATE.sourceId));
+  const dst = others.find((d) => d.installation_id === MERGE_STATE.targetId) || others[0];
+  if (dst) MERGE_STATE.targetId = dst.installation_id;
+
+  $("merge-account-badge").textContent = "账号：" + MERGE_STATE.account;
+  $("merge-src-status").innerHTML = statusPillForDevice(src);
+  $("merge-src-summary").innerHTML = renderMiniDeviceMeta(src);
+
+  const sel = $("merge-target-select");
+  sel.innerHTML = others.map((d) => {
+    const tag = d.revoked_at ? " [已断开]" : (isOnlineRecently(d) ? " [在线]" : "");
+    return `<option value="${esc(d.installation_id)}" ${d.installation_id === MERGE_STATE.targetId ? "selected" : ""}>${esc(d.display_name)} (${esc(d.platform || "unknown")} · ${esc(d.installation_id)})${tag}</option>`;
+  }).join("");
+  $("merge-dst-status").innerHTML = statusPillForDevice(dst);
+  $("merge-dst-summary").innerHTML = renderMiniDeviceMeta(dst);
+}
+
+function onMergeTargetChange() {
+  MERGE_STATE.targetId = $("merge-target-select").value;
+  populateMergeHeader();
+  loadMergePreview();
+}
+
+function swapMergeDevices() {
+  const prevSrc = MERGE_STATE.sourceId;
+  MERGE_STATE.sourceId = MERGE_STATE.targetId;
+  MERGE_STATE.targetId = prevSrc;
+  populateMergeHeader();
+  loadMergePreview();
+}
+
+function onMergeActionChange() {
+  const val = currentMergeAction();
+  document.querySelectorAll("#merge-action-group .merge-radio-opt").forEach((el) => {
+    el.classList.toggle("on", el.dataset.action === val);
+  });
+  syncMergeSelectionUi();
+}
+
+function currentMergeAction() {
+  const checked = document.querySelector('input[name="merge-source-action"]:checked');
+  return checked ? checked.value : "purge";
+}
+
+async function loadMergePreview() {
+  const host = $("merge-items-body");
+  host.innerHTML = '<div class="loading-state">正在读取双方设备数据明细…</div>';
+  $("merge-select-all").checked = false;
+  $("merge-select-all").indeterminate = false;
+  $("merge-selected-badge").textContent = "加载中…";
+  $("btn-confirm-merge").disabled = true;
+
+  try {
+    const payload = {
+      source_id: MERGE_STATE.sourceId,
+      target_id: MERGE_STATE.targetId,
+    };
+    if (IS_ROOT && MERGE_STATE.account) payload.account = MERGE_STATE.account;
+    const data = await api(mergeApiUrl("/preview"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    MERGE_STATE.preview = data;
+    renderMergeChecklist(data);
+  } catch (e) {
+    MERGE_STATE.preview = null;
+    host.innerHTML = renderEmpty("无法加载融合预览", e.message || "请重试", `<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>`);
+    $("merge-selected-badge").textContent = "加载失败";
+    $("btn-confirm-merge").disabled = true;
+  }
+}
+
+function renderMergeChecklist(data) {
+  const host = $("merge-items-body");
+  const groups = [];
+
+  const prof = data.profile || {};
+  const profFiles = prof.files || [];
+  const hasOpenMode = !!prof.source_open_mode;
+  if (profFiles.length || hasOpenMode) {
+    const rows = profFiles.map((f) => `
+      <label class="merge-item">
+        <input type="checkbox" class="merge-item-cb" data-kind="profile-file" data-name="${esc(f.name)}" checked>
+        <div class="merge-item-main">
+          <div class="merge-item-title"><code>${esc(f.name)}</code></div>
+          <div class="merge-item-sub">源设备 ${esc(fmtSize(f.source_size))}${f.target_exists ? ` · 目标已有（${esc(fmtSize(f.target_size))}），勾选将覆盖目标配置` : " · 目标缺失，勾选后写入"}</div>
+        </div>
+        <span class="badge ${f.target_exists ? "badge-revoked" : "badge-online"}">${f.target_exists ? "覆盖目标" : "新增写入"}</span>
+      </label>`).join("");
+    const modeRow = hasOpenMode ? `
+      <label class="merge-item">
+        <input type="checkbox" class="merge-item-cb" data-kind="open-mode" checked>
+        <div class="merge-item-main">
+          <div class="merge-item-title">设置界面打开方式（<code>open_mode: ${esc(prof.source_open_mode)}</code>）</div>
+          <div class="merge-item-sub">${prof.target_open_mode ? `目标当前为 ${esc(prof.target_open_mode)}，勾选将替换为源设备设置` : "目标尚未设置，勾选后写入"}</div>
+        </div>
+        <span class="badge ${prof.target_open_mode ? "badge-revoked" : "badge-online"}">${prof.target_open_mode ? "覆盖目标" : "新增写入"}</span>
+      </label>` : "";
+    groups.push(`
+      <div class="merge-group">
+        <div class="merge-group-head">
+          <span>设备个性化配置备份</span>
+          <span>共 ${profFiles.length + (hasOpenMode ? 1 : 0)} 项</span>
+        </div>
+        ${rows}${modeRow}
+      </div>`);
+  }
+
+  const clipCnt = Number(data.clipboard?.source_count) || 0;
+  if (clipCnt > 0) {
+    groups.push(`
+      <div class="merge-group">
+        <div class="merge-group-head">
+          <span>云剪贴板记录归属</span>
+          <span>${clipCnt} 条</span>
+        </div>
+        <label class="merge-item">
+          <input type="checkbox" class="merge-item-cb" data-kind="clipboard" checked>
+          <div class="merge-item-main">
+            <div class="merge-item-title">迁移源设备名下的 ${clipCnt} 条云剪贴板来源归属</div>
+            <div class="merge-item-sub">将记录上的来源设备标识更新为目标设备，避免旧设备移除后来源名称失效。</div>
+          </div>
+          <span class="badge badge-online">归属迁移</span>
+        </label>
+      </div>`);
+  }
+
+  const legacySnaps = data.legacy_snapshots || [];
+  if (legacySnaps.length) {
+    const rows = legacySnaps.map((s) => `
+      <label class="merge-item">
+        <input type="checkbox" class="merge-item-cb" data-kind="legacy-snap" data-name="${esc(s.file_name)}" checked>
+        <div class="merge-item-main">
+          <div class="merge-item-title"><code>${esc(s.file_name)}</code></div>
+          <div class="merge-item-sub">${(Number(s.source_entries) || 0).toLocaleString()} 词条 · ${esc(fmtSize(s.source_size))} · 勾选后按词条级 LWW 并入账号共享词库</div>
+        </div>
+        <span class="badge badge-online">并入共享词库</span>
+      </label>`).join("");
+    groups.push(`
+      <div class="merge-group">
+        <div class="merge-group-head">
+          <span>历史设备词库快照</span>
+          <span>${legacySnaps.length} 份</span>
+        </div>
+        ${rows}
+      </div>`);
+  }
+
+  if (!groups.length) {
+    host.innerHTML = renderEmpty(
+      "源设备没有需要单独迁移的设备级数据",
+      "该设备的用户词库已位于账号全端共享词库中；你可以直接在下方确认移除该旧设备记录，无需担心词库丢失。",
+      `<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>`
+    );
+  } else {
+    host.innerHTML = groups.join("");
+  }
+
+  const sd = data.shared_userdb || {};
+  $("merge-shared-note").innerHTML = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+    <span><b>全端共享数据说明：</b>账号共享词库（当前 ${sd.file_count || 0} 份 / ${(Number(sd.total_entries) || 0).toLocaleString()} 词条 / ${esc(fmtSize(sd.total_size || 0))}）、自定义短语与个人信息已按账号全端自动同步，删除或移除旧设备均不会丢失；目标设备的名称不会被源设备覆盖。</span>`;
+
+  syncMergeSelectionUi();
+}
+
+$("merge-items-body").addEventListener("change", (e) => {
+  if (e.target.classList.contains("merge-item-cb")) syncMergeSelectionUi();
+});
+$("pane-merge").addEventListener("click", (e) => {
+  const cp = e.target.closest("[data-copy]");
+  if (cp) copyText(cp.dataset.copy, "已复制设备 ID");
+});
+
+function toggleMergeSelectAll(checked) {
+  $("merge-items-body").querySelectorAll(".merge-item-cb").forEach((cb) => {
+    cb.checked = checked;
+  });
+  syncMergeSelectionUi();
+}
+
+function syncMergeSelectionUi() {
+  const all = [...$("merge-items-body").querySelectorAll(".merge-item-cb")];
+  const picked = all.filter((cb) => cb.checked);
+  const selectAll = $("merge-select-all");
+  selectAll.disabled = all.length === 0;
+  selectAll.checked = all.length > 0 && picked.length === all.length;
+  selectAll.indeterminate = picked.length > 0 && picked.length < all.length;
+
+  $("merge-selected-badge").textContent = all.length
+    ? `已选 ${picked.length} / ${all.length} 项`
+    : "无可勾选设备项";
+
+  const action = currentMergeAction();
+  const actionLabel = action === "purge"
+    ? "并彻底移除源设备"
+    : action === "revoke_wipe"
+      ? "并断开源设备"
+      : "（保留源设备不动）";
+  const dstName = MERGE_STATE.preview?.target?.display_name || MERGE_STATE.targetId;
+  if (all.length === 0) {
+    $("merge-footer-summary").innerHTML = action === "keep"
+      ? "没有可融合项且选择了保留源设备，请切换下方处理方式"
+      : `将清理旧设备记录${action === "purge" ? "（彻底移除）" : "（断开）"}，目标设备 <b>${esc(dstName)}</b> 保持正常`;
+  } else {
+    $("merge-footer-summary").innerHTML = `将融合 <b>${picked.length} 项</b> 数据至 <b>${esc(dstName)}</b> ${actionLabel}`;
+  }
+
+  const canSubmit = !MERGE_STATE.busy && !!MERGE_STATE.preview && (
+    picked.length > 0 || (all.length === 0 && action !== "keep")
+  );
+  $("btn-confirm-merge").disabled = !canSubmit;
+}
+
+async function submitDeviceMerge() {
+  if (MERGE_STATE.busy || !MERGE_STATE.preview) return;
+  const cbs = [...$("merge-items-body").querySelectorAll(".merge-item-cb:checked")];
+  const profileFiles = [];
+  const legacySnapFiles = [];
+  let mergeOpenMode = false;
+  let migrateClipboard = false;
+  for (const cb of cbs) {
+    const kind = cb.dataset.kind;
+    if (kind === "profile-file") profileFiles.push(cb.dataset.name);
+    else if (kind === "open-mode") mergeOpenMode = true;
+    else if (kind === "clipboard") migrateClipboard = true;
+    else if (kind === "legacy-snap") legacySnapFiles.push(cb.dataset.name);
+  }
+  const sourceAction = currentMergeAction();
+  const body = {
+    source_id: MERGE_STATE.sourceId,
+    target_id: MERGE_STATE.targetId,
+    profile_files: profileFiles,
+    merge_open_mode: mergeOpenMode,
+    migrate_clipboard: migrateClipboard,
+    legacy_snapshot_files: legacySnapFiles,
+    source_action: sourceAction,
+  };
+  if (IS_ROOT && MERGE_STATE.account) body.account = MERGE_STATE.account;
+
+  MERGE_STATE.busy = true;
+  const btn = $("btn-confirm-merge");
+  btn.disabled = true;
+  btn.textContent = "融合中…";
+  try {
+    const res = await api(mergeApiUrl(""), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const parts = [];
+    if (res.merged_profile_files > 0) parts.push(`配置 ${res.merged_profile_files} 项`);
+    if (res.merged_open_mode) parts.push("界面打开方式");
+    if (res.migrated_clipboard > 0) parts.push(`剪贴板归属 ${res.migrated_clipboard} 条`);
+    if (res.merged_legacy_snapshots > 0) parts.push(`历史快照 ${res.merged_legacy_snapshots} 份`);
+    const tail = res.source_action === "purge"
+      ? "，已移除源设备"
+      : res.source_action === "revoke_wipe"
+        ? "，已断开源设备"
+        : "";
+    toast((parts.length ? "融合完成：" + parts.join(" · ") : "处理完成") + tail, "success", 4200);
+    closeDeviceMergeView();
+    await Promise.all([loadDevices(false), loadSharedUserdb(), loadStats()]);
+  } catch (e) {
+    toast("融合失败：" + (e.message || "未知错误"), "error", 4500);
+  } finally {
+    MERGE_STATE.busy = false;
+    btn.textContent = "确认融合";
+    syncMergeSelectionUi();
+  }
+}
+
 function openRevokeModal(id, account = "") {
   modal.open({
     title: "断开设备连接",
     body: `<p>确定断开设备 <code>${esc(id)}</code>？</p>
-           <p>该设备下次同步时会收到断开通知并自动退出登录，<b>云端词库快照仍会保留</b>。如需恢复，只需在该设备上重新输入账号密码登录。</p>`,
+           <p>该设备下次同步时会收到断开通知并自动退出登录，<b>账号共享词库与该设备配置备份仍会保留</b>。如需恢复，只需在该设备上重新输入账号密码登录。</p>`,
     actions: [
       { label: "取消" },
       { label: "确认断开", kind: "danger", onClick: async () => {
@@ -3083,17 +4180,17 @@ function openRevokeModal(id, account = "") {
 
 function openWipeModal(id, account = "") {
   modal.open({
-    title: "删除设备快照并断开",
-    body: `<p>确定删除 <code>${esc(id)}</code> 的全部云端词库快照？</p>
-           <p>同时会断开该设备连接，记录保留为「已断开」状态，防止客户端下轮同步自动重绑。</p>`,
+    title: "断开设备并清理遗留槽位",
+    body: `<p>确定断开设备 <code>${esc(id)}</code> 并清理该设备的遗留缓存槽位？</p>
+           <p><b>账号级共享词库不会受到任何影响</b>；该设备记录将保留为「已断开」状态，防止客户端下轮同步自动重绑。</p>`,
     actions: [
       { label: "取消" },
-      { label: "确认删除", kind: "danger", onClick: async () => {
+      { label: "确认断开", kind: "danger", onClick: async () => {
         try {
           await api(deviceEndpoint(id, "", account), { method: "DELETE" });
-          toast("已清除 " + id + " 的快照并断开", "success");
+          toast("已断开设备 " + id, "success");
           loadDevices(false); loadStats();
-        } catch (err) { toast("删除失败：" + err.message, "error"); }
+        } catch (err) { toast("操作失败：" + err.message, "error"); }
       }},
     ],
   });
@@ -3103,7 +4200,7 @@ function openPurgeModal(id, account = "") {
   modal.open({
     title: "彻底移除设备记录",
     body: `<p>确定将 <code>${esc(id)}</code> 从设备列表彻底移除？</p>
-           <p>移除后不再受「已断开」拦截限制；若该旧设备日后再次同步，将作为新设备重新注册。</p>`,
+           <p>移除会清理该设备的配置备份并解除「已断开」拦截限制（<b>不影响账号全端共享词库</b>）。若需保留配置备份，请先点击「融合数据」。</p>`,
     actions: [
       { label: "取消" },
       { label: "确认移除", kind: "danger", onClick: async () => {
@@ -3289,40 +4386,93 @@ function openDeluserModal(name) {
   });
 }
 
-// ---------- 同步快照记录 ----------
+// ---------- 共享词库与同步记录 ----------
 async function loadRecords(resetPage = false) {
   if (!IS_ROOT) return;
   if (resetPage) currentPage.records = 0;
+  const uBody = $("rec-userdb-body");
   const body = $("rec-body");
-  body.innerHTML = '<div class="loading-state">正在加载同步快照…</div>';
+  uBody.innerHTML = '<div class="loading-state">正在加载共享词库汇总…</div>';
+  body.innerHTML = '<div class="loading-state">正在加载设备同步记录…</div>';
   try {
-    const { devices } = await api(IS_ROOT ? "/api/admin/devices" : "/api/devices");
-    CACHED_DEVICES = (devices || []).map((d) => ({ ...d, account: d.account || CURRENT_USER }));
+    const [udb, devResp] = await Promise.all([
+      api("/api/admin/userdb"),
+      api("/api/admin/devices"),
+    ]);
+    CACHED_DEVICES = (devResp.devices || []).map((d) => ({ ...d, account: d.account || CURRENT_USER }));
+    renderSharedUserdbSummary(udb.accounts || []);
     renderRecordsView();
   } catch (e) {
-    if (e.message) toast("加载同步快照失败：" + e.message, "error");
-    body.innerHTML = renderEmpty("加载失败", e.message || "请稍后重试", `<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>`);
+    if (e.message) toast("加载同步记录失败：" + e.message, "error");
+    const errHtml = renderEmpty("加载失败", e.message || "请稍后重试", `<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>`);
+    uBody.innerHTML = errHtml;
+    body.innerHTML = errHtml;
     $("rec-pager").innerHTML = "";
   }
+}
+
+function renderSharedUserdbSummary(accounts) {
+  const host = $("rec-userdb-body");
+  const rows = [...accounts].sort((a, b) => (b.total_size || 0) - (a.total_size || 0));
+  if (!rows.length) {
+    host.innerHTML = renderEmpty("暂无账号数据", "创建账号并同步词库后会在这里展示各账号的共享词库占用。", `<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>`);
+    return;
+  }
+  const maxSize = Math.max(1, ...rows.map((r) => Number(r.total_size) || 0));
+  host.innerHTML = `<div class="table-wrap"><table class="data-table">
+    <thead>
+      <tr>
+        <th>账号</th>
+        <th>共享词库文件</th>
+        <th>词条数</th>
+        <th>占用空间</th>
+        <th>最近更新</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rows.map((a) => {
+        const pct = a.total_size ? Math.max(6, Math.round(((Number(a.total_size) || 0) / maxSize) * 100)) : 0;
+        const fileList = (a.files || []).map((f) => {
+          const label = f.display_name || f.name;
+          return `<span title="${esc(f.name)}" style="display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0"><span>${esc(label)}</span><code>${esc(f.name)}</code></span>`;
+        }).join(" ");
+        return `
+          <tr>
+            <td>
+              <span class="u-name">${esc(a.account)}</span>
+              ${a.is_root ? ' <span class="badge badge-online" style="margin-left:4px">管理员</span>' : ""}
+            </td>
+            <td>${fileList || '<span style="color:var(--subtle)">尚未同步</span>'}</td>
+            <td class="td-num">${(Number(a.total_entries) || 0).toLocaleString()}</td>
+            <td class="td-num">
+              <div class="size-bar">
+                <div class="size-track"><div class="size-fill" style="width:${pct}%"></div></div>
+                <span>${esc(fmtSize(a.total_size || 0))}</span>
+              </div>
+            </td>
+            <td class="td-num" title="${esc(fmtTime(a.last_updated_at))}">${esc(fmtRelative(a.last_updated_at))}</td>
+          </tr>`;
+      }).join("")}
+    </tbody>
+  </table></div>`;
 }
 
 function renderRecordsView() {
   const body = $("rec-body");
   const rows = CACHED_DEVICES
-    .filter((d) => d.last_sync_at || d.file_count > 0)
+    .filter((d) => d.last_sync_at || d.has_profile || (d.clipboard_count || 0) > 0)
     .sort((a, b) => (b.last_sync_at || 0) - (a.last_sync_at || 0));
 
   if (!rows.length) {
     body.innerHTML = renderEmpty(
-      "暂无同步快照",
-      "任意客户端完成首次词库上传后，这里会展示它的最新同步时间与空间占用。",
+      "暂无设备同步记录",
+      "任意客户端完成首次词库同步后，这里会展示它的活跃时间与配置备份状态。",
       `<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/>`
     );
     $("rec-pager").innerHTML = "";
     return;
   }
 
-  const maxSize = Math.max(1, ...rows.map((r) => Number(r.total_size) || 0));
   const p = paginate(rows, "records");
 
   body.innerHTML = `<div class="table-wrap"><table class="data-table">
@@ -3331,15 +4481,13 @@ function renderRecordsView() {
         <th>设备与平台</th>
         <th>所属账号</th>
         <th>设备 ID</th>
-        <th>快照数</th>
-        <th>磁盘占用</th>
+        <th>配置备份</th>
+        <th>云剪贴板</th>
         <th>最近同步</th>
       </tr>
     </thead>
     <tbody>
-      ${p.slice.map((d) => {
-        const pct = Math.max(6, Math.round(((Number(d.total_size) || 0) / maxSize) * 100));
-        return `
+      ${p.slice.map((d) => `
           <tr>
             <td>
               <div class="user-cell">
@@ -3352,16 +4500,10 @@ function renderRecordsView() {
             </td>
             <td>${esc(d.account)}</td>
             <td><span class="id-chip" data-copy="${esc(d.installation_id)}" title="点击复制">${esc(d.installation_id)}</span></td>
-            <td class="td-num">${d.file_count} 份</td>
-            <td class="td-num">
-              <div class="size-bar">
-                <div class="size-track"><div class="size-fill" style="width:${pct}%"></div></div>
-                <span>${esc(fmtSize(d.total_size))}</span>
-              </div>
-            </td>
+            <td class="td-num">${d.has_profile ? `${d.profile_item_count || 1} 项 (${esc(fmtSize(d.profile_size || 0))})` : "无"}</td>
+            <td class="td-num">${Number(d.clipboard_count) || 0} 条</td>
             <td class="td-num" title="${esc(fmtTime(d.last_sync_at))}">${esc(fmtRelative(d.last_sync_at))}</td>
-          </tr>`;
-      }).join("")}
+          </tr>`).join("")}
     </tbody>
   </table></div>`;
 
