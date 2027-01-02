@@ -20,7 +20,6 @@ android {
             (major * 1_000_000 + minor * 1000 + patch).also { require(it > 1) }
         }
 
-
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -34,6 +33,8 @@ android {
 
     buildTypes {
         release {
+            // The pre-CI debug app uses a different certificate. Keep its local data intact.
+            applicationIdSuffix = ".release"
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var phraseListContainer: LinearLayout
     private var phraseEntries: List<CustomPhraseEntry> = emptyList()
 
-    private enum class Page { HOME, PERSONAL, PHRASES, CLOUD, FUZZY, HAPTICS }
+    private enum class Page { HOME, PERSONAL, PHRASES, CLOUD, FUZZY, HAPTICS, UPDATES }
     private var page = Page.HOME
     private val pages = mutableMapOf<Page, ScrollView>()
     private var observer: android.os.FileObserver? = null
@@ -181,6 +181,8 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(content)
         refreshStatusBadges()
         refreshSyncViews()
+        if (updatePrefs.getBoolean("auto", false) &&
+            System.currentTimeMillis() - updatePrefs.getLong("checked", 0L) >= 86_400_000L) checkUpdates()
     }
 
     @Suppress("DEPRECATION")
@@ -222,6 +224,7 @@ class MainActivity : AppCompatActivity() {
             HengEngine.endSession(previewSession)
             previewSession = 0L
         }
+        updateWorker.shutdownNow()
         ioExecutor.shutdown()
         super.onDestroy()
     }
@@ -289,6 +292,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(4), 0, dp(14))
         }
         root.addView(engineInfoView)
+        updateNotice = makeSecondaryButton("查看更新") { showPage(Page.UPDATES) }
+        updateNotice.visibility = View.GONE
+        root.addView(updateNotice, buttonMarginParams())
 
         // Card 1: Setup & Onboarding
         val setupCard = makeCard("快速启用")
@@ -570,12 +576,138 @@ class MainActivity : AppCompatActivity() {
         syncCard.addView(clipStatusView)
 
         addPage(Page.CLOUD, "账号与云同步", "服务端登录、词库和剪贴板同步", syncCard)
+        addPage(Page.UPDATES, "版本更新", "当前版本 ${installed.versionName} · GitHub", buildUpdates())
 
         refreshSchemaLabel()
         return container
     }
 
-    // ---------- 模糊音（8 组独立开关，立即生效） ----------
+    private val updateWorker = Executors.newSingleThreadExecutor()
+    private lateinit var updateStatus: TextView
+    private lateinit var updateNotice: Button
+    private lateinit var checkButton: Button
+    private lateinit var downloadButton: Button
+    private var availableRelease: AndroidRelease? = null
+    private var verifiedApk: java.io.File? = null
+    private val updatePrefs by lazy { getSharedPreferences("updates", MODE_PRIVATE) }
+    private val installed by lazy { packageManager.getPackageInfo(packageName, 0) }
+    private val official get() = packageName == "im.heng.ime.release"
+
+    private fun buildUpdates(): View {
+        val card = makeCard("版本更新")
+        card.addView(makeStatusLine("当前版本  ${installed.versionName} · ${if (official) "正式版" else "调试版"} · arm64"))
+        card.addView(makeSwitchRow("自动检查更新", "打开设置时每天最多检查一次，只访问 GitHub。",
+            updatePrefs.getBoolean("auto", false)) { enabled ->
+            updatePrefs.edit().putBoolean("auto", enabled).apply()
+            if (enabled && checkButton.isEnabled) checkUpdates()
+        })
+        updateStatus = makeStatusLine("仅检查安卓正式版，不会自动安装。")
+        card.addView(updateStatus)
+        checkButton = makeActionButton("检查更新") { checkUpdates() }
+        card.addView(checkButton, buttonMarginParams())
+        downloadButton = makeActionButton("下载更新") {
+            val release = availableRelease ?: return@makeActionButton
+            when {
+                !official -> openRelease(release.page)
+                verifiedApk?.isFile == true -> installVerified()
+                else -> downloadUpdate(release)
+            }
+        }
+        downloadButton.visibility = View.GONE
+        card.addView(downloadButton, buttonMarginParams())
+        card.addView(makeSecondaryButton("查看 GitHub 发布记录") {
+            openRelease(availableRelease?.page ?: "${GitHubUpdate.REPO}/releases")
+        }, buttonMarginParams())
+        return card
+    }
+
+    private fun openRelease(url: String) {
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+            .onFailure { updateStatus.text = "无法打开浏览器，请访问 $url" }
+    }
+
+    private fun checkUpdates() {
+        checkButton.isEnabled = false
+        downloadButton.visibility = View.GONE
+        updateStatus.text = "正在检查 GitHub…"
+        updateWorker.execute {
+            val result = runCatching { GitHubUpdate.check() }
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                checkButton.isEnabled = true
+                if (result.isFailure) {
+                    updateStatus.text = "暂时无法检查更新，请稍后重试。\n${result.exceptionOrNull()?.message.orEmpty()}"
+                    if (availableRelease != null) downloadButton.visibility = View.VISIBLE
+                    return@runOnUiThread
+                }
+                updatePrefs.edit().putLong("checked", System.currentTimeMillis()).apply()
+                val latest = result.getOrNull()
+                val next = latest?.takeIf { it.code > androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(installed) }
+                if (availableRelease?.digest != next?.digest) verifiedApk = null
+                availableRelease = next
+                updateNotice.visibility = if (next == null) View.GONE else View.VISIBLE
+                if (next == null) {
+                    updateStatus.text = if (latest == null) "暂无安卓正式版发布。" else "已是最新版本。"
+                    return@runOnUiThread
+                }
+                updateNotice.text = "发现新版本 ${next.version}  ·  查看更新"
+                updateStatus.text = buildString {
+                    append("新版本 ${next.version} · ${next.size / 1048576} MB")
+                    if (!official) append("\n正式版与调试版独立安装，本地数据不会自动迁移。")
+                    if (next.notes.isNotBlank()) append("\n\n${next.notes}")
+                }
+                downloadButton.text = when {
+                    !official -> "前往 GitHub 安装正式版"
+                    verifiedApk != null -> "安装更新"
+                    else -> "下载更新"
+                }
+                downloadButton.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun downloadUpdate(release: AndroidRelease) {
+        checkButton.isEnabled = false
+        downloadButton.isEnabled = false
+        downloadButton.text = "开始下载…"
+        updateWorker.execute {
+            val result = runCatching {
+                GitHubUpdate.download(applicationContext, release) { percent ->
+                    runOnUiThread { downloadButton.text = if (percent < 100) "下载中 $percent%" else "正在校验…" }
+                }
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                checkButton.isEnabled = true
+                downloadButton.isEnabled = true
+                verifiedApk = result.getOrNull()
+                if (verifiedApk == null) {
+                    updateStatus.text = "下载失败，当前版本不受影响。\n${result.exceptionOrNull()?.message.orEmpty()}"
+                    downloadButton.text = "重试下载"
+                } else {
+                    updateStatus.text = "版本 ${release.version} 已通过文件和应用签名校验。"
+                    downloadButton.text = "安装更新"
+                }
+            }
+        }
+    }
+
+    private fun installVerified() {
+        val file = verifiedApk ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                updateStatus.text = "请允许衡输入法安装应用，返回后再点「安装更新」。"
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:$packageName")))
+            } else {
+                val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.updates", file)
+                startActivity(Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            }
+        }.onFailure { updateStatus.text = "系统无法启动安装，请从 GitHub 发布页下载。" }
+    }
+
+
 
     private lateinit var hapticSwitch: SwitchCompat
     private fun buildHapticCard(): View {

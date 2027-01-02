@@ -56,12 +56,14 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$HENG_NDK"
           export GRADLE_BIN="$(command -v gradle)"
           export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          export HENG_VARIANT=Release
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             export HENG_VERSION="${GITHUB_REF_NAME#android-v}"
-            export HENG_VARIANT=Release
+          else
+            export HENG_VERSION=0.2.0
           fi
+          set -o pipefail
           bash platforms/android/build.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
-          test "${PIPESTATUS[0]}" = 0
           cargo test --locked --no-default-features -p heng-core --test mobile_capi_e2e
       - uses: actions/upload-artifact@v6
         if: failure()
@@ -72,7 +74,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: android-arm64
-          path: platforms/android/app/build/outputs/apk/*/*.apk
+          path: platforms/android/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -101,8 +103,9 @@ jobs:
           printf %s "$STORE" | base64 --decode > "$key"
           signer="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
           apk="HengIME-$GITHUB_REF_NAME-arm64-v8a.apk"
-          "$signer" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$apk" release/app-release-unsigned.apk
-          "$signer" verify --verbose --print-certs "$apk"
+          "$signer" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$apk" app-release-unsigned.apk
+          "$signer" verify --verbose --print-certs "$apk" | tee certificate.txt
+          grep -Fi "certificate SHA-256 digest: 583148018a8ed599a9a95fa0e83460425a932a4cd04027c8bd0d0e579b76314e" certificate.txt
           sha256sum "$apk" > SHA256SUMS.txt
       - name: Publish stable Android release
         env:
