@@ -1,14 +1,11 @@
 name: CI
 
-# push / pull_request 只跑轻量 Linux 检查（quick-check：单测、移动端裁剪构建、ABI 一致性、clippy），
-# 不占用 Windows/macOS 完整构建队列；三端全量构建与外壳打包由 workflow_dispatch 手动触发：
+# 全部按需手动触发（workflow_dispatch），普通 push / pull_request 不自动跑 CI，
+# 避免常规提交占用 GitHub Actions 配额。需要时在 Actions 页面手动运行或调用：
 #   curl -X POST -H "Authorization: Bearer <token>" \
 #     https://api.github.com/repos/dumengzhao/HengIME/actions/workflows/ci.yml/dispatches \
 #     -d '{"ref":"main"}'
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 concurrency:

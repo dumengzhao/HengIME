@@ -232,9 +232,8 @@ fn authed(state: &AppState, headers: &HeaderMap) -> Result<db::Account, ApiError
     let token = bearer(headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "缺少 Bearer 令牌"))?;
     let conn = lock_db(state);
     db::account_for_token(&conn, &token)
-        .ok()
-        .flatten()
-        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "令牌无效或已过期"))
+        .map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "暂时无法验证登录状态"))?
+        .ok_or_else(|| err_tag(StatusCode::UNAUTHORIZED, "令牌无效或已过期", "invalid_token"))
 }
 
 // ---- 输入校验 ----

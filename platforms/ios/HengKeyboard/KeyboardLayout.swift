@@ -106,12 +106,6 @@ struct SymbolCategory {
     let items: [String]
 }
 
-struct EmojiCategory {
-    let title: String
-    let sfSymbol: String
-    let items: [String]
-}
-
 enum KeyboardLayout {
     static let t9IdlePuncts: [String] = ["，", "。", "？", "！"]
     static let numpadLeftSymbols: [String] = ["+", "-", "×", "÷", "=", "%", ":", "/", "#", "@"]
@@ -200,94 +194,16 @@ enum KeyboardLayout {
         return KeySpec(s, swipeUpText: upHint, action: .char(s.first ?? ch))
     }
 
-    static let symbolCategories: [SymbolCategory] = [
-        SymbolCategory(title: "常用", items: [
-            "，", "。", "？", "！", "、",
-            "：", "；", "“", "”", "‘",
-            "（", "）", "《", "》", "——",
-            "……", "～", "·", "￥", "@",
-            "#", "%", "&", "*", "/"
-        ]),
-        SymbolCategory(title: "中文", items: [
-            "「", "」", "『", "』", "【",
-            "】", "〔", "〕", "〈", "〉",
-            "《", "》", "（", "）", "—",
-            "……", "、", "：", "；", "’",
-            "“", "”", "！", "？", "。"
-        ]),
-        SymbolCategory(title: "英文", items: [
-            ",", ".", "?", "!", ":",
-            ";", "\"", "'", "(", ")",
-            "[", "]", "{", "}", "<",
-            ">", "-", "_", "/", "\\",
-            "|", "~", "`", "^", "$"
-        ]),
-        SymbolCategory(title: "数学", items: [
-            "+", "-", "×", "÷", "=",
-            "≠", "≈", "≤", "≥", "±",
-            "%", "‰", "°", "℃", "√",
-            "∞", "∑", "π", "²", "³",
-            "½", "¼", "¾", "→", "←"
-        ]),
-        SymbolCategory(title: "序号", items: [
-            "①", "②", "③", "④", "⑤",
-            "⑥", "⑦", "⑧", "⑨", "⑩",
-            "⑴", "⑵", "⑶", "⑷", "⑸",
-            "一", "二", "三", "四", "五",
-            "★", "☆", "✓", "✗", "●"
-        ])
-    ]
+    private static func groups(_ name: String) -> [SymbolCategory] {
+        guard let file = HengPaths.sharedDataDir()?.appendingPathComponent(name + ".tsv"),
+              let raw = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        return raw.split(separator: "\n").compactMap { line in
+            let fields = line.split(separator: "\t")
+            guard fields.count > 1 else { return nil }
+            return SymbolCategory(title: String(fields[0]), items: fields.dropFirst().map(String.init))
+        }
+    }
 
-    /// Screenshot 4: 7 bottom-bar icon categories matching WeType.
-    static let emojiCategories: [EmojiCategory] = [
-        EmojiCategory(title: "常用", sfSymbol: "clock", items: [
-            "🤔", "👍", "😏", "😀", "🥹", "😊", "😉", "😂",
-            "🙃", "🧁", "🥮", "😃", "😅", "☺️", "😌", "😍",
-            "🎉", "🎲", "👧", "🤣", "😄", "😇", "🥰", "😘",
-            "🎂", "❓", "💰", "😁", "🙂", "😆", "🥲", "👌",
-            "🐶", "❤️", "🔥", "✨", "💯", "🙏", "👏", "💪"
-        ]),
-        EmojiCategory(title: "表情", sfSymbol: "face.smiling", items: [
-            "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂",
-            "🙂", "🙃", "😉", "😊", "😇", "🥰", "😍", "🤩",
-            "😘", "😗", "😚", "😋", "😛", "😜", "🤪", "🤨",
-            "🧐", "🤓", "😎", "🥸", "🥳", "😏", "😒", "😞",
-            "😔", "😟", "😢", "😭", "😤", "😠", "🤯", "😱"
-        ]),
-        EmojiCategory(title: "自然", sfSymbol: "leaf", items: [
-            "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼",
-            "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🦄",
-            "🌸", "🌺", "🌻", "🌹", "🌷", "🌼", "🍀", "🌿",
-            "🍁", "🍂", "🌵", "🌴", "☀️", "🌙", "⭐", "🌈",
-            "☁️", "⛈️", "❄️", "🔥", "💧", "🌊", "🌍", "🪐"
-        ]),
-        EmojiCategory(title: "食物", sfSymbol: "cup.and.saucer", items: [
-            "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓",
-            "🍑", "🍒", "🥭", "🍍", "🥑", "🌽", "🍔", "🍟",
-            "🍕", "🌭", "🥪", "🌮", "🍜", "🍝", "🍣", "🥟",
-            "🍱", "🍚", "🍰", "🎂", "🧁", "🥮", "🍩", "🍪",
-            "🍫", "🍿", "☕", "🍵", "🧋", "🍺", "🥂", "🍷"
-        ]),
-        EmojiCategory(title: "活动", sfSymbol: "sportscourt", items: [
-            "⚽", "🏀", "🏈", "⚾", "🎾", "🏐", "🏓", "🏸",
-            "🥊", "⛳", "🎯", "🎳", "🎮", "🕹️", "🎲", "🧩",
-            "🎸", "🎹", "🎤", "🎧", "🎬", "🎨", "🎭", "🎪",
-            "🏆", "🥇", "🥈", "🥉", "🏅", "🎖️", "🎉", "🎊",
-            "🎈", "🎁", "🎀", "🎆", "🎇", "✨", "🚀", "✈️"
-        ]),
-        EmojiCategory(title: "手势与符号", sfSymbol: "number", items: [
-            "👋", "🤚", "✋", "👌", "🤌", "🤏", "✌️", "🤞",
-            "🤟", "🤘", "🤙", "👈", "👉", "👆", "👇", "👍",
-            "👎", "✊", "👊", "👏", "🙌", "🫶", "🤝", "🙏",
-            "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍",
-            "💔", "💯", "💢", "💥", "💫", "💦", "✅", "❓"
-        ]),
-        EmojiCategory(title: "物品与旗帜", sfSymbol: "flag", items: [
-            "💻", "🖥️", "📱", "⌚", "📷", "🎥", "💡", "🔋",
-            "🔌", "💰", "💳", "💎", "📦", "📫", "📝", "📚",
-            "📌", "📎", "🔑", "🔒", "🛠️", "⚙️", "🧭", "⏰",
-            "🏠", "🏢", "🚗", "🚕", "🚄", "🚇", "🛳️", "⛱️",
-            "🇨🇳", "🇭🇰", "🇲🇴", "🇯🇵", "🇰🇷", "🇺🇸", "🇬🇧", "🏁"
-        ])
-    ]
+    static let symbolCategories = groups("symbols")
+    static let emojiCategories = groups("emoji")
 }

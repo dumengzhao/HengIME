@@ -139,6 +139,17 @@ public enum HengPaths {
         }
     }
 
+    public static var hapticLevel: Int {
+        get { min(5, max(1, sharedDefaults().object(forKey: "heng_haptic_level") as? Int ?? 3)) }
+        set { sharedDefaults().set(min(5, max(1, newValue)), forKey: "heng_haptic_level") }
+    }
+
+    @MainActor public static func playHaptic(level: Int) {
+        let styles: [UIImpactFeedbackGenerator.FeedbackStyle] = [.soft, .light, .medium, .rigid, .heavy]
+        let index = min(5, max(1, level)) - 1
+        UIImpactFeedbackGenerator(style: styles[index]).impactOccurred(intensity: CGFloat(index + 1) / 5)
+    }
+
     public static var hapticEnabled: Bool {
         get {
             let defaults = sharedDefaults()

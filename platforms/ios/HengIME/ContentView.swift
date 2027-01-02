@@ -13,7 +13,6 @@ struct ContentView: View {
     @State private var emojiCandidates = true
     @State private var typoCorrection = false
     @State private var traditionalMode = false
-    @State private var hapticEnabled = HengPaths.hapticEnabled
 
     @State private var testText = ""
 
@@ -114,10 +113,7 @@ struct ContentView: View {
                             }
                         }
 
-                    Toggle("按键触觉反馈", isOn: $hapticEnabled)
-                        .onChange(of: hapticEnabled) { v in
-                            HengPaths.hapticEnabled = v
-                        }
+                    NavigationLink("按键震动") { HapticSettings() }
                 }
 
                 Section(header: Text("云词库同步")) {
@@ -240,5 +236,38 @@ struct ContentView: View {
                 if ok { refreshSyncState() }
             }
         }
+    }
+}
+
+private struct HapticSettings: View {
+    @State private var enabled = HengPaths.hapticEnabled
+    @State private var level = HengPaths.hapticLevel
+    @Environment(\.scenePhase) private var phase
+    private let labels = ["很轻", "轻柔", "适中", "较强", "强烈"]
+
+    var body: some View {
+        Form {
+            Toggle("启用按键震动", isOn: $enabled)
+                .onChange(of: enabled) { HengPaths.hapticEnabled = $0 }
+            Section(header: Text("震动强度"), footer: Text("关闭震动会保留当前档位。实际效果取决于设备和系统触感设置。")) {
+                ForEach(1...5, id: \.self) { n in
+                    Button {
+                        level = n
+                        HengPaths.hapticLevel = n
+                        if enabled { HengPaths.playHaptic(level: n) }
+                    } label: {
+                        HStack {
+                            Text("\(n) 档   \(labels[n-1])").foregroundColor(.primary)
+                            Spacer()
+                            if level == n { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+            Button("试按一下") { HengPaths.playHaptic(level: level) }.disabled(!enabled)
+        }
+        .navigationTitle("按键震动")
+        .onAppear { enabled = HengPaths.hapticEnabled }
+        .onChange(of: phase) { if $0 == .active { enabled = HengPaths.hapticEnabled } }
     }
 }

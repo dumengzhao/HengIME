@@ -5,7 +5,7 @@ import UIKit
 /// - Screenshot 1: Exact 9-key T9 layout (unified 4-row left punct/pinyin card, clean white 3×3 tiles,
 ///   4 equal-height right action rows [⌫ / 重输 / ☺ / 换行], white [123 / 空格 / two-tone 中英])
 /// - Screenshots 2 & 3: 2-page 4×2 rounded-square feature cards with ⌃ + 云同步 pill + page dots
-/// - Screenshot 4: Full Emoji panel (dense 5×8 grid + green ← pill + 7 SF Symbol category tabs + ⌫)
+/// - Paged emoji and symbol grids with a scrollable category strip.
 /// - Screenshot 5: WYSIWYG 定制工具栏 (green ✓ + pinned white circles w/ `-` badges + white sheet)
 /// - In-keyboard 键盘选择 picker, 常用语 quick phrases, categorized Symbols, and 3×4 Numpad
 final class KeyboardViewController: UIInputViewController {
@@ -31,7 +31,6 @@ final class KeyboardViewController: UIInputViewController {
     private var defaultMainMode: KeyboardMode { (isT9Schema && !asciiMode) ? .t9 : .alpha }
 
     private var backspaceTimer: Timer?
-    private let haptic = UIImpactFeedbackGenerator(style: .light)
 
     // Root views
     private let preeditContainer = UIView()
@@ -990,122 +989,102 @@ final class KeyboardViewController: UIInputViewController {
         return card
     }
 
-    // MARK: - Screenshot 4: Emoji Panel
+    // MARK: - Paged emoji and symbols
 
-    private func renderEmojiPanel() {
+    private func renderEmojiPanel() { renderCharacterPanel(emoji: true) }
+    private func renderSymbolPanel() { renderCharacterPanel(emoji: false) }
+
+    private func renderCharacterPanel(emoji: Bool) {
         panelOverlay.subviews.forEach { $0.removeFromSuperview() }
         let root = makePanelRootStack()
-
-        let cats = KeyboardLayout.emojiCategories
-        let safeCat = min(max(emojiCategoryIndex, 0), cats.count - 1)
-        emojiCategoryIndex = safeCat
-        let cat = cats[safeCat]
-
-        let recent = safeCat == 0 ? HengPaths.recentEmojis : []
-        let display = (safeCat == 0 && !recent.isEmpty)
-            ? Array((recent + cat.items.filter { !recent.contains($0) }).prefix(40))
-            : cat.items
-
-        // Header
+        var groups = emoji ? KeyboardLayout.emojiCategories : KeyboardLayout.symbolCategories
+        let bar = makeSimpleBottomBar(backAction: #selector(handleExitPanel))
+        guard !groups.isEmpty else {
+            let message = UILabel()
+            message.textAlignment = .center
+            message.text = "字符库未加载"
+            root.addArrangedSubview(message)
+            root.addArrangedSubview(bar)
+            return
+        }
+        let recent = emoji ? HengPaths.recentEmojis : []
+        if !recent.isEmpty {
+            let values = recent + groups[0].items.filter { !recent.contains($0) }
+            groups[0] = SymbolCategory(title: groups[0].title, items: Array(values.prefix(40)))
+        }
         let header = UIStackView()
-        header.axis = .horizontal
         header.alignment = .center
         header.isLayoutMarginsRelativeArrangement = true
-        header.layoutMargins = UIEdgeInsets(top: 6, left: 16, bottom: 2, right: 16)
-        header.heightAnchor.constraint(equalToConstant: 30).isActive = true
-        let titleLbl = UILabel()
-        titleLbl.text = cat.title
-        titleLbl.font = UIFont.systemFont(ofSize: 13)
-        titleLbl.textColor = hintTextColor
-        header.addArrangedSubview(titleLbl)
-        if safeCat == 0 && !recent.isEmpty {
-            let clearBtn = UIButton(type: .system)
-            clearBtn.setTitle("清空最近", for: .normal)
-            clearBtn.titleLabel?.font = UIFont.systemFont(ofSize: 12)
-            clearBtn.setTitleColor(hintTextColor, for: .normal)
-            clearBtn.addTarget(self, action: #selector(handleClearRecentEmojis), for: .touchUpInside)
-            header.addArrangedSubview(clearBtn)
-        }
+        header.layoutMargins = UIEdgeInsets(top: 0, left: 14, bottom: 0, right: 12)
+        header.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        let title = UILabel()
+        title.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        title.textColor = iconTintColor
+        header.addArrangedSubview(title)
+        let clear = UIButton(type: .system)
+        clear.setTitle("清空最近", for: .normal)
+        clear.titleLabel?.font = .systemFont(ofSize: 13)
+        clear.setTitleColor(iconTintColor, for: .normal)
+        clear.addTarget(self, action: #selector(handleClearRecentEmojis), for: .touchUpInside)
+        header.addArrangedSubview(clear)
         root.addArrangedSubview(header)
 
-        // Dense 8-col scrollable emoji grid
-        let scroll = UIScrollView()
-        scroll.showsVerticalScrollIndicator = false
-        let grid = UIStackView()
-        grid.axis = .vertical
-        grid.spacing = 2
-        grid.isLayoutMarginsRelativeArrangement = true
-        grid.layoutMargins = UIEdgeInsets(top: 2, left: 8, bottom: 2, right: 8)
-        grid.translatesAutoresizingMaskIntoConstraints = false
-        let cols = 8
-        var i = 0
-        while i < display.count {
-            let row = UIStackView()
-            row.axis = .horizontal
-            row.distribution = .fillEqually
-            for c in 0..<cols {
-                let idx = i + c
-                if idx < display.count {
-                    let btn = UIButton(type: .system)
-                    btn.setTitle(display[idx], for: .normal)
-                    btn.titleLabel?.font = UIFont.systemFont(ofSize: 25)
-                    btn.heightAnchor.constraint(equalToConstant: 42).isActive = true
-                    btn.addTarget(self, action: #selector(handleEmojiTap(_:)), for: .touchUpInside)
-                    row.addArrangedSubview(btn)
-                } else {
-                    row.addArrangedSubview(UIView())
-                }
+        let strip = CategoryStrip()
+        strip.showsHorizontalScrollIndicator = false
+        strip.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        let spacer = bar.arrangedSubviews[1]
+        spacer.removeFromSuperview()
+        bar.insertArrangedSubview(strip, at: 1)
+        bar.spacing = 5
+        let pager = CharacterPager()
+        pager.groups = groups
+        pager.columns = emoji ? 8 : 6
+        pager.isPagingEnabled = true
+        pager.showsHorizontalScrollIndicator = false
+        pager.canCancelContentTouches = true
+        pager.contentInsetAdjustmentBehavior = .never
+        pager.configureButton = { [weak self] text in
+            let button = UIButton(type: .custom)
+            guard let self else { return button }
+            button.setTitle(text, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: emoji ? 25 : 18)
+            button.titleLabel?.adjustsFontSizeToFitWidth = true
+            button.titleLabel?.minimumScaleFactor = 0.45
+            button.setTitleColor(self.keyTextColor, for: .normal)
+            if !emoji {
+                button.backgroundColor = self.keyBgColor
+                button.layer.cornerRadius = 6
             }
-            grid.addArrangedSubview(row)
-            i += cols
+            button.addTarget(self, action: emoji ? #selector(self.handleEmojiTap(_:)) : #selector(self.handleDirectTitleTap(_:)), for: .touchUpInside)
+            return button
         }
-        scroll.addSubview(grid)
-        NSLayoutConstraint.activate([
-            grid.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            grid.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            grid.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            grid.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            grid.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor)
-        ])
-        root.addArrangedSubview(scroll)
-
-        // Screenshot 4 Bottom Bar: Green ← pill | 7 SF Symbol category icons | ⌫
-        let bar = UIStackView()
-        bar.axis = .horizontal
-        bar.alignment = .center
-        bar.spacing = 6
-        bar.isLayoutMarginsRelativeArrangement = true
-        bar.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 8, right: 10)
-        bar.heightAnchor.constraint(equalToConstant: 46).isActive = true
-
-        bar.addArrangedSubview(makeGreenBackPill(action: #selector(handleExitPanel)))
-
-        let tabs = UIStackView()
-        tabs.axis = .horizontal
-        tabs.distribution = .fillEqually
-        tabs.alignment = .center
-        for (idx, ec) in cats.enumerated() {
-            let selected = idx == safeCat
-            let wrap = UIView()
-            let btn = UIButton(type: .system)
-            btn.tag = idx
-            btn.setImage(sfImage(ec.sfSymbol, pointSize: 16, weight: selected ? .semibold : .regular), for: .normal)
-            btn.tintColor = selected ? keyTextColor : iconTintColor
-            btn.backgroundColor = selected ? funcKeyBgColor.withAlphaComponent(0.6) : .clear
-            btn.layer.cornerRadius = 16
-            btn.translatesAutoresizingMaskIntoConstraints = false
-            btn.addTarget(self, action: #selector(handleEmojiTabTap(_:)), for: .touchUpInside)
-            wrap.addSubview(btn)
-            NSLayoutConstraint.activate([
-                btn.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
-                btn.centerYAnchor.constraint(equalTo: wrap.centerYAnchor),
-                btn.widthAnchor.constraint(equalToConstant: 32),
-                btn.heightAnchor.constraint(equalToConstant: 32)
-            ])
-            tabs.addArrangedSubview(wrap)
+        let tabs = groups.enumerated().map { index, group in
+            let tab = UIButton(type: .system)
+            tab.setTitle(group.title, for: .normal)
+            tab.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+            tab.layer.cornerRadius = 16
+            tab.addAction(UIAction { [weak self, weak pager] _ in
+                self?.triggerHaptic()
+                pager?.jump(to: index)
+            }, for: .touchUpInside)
+            strip.addSubview(tab)
+            return tab
         }
-        bar.addArrangedSubview(tabs)
-        bar.addArrangedSubview(makePanelBackspaceButton())
+        strip.tabs = tabs
+        pager.changed = { [weak self] index, number, total in
+            guard let self else { return }
+            if emoji { self.emojiCategoryIndex = index } else { self.symbolCategoryIndex = index }
+            title.text = "\(groups[index].title)   \(number) / \(total)"
+            clear.isHidden = index != 0 || recent.isEmpty
+            for (i, tab) in tabs.enumerated() {
+                tab.setTitleColor(i == index ? self.candHlTextColor : self.iconTintColor, for: .normal)
+                tab.backgroundColor = i == index ? self.candHlBgColor : .clear
+                tab.accessibilityTraits = i == index ? [.button, .selected] : .button
+            }
+            strip.show(index)
+        }
+        pager.prepare(initial: emoji ? emojiCategoryIndex : symbolCategoryIndex)
+        root.addArrangedSubview(pager)
         root.addArrangedSubview(bar)
     }
 
@@ -1326,81 +1305,6 @@ final class KeyboardViewController: UIInputViewController {
             grid.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor)
         ])
         root.addArrangedSubview(scroll)
-    }
-
-    private func renderSymbolPanel() {
-        panelOverlay.subviews.forEach { $0.removeFromSuperview() }
-        let root = makePanelRootStack()
-
-        let cats = KeyboardLayout.symbolCategories
-        let safeCat = min(max(symbolCategoryIndex, 0), cats.count - 1)
-        symbolCategoryIndex = safeCat
-
-        let tabs = UIStackView()
-        tabs.axis = .horizontal
-        tabs.distribution = .fillEqually
-        tabs.spacing = 6
-        tabs.isLayoutMarginsRelativeArrangement = true
-        tabs.layoutMargins = UIEdgeInsets(top: 8, left: 10, bottom: 4, right: 10)
-        tabs.heightAnchor.constraint(equalToConstant: 46).isActive = true
-        for (idx, cat) in cats.enumerated() {
-            let selected = idx == safeCat
-            let btn = UIButton(type: .system)
-            btn.tag = idx
-            btn.setTitle(cat.title, for: .normal)
-            btn.titleLabel?.font = UIFont.systemFont(ofSize: 13.5, weight: selected ? .semibold : .regular)
-            btn.setTitleColor(selected ? candHlTextColor : iconTintColor, for: .normal)
-            btn.backgroundColor = selected ? candHlBgColor : circleBgColor
-            btn.layer.cornerRadius = 16
-            btn.addTarget(self, action: #selector(handleSymbolTabTap(_:)), for: .touchUpInside)
-            tabs.addArrangedSubview(btn)
-        }
-        root.addArrangedSubview(tabs)
-
-        let scroll = UIScrollView()
-        scroll.showsVerticalScrollIndicator = false
-        let grid = UIStackView()
-        grid.axis = .vertical
-        grid.spacing = 5
-        grid.isLayoutMarginsRelativeArrangement = true
-        grid.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
-        grid.translatesAutoresizingMaskIntoConstraints = false
-        let items = cats[safeCat].items
-        var i = 0
-        while i < items.count {
-            let row = UIStackView()
-            row.axis = .horizontal
-            row.distribution = .fillEqually
-            row.spacing = 5
-            for c in 0..<5 {
-                let idx = i + c
-                if idx < items.count {
-                    let btn = UIButton(type: .system)
-                    btn.setTitle(items[idx], for: .normal)
-                    btn.titleLabel?.font = UIFont.systemFont(ofSize: 18)
-                    btn.setTitleColor(keyTextColor, for: .normal)
-                    btn.backgroundColor = keyBgColor
-                    applyWeTypeShadow(btn)
-                    btn.heightAnchor.constraint(equalToConstant: 40).isActive = true
-                    btn.addTarget(self, action: #selector(handleDirectTitleTap(_:)), for: .touchUpInside)
-                    row.addArrangedSubview(btn)
-                } else {
-                    row.addArrangedSubview(UIView())
-                }
-            }
-            grid.addArrangedSubview(row)
-            i += 5
-        }
-        scroll.addSubview(grid)
-        NSLayoutConstraint.activate([
-            grid.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            grid.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            grid.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            grid.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            grid.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor)
-        ])
-        root.addArrangedSubview(scroll)
-        root.addArrangedSubview(makeSimpleBottomBar(backAction: #selector(handleExitPanel)))
     }
 
     private func renderPhrasesPanel() {
@@ -1799,7 +1703,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func triggerHaptic() {
-        if HengPaths.hapticEnabled { haptic.impactOccurred() }
+        if HengPaths.hapticEnabled { HengPaths.playHaptic(level: HengPaths.hapticLevel) }
     }
 
     private func commitDirect(_ text: String) {
@@ -1910,16 +1814,6 @@ final class KeyboardViewController: UIInputViewController {
         triggerHaptic()
         menuPageIndex = sender.tag
         renderMenuPanel()
-    }
-    @objc private func handleSymbolTabTap(_ sender: UIButton) {
-        triggerHaptic()
-        symbolCategoryIndex = sender.tag
-        renderSymbolPanel()
-    }
-    @objc private func handleEmojiTabTap(_ sender: UIButton) {
-        triggerHaptic()
-        emojiCategoryIndex = sender.tag
-        renderEmojiPanel()
     }
     @objc private func handleRemovePinnedTool(_ sender: UIControl) {
         triggerHaptic()
@@ -2366,6 +2260,101 @@ private final class WeTypeGestureKey: UIView {
         } else {
             mainLabel.text = spec.label
             mainLabel.textColor = textColor
+        }
+    }
+}
+
+/// Fit whole category labels between the two fixed controls, including on narrow phones.
+private final class CategoryStrip: UIScrollView {
+    var tabs: [UIButton] = []
+    private var selected = 0
+    private var lastWidth: CGFloat = 0
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.width != lastWidth else { return }
+        lastWidth = bounds.width
+        let slot = bounds.width / max(1, (bounds.width / 50).rounded(.down))
+        for (i, tab) in tabs.enumerated() {
+            tab.frame = CGRect(x: CGFloat(i) * slot + 2, y: 1, width: slot - 4, height: 32)
+        }
+        contentSize = CGSize(width: CGFloat(tabs.count) * slot, height: 34)
+        show(selected)
+    }
+
+    func show(_ index: Int) {
+        selected = index
+        guard lastWidth > 0, tabs.indices.contains(index) else { return }
+        let slot = tabs[index].bounds.width + 4
+        let leading = CGFloat(index) - floor(lastWidth / slot / 2)
+        let x = max(0, min(leading * slot, contentSize.width - lastWidth))
+        setContentOffset(CGPoint(x: x, y: 0), animated: false)
+    }
+}
+
+/// Keep at most three pages of buttons alive, even for the largest symbol groups.
+private final class CharacterPager: UIScrollView {
+    var groups: [SymbolCategory] = []
+    var columns = 8
+    var configureButton: ((String) -> UIButton)?
+    var changed: ((Int, Int, Int) -> Void)?
+    private var pages: [(group: Int, start: Int)] = []
+    private var first: [Int] = []
+    private var visible: [Int: UIView] = [:]
+    private var page = 0
+    private var lastSize = CGSize.zero
+    private let rows = 5
+
+    func prepare(initial: Int) {
+        for (index, group) in groups.enumerated() {
+            first.append(pages.count)
+            for start in stride(from: 0, to: group.items.count, by: columns * rows) {
+                pages.append((index, start))
+            }
+        }
+        first.append(pages.count)
+        page = first[initial]
+    }
+
+    func jump(to index: Int) {
+        setContentOffset(CGPoint(x: CGFloat(first[index]) * bounds.width, y: 0), animated: false)
+    }
+
+    override func touchesShouldCancel(in view: UIView) -> Bool { true }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let size = bounds.size
+        guard size.width > 0, size.height > 0, !pages.isEmpty else { return }
+        let resized = lastSize != size
+        if resized {
+            lastSize = size
+            contentSize = CGSize(width: size.width * CGFloat(pages.count), height: size.height)
+            contentOffset = CGPoint(x: size.width * CGFloat(page), y: 0)
+            visible.values.forEach { $0.removeFromSuperview() }
+            visible.removeAll()
+        }
+        let next = max(0, min(pages.count - 1, Int((contentOffset.x / size.width).rounded())))
+        guard resized || page != next else { return }
+        page = next
+        let group = pages[page].group
+        changed?(group, page - first[group] + 1, first[group+1] - first[group])
+        for old in visible.keys.filter({ abs($0 - page) > 1 }) {
+            visible.removeValue(forKey: old)?.removeFromSuperview()
+        }
+        for i in max(0, page-1)...min(pages.count-1, page+1) where visible[i] == nil {
+            let grid = UIView(frame: CGRect(x: CGFloat(i)*size.width, y: 0, width: size.width, height: size.height))
+            visible[i] = grid
+            addSubview(grid)
+            let data = pages[i]
+            let width = (size.width - 12) / CGFloat(columns)
+            let height = size.height / CGFloat(rows)
+            for (j, item) in groups[data.group].items.dropFirst(data.start).prefix(columns * rows).enumerated() {
+                guard let button = configureButton?(item) else { continue }
+                let tile = CGRect(x: 6 + CGFloat(j % columns)*width, y: CGFloat(j / columns)*height, width: width, height: height)
+                button.frame = columns == 8 ? tile : tile.insetBy(dx: 2, dy: 2)
+                grid.addSubview(button)
+            }
         }
     }
 }

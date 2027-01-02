@@ -93,9 +93,10 @@ pub async fn account_auth(State(state): State<AppState>, mut req: Request, next:
     };
     let acc = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::db::account_for_token(&conn, &token)
-            .ok()
-            .flatten()
+        match crate::db::account_for_token(&conn, &token) {
+            Ok(account) => account,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
     };
     match acc {
         Some(a) => {
@@ -112,7 +113,10 @@ pub async fn account_auth(State(state): State<AppState>, mut req: Request, next:
 pub async fn admin_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let has_any = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::db::has_any_account(&conn).unwrap_or(false)
+        match crate::db::has_any_account(&conn) {
+            Ok(any) => any,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
     };
     if !has_any {
         return not_initialized();
@@ -128,9 +132,10 @@ pub async fn admin_auth(State(state): State<AppState>, mut req: Request, next: N
     };
     let acc = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::db::account_for_token(&conn, &token)
-            .ok()
-            .flatten()
+        match crate::db::account_for_token(&conn, &token) {
+            Ok(account) => account,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
     };
     match acc {
         Some(a) if a.is_root => {
@@ -263,12 +268,12 @@ fn valid_username(raw: &str) -> Result<String, String> {
 ///
 /// 公开是因为它只回答一个比特，而这件事对任何访问者都是显然的（届时所有
 /// 管理接口都返回同一个 409）。前端据此决定显示登录卡片还是初始化卡片。
-pub async fn admin_init_status(State(state): State<AppState>) -> Json<Value> {
+pub async fn admin_init_status(State(state): State<AppState>) -> Result<Json<Value>, StatusCode> {
     let has_any = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::db::has_any_account(&conn).unwrap_or(false)
+        crate::db::has_any_account(&conn).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     };
-    Json(json!({ "initialized": has_any }))
+    Ok(Json(json!({ "initialized": has_any })))
 }
 
 /// POST /api/admin/init —— **仅在库为空时**可用：创建第一个账号（自动为 root）。

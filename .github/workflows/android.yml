@@ -1,18 +1,8 @@
 name: Android APK
 
+# 仅按需手动触发（workflow_dispatch）或推送 android-v* 发布标签，普通 push 不自动构建。
 on:
   push:
-    branches: [main, 'android-ci/**']
-    paths:
-      - '.github/workflows/android.yml'
-      - 'platforms/android/**'
-      - 'core/**'
-      - 'crates/**'
-      - 'tools/build-mobile-*'
-      - 'tools/mobile-keyboard/**'
-      - 'patches/rime/**'
-      - 'config-center/shared/heng.yaml'
-      - 'Cargo.*'
     tags: ['android-v*']
   workflow_dispatch:
 

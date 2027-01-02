@@ -1399,6 +1399,13 @@ table.data-table tbody tr:hover td { background: var(--surface-hover); }
 <body>
 
 <!-- ========== 未初始化：创建管理员卡片 ========== -->
+<div id="offline" class="auth-stage" hidden>
+  <div class="auth-card">
+    <h2>暂时无法连接服务端</h2>
+    <p>正在重试，已保存的登录信息会保留。</p>
+    <button class="btn btn-primary" onclick="boot()">立即重试</button>
+  </div>
+</div>
 <div id="init" class="auth-stage" hidden>
   <div class="auth-theme-bar">
     <button class="btn btn-icon" onclick="toggleTheme()" title="切换明暗主题" aria-label="切换主题">
@@ -2493,14 +2500,17 @@ function takeTokenFromHash() {
   return m[1];
 }
 
+const invalidSession = body => body?.code === "invalid_token" ||
+  body?.error === "令牌无效或已过期" || body?.error === "令牌无效或已失效，请重新登录";
 const api = async (path, opts = {}) => {
+  const sentToken = TOKEN;
   const res = await fetch(path, {
     ...opts,
     headers: { ...(opts.headers || {}), Authorization: "Bearer " + TOKEN },
   });
   const body = await res.json().catch(() => ({}));
   if (res.status === 409 && body.code === "not_initialized") { boot(); throw new Error(""); }
-  if (res.status === 401) { tokenClear(); boot(); throw new Error("会话已过期，请重新登录"); }
+  if (res.status === 401 && sentToken === TOKEN && invalidSession(body)) { tokenClear(); boot(); throw new Error("会话已过期，请重新登录"); }
   // 令牌有效但不是 root（root 专属接口）：只报错，不能把普通账号也踢下线
   if (res.status === 403 && body.code === "not_root") {
     throw new Error(body.error || "该账号不是系统管理员（root）");
@@ -2670,7 +2680,14 @@ const startStatsPolling = () => { stopStatsPolling(); loadStats(); statsTimer = 
 const stopStatsPolling = () => { if (statsTimer) { clearInterval(statsTimer); statsTimer = null; } };
 
 // ---------- 启动与认证 ----------
+let retryBoot;
+function retryConnection() {
+  $("offline").hidden = false;
+  retryBoot = setTimeout(boot, 5000);
+}
 async function boot() {
+  clearTimeout(retryBoot);
+  $("offline").hidden = $("login").hidden = $("init").hidden = true;
   TOKEN = null;
   stopStatsPolling();
   $("app").hidden = true;
@@ -2680,15 +2697,16 @@ async function boot() {
   try {
     const res = await fetch("/api/admin/init-status");
     initialized = (await res.json()).initialized;
-  } catch { /* 网络异常按未初始化兜底 */ }
+    if (!res.ok || typeof initialized !== "boolean") return retryConnection();
+  } catch { return retryConnection(); }
   $("init").hidden = initialized;
-  $("login").hidden = !initialized;
   if (!initialized) return;
   const saved = tokenLoad();
-  if (!saved) return;
+  if (!saved) { $("login").hidden = false; return; }
   TOKEN = saved;
   try {
     const me = await api("/api/account/me");
+    if (!me?.username) return retryConnection();
     IS_ROOT = !!me.is_root;
     $("login").hidden = true;
     $("app").hidden = false;
@@ -2698,7 +2716,7 @@ async function boot() {
     preloadUserCount();
     showTab("devices");
   } catch (e) {
-    if (e.message) $("lmsg").textContent = e.message;
+    if (TOKEN === saved) retryConnection();
   }
 }
 
@@ -3685,7 +3703,10 @@ function startClipPolling() {
           { headers: { Authorization: "Bearer " + TOKEN }, signal: ctrl.signal }
         );
         if (ctrl.signal.aborted) break;
-        if (res.status === 401) { tokenClear(); boot(); break; }
+        if (res.status === 401) {
+          const body = await res.json().catch(() => null);
+          if (!ctrl.signal.aborted && invalidSession(body)) { tokenClear(); boot(); break; }
+        }
         if (!res.ok) {
           await new Promise((r) => setTimeout(r, 3000));
           continue;
